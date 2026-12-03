@@ -125,7 +125,7 @@ class AddonManageService
         // 修复静默失败：bool 结果真实反馈（此前恒显示"操作完成"）；R1-2/R1-4 校验失败原因透传
         $msg = TRUE === $result ? '操作成功' : ('操作失败' . ('' !== $err ? '：' . $err : ''));
         admin_audit_log('addon_' . $op, array('dir' => $dir, 'result' => $result, 'error' => $err));
-        message(TRUE === $result ? 0 : -1, $msg);
+        message(TRUE === $result ? 0 : -1, TRUE === $result ? jump($msg, url('addon-list', array(), TRUE), 2) : $msg);
     }
 
     /**
@@ -157,7 +157,7 @@ class AddonManageService
             'error' => $err,
         ));
         message(FALSE !== $dir ? 0 : -1, FALSE !== $dir
-            ? ('插件包已安装到 plugins/' . $dir . '（未启用；请在列表中"安装"后再"启用"）')
+            ? jump('插件包已安装到 plugins/' . $dir . '（未启用；请在列表中“安装”后再“启用”）', url('addon-list', array(), TRUE), 2)
             : ('上传安装失败' . ('' !== $err ? '：' . $err : '')));
     }
 }

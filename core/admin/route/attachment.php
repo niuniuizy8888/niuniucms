@@ -55,19 +55,53 @@ if ($method === 'POST') {
                 }
                 $result = ['message'=>\App\Service\System\AttachmentStorage::probe($input, !empty($_POST['upload']))];
                 break;
-            case 'preview': $result = \App\Service\System\AttachmentJobService::preview($input); break;
+            case 'preview':
+                if (intval($gid) !== 1 && trim((string)($input['target'] ?? '')) === 'ftp') {
+                    throw new \RuntimeException('仅超级管理员可预览或发起 FTP 远程同步任务');
+                }
+                $result = \App\Service\System\AttachmentJobService::preview($input);
+                break;
             case 'create':
                 if (intval($gid) !== 1 && trim((string)($input['target'] ?? '')) === 'ftp') {
                     throw new \RuntimeException('仅超级管理员可发起 FTP 远程同步任务');
                 }
                 $result = \App\Service\System\AttachmentJobService::create($input);
                 break;
-            case 'step': $result = \App\Service\System\AttachmentJobService::step($id); break;
+            case 'step':
+                if (intval($gid) !== 1) {
+                    \App\Service\System\AttachmentSchema::ensure();
+                    $jobOptRaw = \App\Service\System\AttachmentSchema::sql('SELECT options FROM ' . \App\Service\System\AttachmentSchema::table('attachment_jobs') . ' WHERE id=?', [$id])->fetchColumn();
+                    $jobOpt = is_string($jobOptRaw) ? json_decode($jobOptRaw, true) : null;
+                    if (($jobOpt['target'] ?? '') === 'ftp') {
+                        throw new \RuntimeException('仅超级管理员可操作 FTP 远程同步任务');
+                    }
+                }
+                $result = \App\Service\System\AttachmentJobService::step($id);
+                break;
             case 'status': $result = \App\Service\System\AttachmentJobService::status($id); break;
             case 'details': $result = \App\Service\System\AttachmentJobService::details($id,$input); break;
             case 'references': $result = \App\Service\System\AttachmentService::references($id); break;
-            case 'pause': case 'resume': case 'stop': case 'retry': $result = \App\Service\System\AttachmentJobService::control($id,$op,admin_param_int('item_id')); break;
-            case 'delete': $result = \App\Service\System\AttachmentService::delete($id); break;
+            case 'pause': case 'resume': case 'stop': case 'retry':
+                if (intval($gid) !== 1) {
+                    \App\Service\System\AttachmentSchema::ensure();
+                    $jobOptRaw = \App\Service\System\AttachmentSchema::sql('SELECT options FROM ' . \App\Service\System\AttachmentSchema::table('attachment_jobs') . ' WHERE id=?', [$id])->fetchColumn();
+                    $jobOpt = is_string($jobOptRaw) ? json_decode($jobOptRaw, true) : null;
+                    if (($jobOpt['target'] ?? '') === 'ftp') {
+                        throw new \RuntimeException('仅超级管理员可操控 FTP 远程同步任务');
+                    }
+                }
+                $result = \App\Service\System\AttachmentJobService::control($id,$op,admin_param_int('item_id'));
+                break;
+            case 'delete':
+                if (intval($gid) !== 1) {
+                    \App\Service\System\AttachmentSchema::ensure();
+                    $assetBackend = \App\Service\System\AttachmentSchema::sql('SELECT backend FROM ' . \App\Service\System\AttachmentSchema::table('attachments') . ' WHERE id=?', [$id])->fetchColumn();
+                    if ($assetBackend === 'ftp') {
+                        throw new \RuntimeException('仅超级管理员可删除 FTP 远程附件');
+                    }
+                }
+                $result = \App\Service\System\AttachmentService::delete($id);
+                break;
             case 'overview': $result = \App\Service\System\AttachmentJobService::overview($input); break;
             default: throw new \InvalidArgumentException('操作无效');
         }

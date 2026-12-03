@@ -73,14 +73,14 @@ CREATE TABLE `niuniucms_cache` (
   `v` mediumtext NOT NULL,
   `expiry` int(11) unsigned NOT NULL default '0',
   PRIMARY KEY(`k`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 DROP TABLE IF EXISTS `niuniucms_kv`;
 CREATE TABLE `niuniucms_kv` (
   `k` char(32) NOT NULL default '',
   `v` mediumtext NOT NULL,
   `expiry` int(11) unsigned NOT NULL default '0',
   PRIMARY KEY(`k`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 INSERT INTO `niuniucms_kv` (`k`, `v`, `expiry`) VALUES ('setting', '{"conf":{"name":"niuniucms","installed":0,"setting":{"website_mode":2,"tpl_mode":0,"map":"map","verify_video":0,"verify_post":0,"verify_special":0,"thumbnail_on":1,"save_image_on":1},"picture_size":{"width":400,"height":280},"theme":"default","shield":[],"index_stickys":0}}', 0);
 # 分类
 DROP TABLE IF EXISTS `niuniucms_cate`;

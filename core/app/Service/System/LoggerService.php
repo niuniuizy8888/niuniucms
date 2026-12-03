@@ -43,13 +43,26 @@ class LoggerService
     }
 
     /**
-     * 掩码日志正文里的敏感值：覆盖 query string / 常见 key=value / JSON 键值三类形态，
+     * 脱敏出站 URL：剥离 user:pass@ 认证段并对敏感 query 参数掩码，保留基础主机与路径供排障
+     */
+    public static function redactUrl(string $url): string
+    {
+        if ('' === $url) return '';
+        $url = (string)preg_replace('#((?:https?|ftp)://)[^/@\s"\']+@#i', '$1***@', $url);
+        return self::maskSecrets($url);
+    }
+
+    /**
+     * 掩码日志正文里的敏感值：覆盖 URL userinfo / query string / 常见 key=value / JSON 键值形态，
      * 防下载 URL 签名、token、口令等被直接落盘。
+     * 注意：key / sign / signature / access_token 仅在 URL query 正则中掩码，不加入 JSON 通用键正则，
+     *       以免误伤审计日志中的采集源标识字段 "key"。
      */
     private static function maskSecrets(string $text): string
     {
         if ('' === $text) return $text;
-        $text = preg_replace('#([?&](?:safe_token|token|api_key|apikey|auth_key|password|pass|secret)=)[^&\s"\']*#i', '$1***', $text);
+        $text = preg_replace('#((?:https?|ftp)://)[^/@\s"\']+@#i', '$1***@', $text);
+        $text = preg_replace('#([?&](?:safe_token|access_token|token|api_key|apikey|auth_key|password|pass|secret|key|sign|signature)=)[^&\s"\']*#i', '$1***', $text);
         $text = preg_replace('#\b((?:authorization|x-api-key|api[_-]?key|auth[_-]?key|safe[_-]?token|token|password|pass|secret)\s*[:=]\s*)([^\s,"\']+)#i', '$1***', $text);
         $text = preg_replace('#("(?:safe_token|token|api_key|apikey|auth_key|password|pass|secret)"\s*:\s*")[^"]*(")#i', '$1***$2', $text);
         return $text;
@@ -95,9 +108,9 @@ class LoggerService
         // 此闸防未来调用方把外部输入当通道名造成路径穿越/审计通道伪装。
         if (!preg_match('#^[a-zA-Z0-9_-]+$#', $channel)) $channel = 'error';
         $level = in_array($level, array(self::LEVEL_DEBUG, self::LEVEL_INFO, self::LEVEL_WARN, self::LEVEL_ERROR), true) ? $level : self::LEVEL_INFO;
-        // 级别过滤：error 恒写；审计通道恒写（后台写操作留痕是硬约定，不能被日志级别开关静默关掉）；
+        // 级别过滤：error/warn 恒写；审计通道恒写（后台写操作留痕是硬约定，不能被日志级别开关静默关掉）；
         // 其余仅在 DEBUG 模式或通道名含 error 时写（保持 xn_log 原语义）
-        if (0 == DEBUG && self::LEVEL_ERROR !== $level && false === strpos($channel, 'error') && false === self::isAuditChannel($channel)) return;
+        if (0 == DEBUG && !in_array($level, array(self::LEVEL_ERROR, self::LEVEL_WARN), true) && false === strpos($channel, 'error') && false === self::isAuditChannel($channel)) return;
 
         $conf = _SERVER('conf');
         $time = intval(_SERVER('time')) ?: time();

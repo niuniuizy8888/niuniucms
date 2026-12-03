@@ -2,7 +2,7 @@
     <div class="flex pb-2.5 md:pb-4 pt-3 justify-center container md:pl-0">
         <div class="gap-y-2 flex-col w-full md:flex-row flex">
             <div class="flex-1 flex gap-x-2 md:justify-between">
-                <a href="{$nncms.path}" class="flex justify-between w-24 md:w-28 items-center" id="logo">
+                <a href="{h:$nncms.path}" class="flex justify-between w-24 md:w-28 items-center" id="logo">
                     <img decoding="async" alt="{$nncms.site_name}" width="141" height="39" src="{$path_tpl}images/logo.png" class="transition-transform duration-300 hover:scale-105">
                 </a>
 
@@ -48,16 +48,16 @@
                 <div class="nav-item group relative px-3 py-1 whitespace-nowrap {if:$nav_active==$v[cid]}active{/if}">
                     <a href="{$v.url}" title="{h:$v.name}" class="flex items-center gap-1">
                         <span class="transition-all duration-200 text-[var(--text-primary)] group-hover:text-[var(--color-primary)]">{h:$v.name}</span>
-                        {if:isset($v['child']) && !empty($v['child'])}
+                        {if:isset($v['sonlist']) && !empty($v['sonlist'])}
                         <svg aria-hidden="true" focusable="false" data-prefix="fas" data-icon="chevron-down" class="svg-inline--fa fa-chevron-down transition-all duration-200 group-hover:rotate-180 group-hover:text-[var(--color-primary)]" role="img" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" style="width: 10px; height: 10px;">
                             <path fill="currentColor" d="M233.4 406.6c12.5 12.5 32.8 12.5 45.3 0l192-192c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0L256 338.7 86.6 169.4c-12.5-12.5-32.8-12.5-45.3 0s-12.5 32.8 0 45.3l192 192z"></path>
                         </svg>
                     {/if}
                 </a>
                 <div class="nav-underline absolute bottom-0 left-1/2 -translate-x-1/2 w-0 h-0.5 bg-[var(--color-primary)] group-hover:w-full transition-all duration-300 rounded-full"></div>
-                {if:isset($v['child']) && !empty($v['child'])}
+                {if:isset($v['sonlist']) && !empty($v['sonlist'])}
                     <div class="dropdown-menu absolute left-0 top-full mt-2 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-xl rounded-lg overflow-hidden z-50 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 min-w-[140px] py-1">
-                        {loop:$v['child'] $child}
+                        {loop:$v['sonlist'] $child}
                         <a href="{$child.url}" title="{h:$child.name}" class="block px-4 py-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-overlay)] transition-colors duration-150">{h:$child.name}</a>
                         {/loop}
                     </div>

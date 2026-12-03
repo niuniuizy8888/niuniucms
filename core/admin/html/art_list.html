@@ -140,18 +140,31 @@ function artRowCheckboxes() {
 function selectedArtIds() {
     return artRowCheckboxes().filter(function(){ return this.checked; }).map(function(){ return $(this).val(); }).get();
 }
-function executeArtBatch(action) {
-    var ids = selectedArtIds();
-    if(ids.length < 1) { window.showToast(<?php echo json_encode(lang('please_check_delete_art'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>, 'warning'); return; }
-    if(action == 'delete' && !window.confirm(<?php echo json_encode(lang('art_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>)) return false;
+function sendArtBatchRequest(ids, action) {
     $.xpost(xn.url('art-batch', '', true), {ids: ids.join(','), batch_action: action, safe_token: <?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>}, function (code, message) {
         if (code == 0) {
-            $.alert(message, 1);
-            window.setTimeout(function(){ window.location.reload(); }, 800);
+            if (window.showToast) window.showToast(message || '批量操作成功', 'success');
+            window.setTimeout(function(){ window.location.reload(); }, 650);
         } else {
             $.alert(message);
         }
     });
+}
+function executeArtBatch(action) {
+    var ids = selectedArtIds();
+    if(ids.length < 1) { window.showToast(<?php echo json_encode(lang('please_check_delete_art'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>, 'warning'); return; }
+    if(action == 'delete') {
+        window.nnConfirm({
+            title: '确认批量删除文章？',
+            message: '已勾选 ' + ids.length + ' 篇文章，' + <?php echo json_encode(lang('art_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>,
+            tone: 'danger',
+            confirmText: '删除所选 (' + ids.length + ')'
+        }, function () {
+            sendArtBatchRequest(ids, action);
+        });
+        return;
+    }
+    sendArtBatchRequest(ids, action);
 }
 jconfirm.on('click', function(){ executeArtBatch('delete'); });
 jbatch.on('click', function () {
@@ -160,10 +173,23 @@ jbatch.on('click', function () {
     executeArtBatch(action);
 });
 $('body').on('click', 'a.del-one', function(){
-    if(!window.confirm('确定删除吗？')) return false;
     var aid = $(this).data('aid'), jtr = $(this).parents('tr');
-    $.xpost(xn.url('art-del', '', true), {aid: aid, safe_token: <?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>}, function(code, message){
-        if(code == 0){ jtr.remove(); syncBatchBar(); } else { $.alert(message); }
+    window.nnConfirm({
+        title: '确认删除文章？',
+        message: <?php echo json_encode(lang('art_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>,
+        tone: 'danger',
+        confirmText: '确认删除'
+    }, function () {
+        $.xpost(xn.url('art-del', '', true), {aid: aid, safe_token: <?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>}, function(code, message){
+            if(code == 0){
+                if (window.showToast) window.showToast('已移入回收站', 'success');
+                jtr.fadeOut(160, function(){
+                    jtr.remove();
+                    syncBatchBar();
+                    if (jartlist.find('tr').length === 0) window.location.reload();
+                });
+            } else { $.alert(message); }
+        });
     });
     return false;
 });

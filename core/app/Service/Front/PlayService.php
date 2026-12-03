@@ -77,10 +77,9 @@ class PlayService
 
         $like_state = \App\Service\Content\LikeService::check($vid, $uid, 0) ? 'un' : '';
         $favorite_state = \App\Service\Content\FavoriteService::check($vid, $uid, 0) ? 'un' : '';
-        $safe_token = bull_token_set($uid, 'member_action');
+        $safe_token = $uid > 0 ? bull_token_set($uid, 'member_action') : '';
         \App\Service\Content\VideoService::incViews($vid);
         \App\Service\Content\VideoService::recordTopView($vid, $cid);
-        !empty($conf['es_on']) and \App\Service\System\ElasticService::insertOne($vid, $video['name']);
 
         $play_json = xn_json_encode($play_list);
         $play_name = $play_list[$ep_index]['name'];

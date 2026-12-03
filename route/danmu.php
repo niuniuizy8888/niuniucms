@@ -3,7 +3,7 @@
 
 
 // hook route_danmu_start.php
-ob_clean();
+if (ob_get_level() > 0) ob_clean();
 $action = param(1);
 switch($action){
     case 'list':
@@ -19,7 +19,7 @@ switch($action){
         }
         $danmu_data = $data['danmu_data'];
         if($format=='xml') {
-            ob_end_clean();
+            if (ob_get_level() > 0) ob_end_clean();
             header('Content-Type: text/xml; charset=utf-8');
             header('Cache-Control: no-cache, must-revalidate');
             echo \App\Service\Content\DanmuService::formatXml($danmu_data, $vid);
@@ -32,7 +32,8 @@ switch($action){
         }
         break;
     case 'token':
-        if (isset($conf['danmu']['danmu_toggle']) && 0 === intval($conf['danmu']['danmu_toggle'])) {
+        // danmu_toggle 约定 0=开启 / 1=关闭（默认 1 关闭），非 0 一律拒绝
+        if (0 !== intval($conf['danmu']['danmu_toggle'] ?? 1)) {
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(array('code' => 0, 'msg' => '弹幕功能已关闭'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
             exit;

@@ -33,8 +33,37 @@ fi
 chown -R www-data:www-data data runtime upload plugins template
 
 if [ "${NN_ROLE:-app}" = worker ]; then
-  exec su -s /bin/sh www-data -c 'while :; do php tools/queue_worker.php --limit=1; sleep 2; done'
+  exec su -s /bin/sh www-data -c 'trap "exit 0" TERM INT; while :; do php tools/queue_worker.php --limit=1; sleep 2 & wait $!; done'
 fi
 
-php-fpm -D
-exec nginx -g 'daemon off;'
+is_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/status" ]; then
+    grep -q '^State:[[:space:]]*Z' "/proc/$1/status" && return 1
+  fi
+  return 0
+}
+
+php-fpm -F &
+FPM_PID=$!
+nginx -g 'daemon off;' &
+NGX_PID=$!
+
+term_handler() {
+  kill -QUIT "$FPM_PID" "$NGX_PID" 2>/dev/null || true
+  wait "$FPM_PID" 2>/dev/null || true
+  wait "$NGX_PID" 2>/dev/null || true
+  exit 0
+}
+trap term_handler TERM INT QUIT
+
+while is_alive "$FPM_PID" && is_alive "$NGX_PID"; do
+  sleep 2 &
+  wait $! || true
+done
+
+echo "[nncms] process exited unexpectedly (fpm=$FPM_PID, nginx=$NGX_PID), stopping container..." >&2
+kill -TERM "$FPM_PID" "$NGX_PID" 2>/dev/null || true
+wait "$FPM_PID" 2>/dev/null || true
+wait "$NGX_PID" 2>/dev/null || true
+exit 1

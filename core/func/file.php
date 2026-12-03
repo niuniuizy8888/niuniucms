@@ -177,7 +177,7 @@ function file_put_contents_try($file, $s, $times = 3)
 {
     while ($times-- > 0) {
         $dir = dirname($file);
-        if (!is_dir($dir)) @mkdir($dir, 0777, true);
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
         $tmp = $file . '.tmp.' . getmypid() . '.' . mt_rand(100000, 999999);
         $fp = fopen($tmp, 'wb');
         if ($fp && flock($fp, LOCK_EX)) {

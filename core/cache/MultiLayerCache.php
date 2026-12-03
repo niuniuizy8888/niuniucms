@@ -57,12 +57,16 @@ class MultiLayerCache
     private static $breakerOpen = [];
     /** @var array<string,array<string,int>> 熔断窗口内漏删的键（driver => [key => 入队时间]），恢复后补删 */
     private static $breakerPending = [];
+    /** @var array<string,int> 熔断窗口内漏执行的整层 clear（driver => 入队时间），恢复后优先清空 */
+    private static $breakerClearPending = [];
     /** @var int 待补删集合每驱动上限（超限按最早入队截断，极端流量下的妥协） */
     private const PENDING_DELETE_CAP = 500;
     /** @var int 熔断器冷却时间（秒） */
     private $breakerCooldown = 30;
     /** @var string|null 熔断器锁文件路径 */
     private $breakerLockFile = null;
+    /** @var string 站点私有文件锁目录 */
+    private $fileLockDir = '';
 
     /**
      * @param array $layerConfig 层级配置 [['driver' => ..., 'config' => [...]], ...]
@@ -73,9 +77,11 @@ class MultiLayerCache
         $this->maxAttempts = $options['maxAttempts'] ?? 5;
         $this->lockTtl    = $options['lockTtl'] ?? 10;
 
-        // 熔断器状态文件（JSON，不受 OPcache 缓存滞后影响）
+        // 熔断器状态文件（JSON，不受 OPcache 缓存滞后影响）与站点私有文件锁目录
         $cachePath = _SERVER('conf')['cache_path'] ?? './runtime/cache/';
-        $this->breakerLockFile = rtrim($cachePath, '/') . '/.breaker_state.json';
+        $cleanBase = rtrim((string)$cachePath, '/\\');
+        $this->breakerLockFile = $cleanBase . '/.breaker_state.json';
+        $this->fileLockDir = $cleanBase . '/locks';
         $this->loadBreakerState();
 
         if (empty($layerConfig)) {
@@ -112,40 +118,99 @@ class MultiLayerCache
 
     // ==================== 熔断器（Circuit Breaker） ====================
 
+    private static function driverOpFailed($layer): bool
+    {
+        return is_object($layer) && method_exists($layer, 'lastOpFailed') && $layer->lastOpFailed();
+    }
+
     /**
      * 从锁文件加载熔断器状态（跨请求共享）
      */
     private function loadBreakerState(): void
     {
-        if (!$this->breakerLockFile) return;
-        if (!file_exists($this->breakerLockFile)) return;
+        if (!$this->breakerLockFile || !is_file($this->breakerLockFile)) return;
         $raw = @file_get_contents($this->breakerLockFile);
         if (!is_string($raw) || $raw === '') return;
         $data = json_decode($raw, true);
         if (is_array($data)) {
             if (isset($data['tripped']) && is_array($data['tripped'])) self::$breakerOpen = $data['tripped'];
             if (isset($data['pending']) && is_array($data['pending'])) self::$breakerPending = $data['pending'];
+            if (isset($data['pending_clear']) && is_array($data['pending_clear'])) self::$breakerClearPending = $data['pending_clear'];
         }
     }
 
     /**
-     * 持久化熔断器状态到锁文件（原子临时文件 + rename，避免并发半写与 OPcache 延迟）
+     * 排他锁下读-并-写熔断器状态文件，消除多进程并发写互相覆盖 tripped / pending / pending_clear
      */
-    private function saveBreakerState(): void
+    private function mutateBreakerState(?callable $mutator = null): void
     {
-        if (!$this->breakerLockFile) return;
+        if (!$this->breakerLockFile) {
+            if ($mutator !== null) $mutator();
+            return;
+        }
         $dir = dirname($this->breakerLockFile);
-        if (!is_dir($dir)) @mkdir($dir, 0777, true);
-        $content = json_encode(['tripped' => self::$breakerOpen, 'pending' => self::$breakerPending]);
-        if ($content === false) return;
-        $tmp = $this->breakerLockFile . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
-        if (@file_put_contents($tmp, $content, LOCK_EX) !== false) {
-            if (!@rename($tmp, $this->breakerLockFile)) {
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
+        $lockFp = @fopen($this->breakerLockFile . '.lock', 'c');
+        if ($lockFp) {
+            @flock($lockFp, LOCK_EX);
+        }
+        try {
+            if (is_file($this->breakerLockFile)) {
+                $raw = @file_get_contents($this->breakerLockFile);
+                $disk = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+                if (is_array($disk)) {
+                    if (isset($disk['tripped']) && is_array($disk['tripped'])) {
+                        foreach ($disk['tripped'] as $drv => $ts) {
+                            $cur = self::$breakerOpen[$drv] ?? 0;
+                            if ((int)$ts > (int)$cur) self::$breakerOpen[$drv] = (int)$ts;
+                        }
+                    }
+                    if (isset($disk['pending']) && is_array($disk['pending'])) {
+                        foreach ($disk['pending'] as $drv => $map) {
+                            if (!is_array($map)) continue;
+                            foreach ($map as $k => $ts) {
+                                $cur = self::$breakerPending[$drv][(string)$k] ?? 0;
+                                if ((int)$ts > (int)$cur) self::$breakerPending[$drv][(string)$k] = (int)$ts;
+                            }
+                        }
+                    }
+                    if (isset($disk['pending_clear']) && is_array($disk['pending_clear'])) {
+                        foreach ($disk['pending_clear'] as $drv => $ts) {
+                            $cur = self::$breakerClearPending[$drv] ?? 0;
+                            if ((int)$ts > (int)$cur) self::$breakerClearPending[$drv] = (int)$ts;
+                        }
+                    }
+                }
+            }
+            if ($mutator !== null) {
+                $mutator();
+            }
+            $content = json_encode([
+                'tripped' => self::$breakerOpen,
+                'pending' => self::$breakerPending,
+                'pending_clear' => self::$breakerClearPending,
+            ]);
+            if ($content === false) return;
+            $tmp = $this->breakerLockFile . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+            if (@file_put_contents($tmp, $content, LOCK_EX) !== false) {
+                if (!@rename($tmp, $this->breakerLockFile)) {
+                    @copy($tmp, $this->breakerLockFile);
+                    @unlink($tmp);
+                }
+            } else {
                 @unlink($tmp);
             }
-        } else {
-            @unlink($tmp);
+        } finally {
+            if ($lockFp) {
+                @flock($lockFp, LOCK_UN);
+                @fclose($lockFp);
+            }
         }
+    }
+
+    private function saveBreakerState(): void
+    {
+        $this->mutateBreakerState(null);
     }
 
     /**
@@ -157,11 +222,13 @@ class MultiLayerCache
         $trippedAt = self::$breakerOpen[$driverName];
         if (time() - $trippedAt > $this->breakerCooldown) {
             // 冷却期已过，允许重试
-            unset(self::$breakerOpen[$driverName]);
-            $this->saveBreakerState();
-            // 恢复后先补删熔断窗口内漏删的键（审查修复）：窗口内 delete 被 skip，
-            // 若只恢复不补删，这些键的旧值会「复活」被 get 读到；若补删失败再次触发熔断，则本轮继续跳过。
-            $this->flushPendingDeletes($driverName);
+            $this->mutateBreakerState(static function () use ($driverName) {
+                unset(self::$breakerOpen[$driverName]);
+            });
+            $this->flushPendingClear($driverName);
+            if (!isset(self::$breakerOpen[$driverName])) {
+                $this->flushPendingDeletes($driverName);
+            }
             return isset(self::$breakerOpen[$driverName]);
         }
         return true;
@@ -173,9 +240,48 @@ class MultiLayerCache
     private function tripBreaker(string $driverName): void
     {
         if (isset(self::$breakerOpen[$driverName])) return; // 已熔断
-        self::$breakerOpen[$driverName] = time();
-        $this->saveBreakerState();
+        $now = time();
+        $this->mutateBreakerState(static function () use ($driverName, $now) {
+            self::$breakerOpen[$driverName] = $now;
+        });
         $this->log('breaker_trip', '', $driverName, 0, "Circuit breaker open for {$this->breakerCooldown}s");
+    }
+
+    private function markPendingClear(string $driverName): void
+    {
+        if (!in_array($driverName, ['redis', 'memcached'], true)) return;
+        $now = time();
+        $this->mutateBreakerState(static function () use ($driverName, $now) {
+            self::$breakerClearPending[$driverName] = $now;
+        });
+    }
+
+    private function flushPendingClear(string $driverName): void
+    {
+        if (empty(self::$breakerClearPending[$driverName])) return;
+        $layer = $this->layerByName($driverName);
+        if (!$layer) {
+            $this->mutateBreakerState(static function () use ($driverName) {
+                unset(self::$breakerClearPending[$driverName]);
+            });
+            return;
+        }
+        $this->mutateBreakerState(static function () use ($driverName) {
+            unset(self::$breakerClearPending[$driverName], self::$breakerPending[$driverName]);
+        });
+        try {
+            $ok = $layer->clear() && !self::driverOpFailed($layer);
+            if (!$ok && in_array($driverName, ['redis', 'memcached'], true)) {
+                $this->tripBreaker($driverName);
+                $this->markPendingClear($driverName);
+            }
+        } catch (\Throwable $e) {
+            if (in_array($driverName, ['redis', 'memcached'], true)) {
+                $this->tripBreaker($driverName);
+                $this->markPendingClear($driverName);
+            }
+            $this->log('error', 'pending_clear', $driverName, 0, $e->getMessage());
+        }
     }
 
     /**
@@ -189,48 +295,38 @@ class MultiLayerCache
         return ($idx === false) ? null : $this->layers[$idx];
     }
 
-    /**
-     * 记录「熔断窗口内漏处理」的键（driver => key => 入队时间），跨进程随熔断状态一起落盘。
-     * 两个来源：① delete/deleteMultiple 期间该层被熔断跳过（漏删）；② set/setMultiple 期间被跳过
-     * （漏写 ⇒ 该层留着**旧值**，恢复后会遮蔽其它共享层的新值，见 set() 内注释）。两者处置相同：
-     * 恢复（半开）时对这些键执行 delete，让下层新值立即生效。
-     * 每驱动上限 PENDING_DELETE_CAP：超限按最早入队截断（极端流量下的妥协，被截断的键靠自身 TTL 收敛）。
-     * @param string $driverName 驱动名
-     * @param array  $keys       逻辑键列表
-     * @return void
-     */
     private function addPendingDeletes(string $driverName, array $keys): void
     {
-        foreach ($keys as $k) {
-            self::$breakerPending[$driverName][(string)$k] = time();
-        }
-        if (isset(self::$breakerPending[$driverName]) && count(self::$breakerPending[$driverName]) > self::PENDING_DELETE_CAP) {
-            asort(self::$breakerPending[$driverName]); // 按入队时间升序
-            self::$breakerPending[$driverName] = array_slice(self::$breakerPending[$driverName], -self::PENDING_DELETE_CAP, null, true);
-        }
-        $this->saveBreakerState();
+        $now = time();
+        $this->mutateBreakerState(static function () use ($driverName, $keys, $now) {
+            foreach ($keys as $k) {
+                self::$breakerPending[$driverName][(string)$k] = $now;
+            }
+            if (isset(self::$breakerPending[$driverName]) && count(self::$breakerPending[$driverName]) > self::PENDING_DELETE_CAP) {
+                asort(self::$breakerPending[$driverName]); // 按入队时间升序
+                self::$breakerPending[$driverName] = array_slice(self::$breakerPending[$driverName], -self::PENDING_DELETE_CAP, null, true);
+            }
+        });
     }
 
-    /**
-     * 熔断恢复后的补删：把 pending 里该驱动的键一次性 deleteMultiple 掉，防旧值复活。
-     * 补删失败（驱动仍不可用）→ 重新熔断并把键放回 pending，等下一轮冷却后再试。
-     * 只对 redis/memcached 生效（pending 只记录这两个驱动，见 delete/deleteMultiple）。
-     * @param string $driverName 驱动名
-     * @return void
-     */
     private function flushPendingDeletes(string $driverName): void
     {
         if (empty(self::$breakerPending[$driverName])) return;
         $layer = $this->layerByName($driverName);
         if (!$layer) {
-            unset(self::$breakerPending[$driverName]);
-            $this->saveBreakerState();
+            $this->mutateBreakerState(static function () use ($driverName) {
+                unset(self::$breakerPending[$driverName]);
+            });
             return;
         }
-        $keys = array_keys(self::$breakerPending[$driverName]);
-        unset(self::$breakerPending[$driverName]);
+        $keys = [];
+        $this->mutateBreakerState(static function () use ($driverName, &$keys) {
+            $keys = array_keys(self::$breakerPending[$driverName] ?? []);
+            unset(self::$breakerPending[$driverName]);
+        });
+        if (empty($keys)) return;
         try {
-            $r = $layer->deleteMultiple($keys);
+            $r = $layer->deleteMultiple($keys) && !self::driverOpFailed($layer);
             if (!$r && in_array($driverName, ['redis', 'memcached'], true)) {
                 $this->tripBreaker($driverName);
                 $this->addPendingDeletes($driverName, $keys);
@@ -242,7 +338,6 @@ class MultiLayerCache
             }
             $this->log('error', 'pending_flush', $driverName, 0, $e->getMessage());
         }
-        $this->saveBreakerState();
     }
 
     // ==================== 核心查询 ====================
@@ -304,14 +399,11 @@ class MultiLayerCache
             $lStart = microtime(true);
             try {
                 $val = $layer->get($key);
-                // null 表示未命中/驱动故障；false 按「合法缓存值」对待，不得归一成 null（语义上 false≠miss）。
-                // 注：当前全仓无 cache_set(..., false) 写入点——LikeService::check 已把结果归一成 1/0 入缓存，
-                //     早期注释拿它当例子已过时；此处的 false 分支属防御性契约，勿当现行数据流读。
-                // 本 get() 路径的熔断只在下面的 catch(\Throwable) 触发，不因 falsy 值误触发。
-                // ⚠ 这不是全局结论：delete()/deleteMultiple()/setMultiple() 对 redis/memcached 层的
-                //    falsy 返回**也会** tripBreaker。⚠ 已修（缺陷修复轮 A）：三个驱动已把「键不存在」
-                //    （miss）与「真故障」分开返回（Redis `del() !== false`、Memcached 本地结果码、
-                //    Apcu delete||!exists）——删除缺失键不再误熔断；这里的 falsy 判定现只吃到真故障。
+                if (in_array($name, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
+                    $this->tripBreaker($name);
+                    $this->log('error', $key, $name, 0, 'driver lastOpFailed');
+                    continue;
+                }
                 $elapsed = (microtime(true) - $lStart) * 1000;
                 if ($val !== null) {
                     // 命中（含 false 等合法 falsy 值）
@@ -381,6 +473,11 @@ class MultiLayerCache
             $lStart = microtime(true);
             try {
                 $vals = $layer->getMultiple($batch);
+                if (in_array($name, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
+                    $this->tripBreaker($name);
+                    $this->log('error', 'multi', $name, 0, 'driver lastOpFailed');
+                    continue;
+                }
             } catch (\Throwable $e) {
                 if (in_array($name, ['redis', 'memcached'], true)) $this->tripBreaker($name);
                 $this->log('error', 'multi', $name, 0, $e->getMessage());
@@ -538,6 +635,10 @@ class MultiLayerCache
             if ($this->isBreakerOpen($name)) continue;
             try {
                 $v = $layer->get($key);
+                if (in_array($name, array('redis', 'memcached'), true) && self::driverOpFailed($layer)) {
+                    $this->tripBreaker($name);
+                    continue;
+                }
                 if ($v !== null) return $v;
             } catch (\Throwable $e) {
                 if (in_array($name, array('redis', 'memcached'), true)) $this->tripBreaker($name);
@@ -549,13 +650,6 @@ class MultiLayerCache
     /**
      * 带防击穿的按调用回源：未命中时经 fetchWithAntiBreakdown（分布式锁 + 双查 + 退避）回源
      * 并回填；数据源返回 null 时缓存空值标记（nullTtl 窗口内不再重复回源）。
-     * 接线修复：原 setDataSource 注入入口已移除致 dataSource 恒 null、防击穿成为死代码，
-     * 现将回源改为每次调用传入，供 block_cache 等热键路径使用。
-     * @param string   $key     缓存键
-     * @param callable $source  数据源回调（返回数据；null=空值）
-     * @param int      $ttl     正常数据缓存秒数（0=默认）
-     * @param int      $nullTtl 空值标记秒数（默认 30）
-     * @return mixed
      */
     public function getWithSource(string $key, callable $source, int $ttl = 0, int $nullTtl = 30)
     {
@@ -564,11 +658,19 @@ class MultiLayerCache
 
         // 空值标记窗口内直接返回 null，不重复回源（get() 已将标记归一为 null，这里回查原始层）
         foreach ($this->layers as $layer) {
-            if (self::skipLayerForKey($layer->getName(), $key)) continue;
-            if ($this->isBreakerOpen($layer->getName())) continue; // 熔断层不再探测（避免每次回源都去连故障 Redis）
+            $name = $layer->getName();
+            if (self::skipLayerForKey($name, $key)) continue;
+            if ($this->isBreakerOpen($name)) continue; // 熔断层不再探测（避免每次回源都去连故障 Redis）
             try {
-                if ($layer->get($key) === self::NULL_MARKER) return null;
-            } catch (\Throwable $e) {}
+                $v = $layer->get($key);
+                if (in_array($name, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
+                    $this->tripBreaker($name);
+                    continue;
+                }
+                if ($v === self::NULL_MARKER) return null;
+            } catch (\Throwable $e) {
+                if (in_array($name, ['redis', 'memcached'], true)) $this->tripBreaker($name);
+            }
         }
 
         $prevSource   = $this->dataSource;
@@ -589,10 +691,6 @@ class MultiLayerCache
 
     /**
      * 设置缓存（写入所有层级）
-     *
-     * MySQL 层写懒惰：仅当**跨进程共享热层**（redis/memcached，见 SHARED_LAYERS）写入成功后，
-     * 才删除 MySQL 旧值而不写；static/apcu/yac 写成功不算（请求内 / sharedGet 不可见），
-     * 共享层熔断或写失败时同样照常写 MySQL——保证无 Redis 主机与 Redis 故障窗口内缓存仍能跨请求持久。
      */
     /** @return bool */
     public function set(string $key, $value, int $ttl = 0)
@@ -610,12 +708,6 @@ class MultiLayerCache
             }
             // 熔断器：跳过已知不可用的驱动
             if ($this->isBreakerOpen($name)) {
-                // ⚠ 恢复后必须让本层的**陈旧副本**失效（复核补修 S1「令牌遮蔽」）：
-                //   窗口内 set 只落到其它共享层（如 redis 熔断 → 只写 memcached），而 sharedGet()
-                //   取「第一个命中的共享层」（redis 优先）⇒ 恢复瞬间 redis 里的旧令牌会遮蔽
-                //   memcached 里的新令牌，页缓存失效判定被推迟到下一次 bump。
-                //   复用 pending 补删队列（键级、有上限、有跨进程落盘、恢复时自动 flush）：
-                //   恢复后删掉本层的旧副本，新值由下层立即可见，下一次 set 会重新填充本层。
                 if (in_array($name, ['redis', 'memcached'], true)) $this->addPendingDeletes($name, array($key));
                 continue;
             }
@@ -624,7 +716,6 @@ class MultiLayerCache
                 if ($r && in_array($name, self::SHARED_LAYERS, true)) {
                     $hotSet = true;
                 } elseif (!$r && in_array($name, ['redis', 'memcached'], true)) {
-                    // 写失败（Redis 中途故障）⇒ 熔断 + 登记补删防旧值复活；hotSet 保持 false ⇒ MySQL 照常写入
                     $this->tripBreaker($name);
                     $this->addPendingDeletes($name, array($key));
                 }
@@ -643,13 +734,6 @@ class MultiLayerCache
 
     /**
      * 删除缓存（所有层级）
-     *
-     * 始终删除所有层级（包括 MySQL），$hotDel 优化已被移除：
-     * MySQL 层可能残留在回填阶段写入的数据，跳过会导致脏读复活。
-     * ⚠ 熔断窗口补偿（审查修复）：redis/memcached 熔断期间本层被跳过 ⇒ 该层旧值未删，
-     *   恢复后会被 get 读到（脏数据复活）。现把跳过的键记入 pending 待补删集合
-     *   （随 .breaker_state.php 跨进程落盘），恢复时由 flushPendingDeletes 补删；
-     *   删除失败（触发熔断）同样记录。
      */
     public function delete(string $key): bool
     {
@@ -683,41 +767,43 @@ class MultiLayerCache
     }
 
     /**
-     * 清空所有缓存
+     * 清空所有缓存（熔断层记录 pending_clear，恢复后优先清空防旧值复活）
      */
     public function clear(): bool
     {
         $ok = true;
+        $this->expiryCache = [];
         foreach ($this->layers as $layer) {
             $name = $layer->getName();
-            if ($this->isBreakerOpen($name)) continue;
-            try { $ok = $layer->clear() && $ok; } catch (\Throwable $e) { $ok = false; }
+            if ($this->isBreakerOpen($name)) {
+                if (in_array($name, ['redis', 'memcached'], true)) {
+                    $this->markPendingClear($name);
+                }
+                continue;
+            }
+            try {
+                $r = $layer->clear() && !self::driverOpFailed($layer);
+                if (!$r && in_array($name, ['redis', 'memcached'], true)) {
+                    $this->tripBreaker($name);
+                    $this->markPendingClear($name);
+                }
+                $ok = $r && $ok;
+            } catch (\Throwable $e) {
+                if (in_array($name, ['redis', 'memcached'], true)) {
+                    $this->tripBreaker($name);
+                    $this->markPendingClear($name);
+                }
+                $ok = false;
+            }
         }
         return $ok;
     }
 
     // ==================== 防缓存击穿 ====================
 
-    /**
-     * 防击穿查询流程：
-     * 1. 尝试获取分布式锁
-     * 2. 双查：获取锁后再查一次缓存（防止其他请求已回填）
-     * 3. 仍未命中则查数据源并回填
-     * 4. 释放锁
-     */
     /** @return mixed */
     private function fetchWithAntiBreakdown(string $key)
     {
-        // 上线前审计修复（VULN-H01，线上首页挂死根因）：**请求级回源重入保护**。
-        // 现场：CateService::channelVideoCache('channel_video_1_18') 未命中 → 加锁 → 调
-        // channelVideo() → ... → QueryService::channelVideoList() → 再次 channelVideoCache()
-        // 请求**同一个键**；分布式锁不可重入 ⇒ 第二次拿不到锁 → 退避重试 maxAttempts 次 →
-        // giveup 分支再调一次 dataSource → 递归放大。单请求即耗尽
-        // request_terminate_timeout=100s 并占住一个 FPM worker，并发约 200 即打满
-        // pm.max_children（实测 slow.log 栈帧 + 计数器：get=48 fetch=28 giveup=23 全部卡在
-        // 同一 key 的自锁等待上，无 DS 完成输出=数据源从未跑完）。
-        // 语义：同一个键在**本请求内**已处于回源中时，嵌套调用不得再次抢锁/回源，
-        // 直接返回 null（调用方自行计算或降级），从根上消除自死锁与递归放大。
         static $inFlight = array();
         if (isset($inFlight[$key])) {
             $this->log('reentry_skip', $key, 'datasource');
@@ -744,17 +830,22 @@ class MultiLayerCache
                 try {
                     // 双查：获取锁后再查一次（跳过空值标记）
                     foreach ($this->layers as $layer) {
-                        if (self::skipLayerForKey($layer->getName(), $key)) continue;
-                        if ($this->isBreakerOpen($layer->getName())) continue;
+                        $lname = $layer->getName();
+                        if (self::skipLayerForKey($lname, $key)) continue;
+                        if ($this->isBreakerOpen($lname)) continue;
                         try {
                             $val = $layer->get($key);
-                            // falsy 中的 false 按合法缓存值对待，不归一成 null（false≠miss；
-                            // 现行写入点无 false，LikeService::check 已归一 1/0，早期例证已过时）
+                            if (in_array($lname, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
+                                $this->tripBreaker($lname);
+                                continue;
+                            }
                             if ($val !== null && $val !== self::NULL_MARKER) {
-                                $this->log('double_check_hit', $key, $layer->getName());
+                                $this->log('double_check_hit', $key, $lname);
                                 return $val;
                             }
-                        } catch (\Throwable $e) {}
+                        } catch (\Throwable $e) {
+                            if (in_array($lname, ['redis', 'memcached'], true)) $this->tripBreaker($lname);
+                        }
                     }
 
                     // 查数据源
@@ -785,8 +876,6 @@ class MultiLayerCache
         }
 
         $this->log('giveup', $key, 'lock', 0, "max attempts {$this->maxAttempts} exhausted");
-        // R7 修复：锁竞争超时不再直接返回 null（调用方会拿到空块）——无锁回源一次（best-effort），
-        // 并发下可能重复回源，但优于返回空；数据源返回 null 时写空值标记防重复回源。
         if ($this->dataSource !== null) {
             try {
                 $data = ($this->dataSource)();
@@ -801,25 +890,17 @@ class MultiLayerCache
 
     // ==================== Lock 管理 ====================
 
-    /**
-     * 抢「回源防击穿锁」（非阻塞）：抢到才允许本进程去查数据源，抢不到走等待/无锁兜底路径。
-     * 两档实现，优先级不可调换：
-     *  - 只要层级里存在 RedisDriver 就一律用它加锁（`SET key token NX EX ttl`），
-     *    并且**无论本次抢到与否**都把 lockMode[$key] 登记成 redis —— 本实例若此前已持有该锁，
-     *    后续 unlock() 必须走 RedisDriver 的 token CAS 才删得掉自己的锁；
-     *    越权释放由 unlock 的 token 比对兜底（非持有者拿不到 token → false）。
-     *    刻意**不回退文件锁**：跨节点会双持（两边都以为拿到了锁），防击穿形同虚设。
-     *  - 完全没有 Redis 层时才回退本机 flock（`LOCK_EX | LOCK_NB`，锁文件落系统临时目录、
-     *    按 key 的 md5 命名），**只有单节点语义**，多机部署下不互斥。
-     * 拿不到锁不等待、不重试、不抛错，直接返回 false；文件锁句柄留在 $this->lockFp 里等 unlock/析构释放。
-     * @param string $key 缓存键（同时决定锁名）
-     * @param int|null $ttl 锁存活秒数；传 NULL 或小于 1 用实例默认 $this->lockTtl
-     * @return bool TRUE = 抢到（Redis 档下含「本实例已持有」由 token 语义判定）；FALSE = 未抢到或加锁失败
-     */
+    private function lockFilePath(string $key): string
+    {
+        $dir = $this->fileLockDir !== '' ? $this->fileLockDir : './runtime/cache/locks';
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
+        return $dir . '/mlc_' . md5($key) . '.lock';
+    }
+
     private function acquireLock(string $key, ?int $ttl = null): bool
     {
         $ttl = ($ttl !== null && $ttl > 0) ? $ttl : $this->lockTtl;
-        // 存在且未熔断的 Redis 驱动优先使用 Redis 锁；Redis 熔断开路时回退本机 flock，避免每次阻塞等待
+        // 存在且未熔断的 Redis 驱动优先使用 Redis 锁；连接不可达时立即熔断并回退本机 flock，消除无意义阻塞等待
         foreach ($this->layers as $layer) {
             if ($layer instanceof RedisDriver) {
                 if ($this->isBreakerOpen('redis')) {
@@ -827,6 +908,11 @@ class MultiLayerCache
                 }
                 try {
                     $ok = $layer->lock($key, $ttl);
+                    if (!$ok && self::driverOpFailed($layer)) {
+                        $this->tripBreaker('redis');
+                        $this->log('error', $key, 'redis', 0, 'redis lock connection failed');
+                        break;
+                    }
                     $this->lockMode[$key] = 'redis';
                     return $ok;
                 } catch (\Throwable $e) {
@@ -836,9 +922,9 @@ class MultiLayerCache
                 }
             }
         }
-        // 无 Redis：回退本机 flock（单节点语义）
-        $tmp = sys_get_temp_dir() . '/mlc_' . md5($key) . '.lock';
-        $fp = @fopen($tmp, 'w');
+        // 无 Redis 或 Redis 已熔断：回退站点私有目录 flock（'c' 模式且解锁不 unlink，避免 inode 竞态）
+        $tmp = $this->lockFilePath($key);
+        $fp = @fopen($tmp, 'c');
         if ($fp) {
             if (@flock($fp, LOCK_EX | LOCK_NB)) {
                 $this->lockFp[$key] = $fp;
@@ -855,13 +941,6 @@ class MultiLayerCache
     /** @var array 每个锁的获取机制（redis/file），释放必须与获取同机制 */
     private $lockMode = [];
 
-    /**
-     * 释放内部防击穿锁：必须与获取时同机制——acquireLock() 已把 lockMode 登记为 redis 的键，
-     * 走 RedisDriver::unlock() 的 token CAS（只删自己 token 的键，越权释放返回 false）；
-     * 登记为 file 的键则 flock 解锁并关闭删除临时文件。无论成否都注销 lockMode/lockFp 登记。
-     * @param string $key 锁键（含 '_lock:' 前缀的内部键）
-     * @return bool 是否真正释放；redis unlock 失败时锁残留在 Redis 上等 TTL 自然过期
-     */
     private function releaseLock(string $key): bool
     {
         $mode = $this->lockMode[$key] ?? '';
@@ -873,7 +952,6 @@ class MultiLayerCache
         } elseif (isset($this->lockFp[$key])) {
             @flock($this->lockFp[$key], LOCK_UN);
             @fclose($this->lockFp[$key]);
-            @unlink(sys_get_temp_dir() . '/mlc_' . md5($key) . '.lock');
             unset($this->lockFp[$key]);
             $released = true;
         }

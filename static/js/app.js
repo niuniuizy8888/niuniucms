@@ -15,7 +15,9 @@ xn.intval = function (s) {
 };
 
 xn.htmlspecialchars = function (s) {
-    return s.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
 };
 
 xn.strtolower = function (s) {
@@ -147,15 +149,23 @@ $.xpost = function (url, postdata, callback, progress_callback) {
 
 $.alert = function (body, timeout, options) {
     /* 统一弹窗：自动判定类型 + 自动关闭 + 兼容旧链式 $.alert(msg).delay(1000).location() */
-    var type = 'info', title = '提示';
-    if (typeof body === 'string') {
-        if (body.indexOf('成功') !== -1 || /^(ok|success)/i.test(body)) { type = 'success'; title = '操作成功'; }
-        else if (body.indexOf('失败') !== -1 || body.indexOf('error') !== -1) { type = 'danger'; title = '操作失败'; }
+    options = options || {};
+    var type = options.type || 'info', title = options.title || '提示信息';
+    if (!options.type && typeof body === 'string') {
+        if (body.indexOf('成功') !== -1 || /^(ok|success)/i.test(body)) { type = 'success'; title = options.title || '操作成功'; }
+        else if (body.indexOf('失败') !== -1 || body.indexOf('错误') !== -1 || body.indexOf('error') !== -1) { type = 'danger'; title = options.title || '操作失败'; }
+        else if (body.indexOf('请') === 0 || body.indexOf('不能') !== -1 || body.indexOf('无权') !== -1 || body.indexOf('非法') !== -1) { type = 'warning'; title = options.title || '操作提示'; }
     }
-    var m = $.modal(type, title, String(body == null ? '' : body), { confirmText: '关闭' });
-    /* 自动关闭：成功 1.2s，其他 2.5s；显式 timeout 优先 */
-    var auto = (typeof timeout == 'number' && timeout >= 0) ? timeout * 1000 : (type === 'success' ? 1200 : 2500);
-    setTimeout(function () { if (m && m.close) m.close(); }, auto);
+    var m = $.modal(type, title, String(body == null ? '' : body), {
+        confirmText: options.confirmText || '我知道了',
+        showCancel: false,
+        onConfirm: options.onConfirm
+    });
+    /* 自动关闭：成功 1.6s，其他 3.2s；timeout=0 表示不自动关闭；显式 timeout 优先 */
+    var auto = (typeof timeout == 'number') ? (timeout > 0 ? timeout * 1000 : 0) : (type === 'success' ? 1600 : 3200);
+    if (auto > 0) {
+        setTimeout(function () { if (m && m.close) m.close(); }, auto);
+    }
     /* 返回伪链式对象，兼容旧代码 $.alert(msg).delay(ms).location(href) */
     var chain = {
         _delay: 0,
@@ -268,29 +278,6 @@ $.fn.fieldAlert = function (message) {
 /* 兼容别名：仅在未被 Bootstrap 覆盖时生效（新页面请一律走 fieldAlert） */
 $.fn.alert = $.fn.fieldAlert;
 
-/* Bootstrap 5 兼容：补上 Bootstrap 4 的 .button() API（BS5 已移除） */
-if (typeof $.fn.button === 'undefined') {
-    $.fn.button = function (action) {
-        return this.each(function () {
-            var btn = $(this);
-            if (action === 'loading') {
-                btn.data('_orig_text', btn.text() || btn.val());
-                var loadingText = btn.attr('data-loading-text') || btn.data('_orig_text') + '...';
-                btn.prop('disabled', true);
-                if (btn.is('input')) btn.val(loadingText); else btn.text(loadingText);
-            } else if (action === 'reset') {
-                btn.prop('disabled', false);
-                var orig = btn.data('_orig_text');
-                if (orig) { if (btn.is('input')) btn.val(orig); else btn.text(orig); }
-            }
-            // 'string' action (set text) — Bootstrap 4 直接设文本
-            else if (typeof action === 'string') {
-                if (btn.is('input')) btn.val(action); else btn.text(action);
-            }
-        });
-    };
-}
-
 /********************* 事件绑定 ************************/
 
 body.on('keyup', 'form', function (e) {
@@ -368,26 +355,32 @@ function showAlert(opts) {
     }
 
     var icons = {
-        success: '<i class="fe fe-check-circle"></i>',
-        info: '<i class="fe fe-info"></i>',
-        warning: '<i class="fe fe-alert-triangle"></i>',
-        danger: '<i class="fe fe-x-circle"></i>'
+        success: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
+        info:    '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+        warning: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+        danger:  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>'
     };
     var btnConfigs = {
         success: { cls: 'btn-success', confirm: '确定', showCancel: false },
         info:    { cls: 'btn-primary', confirm: '确定', showCancel: false },
         warning: { cls: 'btn-warning', confirm: '确认', showCancel: true, cancel: '取消' },
-        danger:  { cls: 'btn-danger',  confirm: '重试', showCancel: true, cancel: '取消' }
+        danger:  { cls: 'btn-danger',  confirm: '确定', showCancel: true, cancel: '取消' }
     };
     var safeType = Object.prototype.hasOwnProperty.call(btnConfigs, type) ? type : 'info';
     var cfg = btnConfigs[safeType];
+    var showCancel = (typeof opts.showCancel === 'boolean') ? opts.showCancel : cfg.showCancel;
     var confirmLabel = opts.confirmText || cfg.confirm;
+    var modalSeq = (showAlert._seq = (showAlert._seq || 0) + 1);
+    var titleId = 'nn-modal-title-' + modalSeq;
+    var keyNs = 'keydown.nnmodal_' + modalSeq;
+    var prevFocus = document.activeElement;
+    var closing = false;
 
-    var overlay = $('<div class="nn-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="nn-modal-title">\
+    var overlay = $('<div class="nn-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="' + titleId + '">\
         <div class="nn-modal-box">\
             <div class="nn-modal-head">\
                 <div class="nn-modal-icon ' + safeType + '">' + icons[safeType] + '</div>\
-                <div class="nn-modal-title" id="nn-modal-title"></div>\
+                <div class="nn-modal-title" id="' + titleId + '"></div>\
             </div>\
             <div class="nn-modal-body"></div>\
             <div class="nn-modal-foot"></div>\
@@ -396,37 +389,65 @@ function showAlert(opts) {
     overlay.find('.nn-modal-body').text(String(message));
 
     var foot = overlay.find('.nn-modal-foot');
-    if (cfg.showCancel) {
+    if (showCancel) {
         foot.append($('<button type="button" class="btn btn-outline-secondary nn-modal-cancel"></button>').text(cfg.cancel));
     }
     foot.append($('<button type="button" class="btn ' + cfg.cls + ' nn-modal-confirm"></button>').text(String(confirmLabel)));
 
     var closeModal = function (callback) {
+        if (closing) return;
+        closing = true;
+        $(document).off(keyNs);
         overlay.find('.nn-modal-box').css('animation', 'nnFadeIn 0.15s ease reverse');
         overlay.css('animation', 'nnFadeIn 0.15s ease reverse');
         setTimeout(function () {
             overlay.remove();
-            $(document).off('keydown.nnmodal');
+            if ($('.nn-modal-overlay').length === 0 && prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+                try { prevFocus.focus(); } catch (err) {}
+            }
             if (callback) callback();
         }, 150);
     };
 
     /* 聚焦主按钮 */
-    setTimeout(function () { overlay.find('.nn-modal-confirm').focus(); }, 50);
+    setTimeout(function () {
+        if (!closing) overlay.find('.nn-modal-confirm').focus();
+    }, 50);
 
     overlay.find('.nn-modal-confirm').on('click', function () { closeModal(opts.onConfirm); });
     overlay.find('.nn-modal-cancel').on('click', function () { closeModal(opts.onCancel); });
 
-    /* Enter → 主按钮，Esc → 取消/关闭 */
-    $(document).on('keydown.nnmodal', function (e) {
+    /* 仅顶层模态框响应键盘：Tab 焦点限制在对话框内，聚焦取消按钮时按 Enter 走取消 */
+    $(document).on(keyNs, function (e) {
+        if ($('.nn-modal-overlay').last()[0] !== overlay[0]) return;
+        if (e.key === 'Tab') {
+            var focusables = overlay.find('button:not(:disabled)');
+            if (focusables.length > 0) {
+                var first = focusables[0], last = focusables[focusables.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                    e.preventDefault();
+                    last.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
         if (e.key === 'Escape') {
             e.preventDefault();
-            if (cfg.showCancel) { closeModal(opts.onCancel); }
+            if (showCancel) { closeModal(opts.onCancel); }
             else { closeModal(opts.onConfirm); }
+            return;
         }
         if (e.key === 'Enter') {
-            e.preventDefault();
-            closeModal(opts.onConfirm);
+            if ($(document.activeElement).closest('.nn-modal-cancel').length || $(e.target).closest('.nn-modal-cancel').length) {
+                e.preventDefault();
+                closeModal(opts.onCancel);
+            } else {
+                e.preventDefault();
+                closeModal(opts.onConfirm);
+            }
         }
     });
 
@@ -441,6 +462,7 @@ $.modal = function (type, title, message, options) {
         title: title,
         message: message,
         confirmText: options.confirmText,
+        showCancel: options.showCancel,
         onConfirm: options.onConfirm,
         onCancel: options.onCancel
     });
@@ -453,6 +475,144 @@ $.success = function (msg, cb) { return $.modal('success', '操作成功', msg, 
 $.info = function (msg, cb) { return $.modal('info', '提示信息', msg, { onConfirm: cb }); };
 $.warning = function (msg, cb) { return $.modal('warning', '操作警告', msg, { showCancel: true, onConfirm: cb }); };
 $.danger = function (msg, cb) { return $.modal('danger', '操作失败', msg, { showCancel: true, onConfirm: cb }); };
+
+/**
+ * 原生 <dialog> 确认对话框（支持回调或 Promise await，安全取消按钮默认聚焦，Esc/关闭自动释放并重置 returnValue）
+ * @param {string|object} opts 提示文案或配置对象 { title, sub, message, tone: 'danger'|'warning'|'primary', confirmText, cancelText, cards: [{label, text}], callout }
+ * @param {function} [onConfirm] 点击确认后的回调
+ * @returns {Promise<boolean>}
+ */
+var _nnConfirmSeq = 0;
+window.nnConfirm = $.confirm = function (opts, onConfirm) {
+    if (typeof opts === 'string') {
+        opts = { message: opts };
+    }
+    opts = opts || {};
+    var tone = opts.tone || 'danger';
+    var titleText = opts.title || (tone === 'primary' ? '请确认操作' : '确认执行此操作？');
+    var confirmText = opts.confirmText || (tone === 'danger' ? '确认删除' : '确定执行');
+    var cancelText = opts.cancelText || '取消';
+    var btnClass = tone === 'danger' ? 'btn-danger' : (tone === 'warning' ? 'btn-warning' : 'btn-primary');
+
+    return new Promise(function (resolve) {
+        if (typeof HTMLDialogElement === 'undefined' || !HTMLDialogElement.prototype.showModal) {
+            var ok = window.confirm(opts.message || titleText);
+            if (ok && typeof onConfirm === 'function') onConfirm();
+            resolve(ok);
+            return;
+        }
+        var uid = ++_nnConfirmSeq;
+        var titleId = 'nnConfirmTitle_' + uid;
+        var dialog = document.createElement('dialog');
+        dialog.className = 'nn-dialog';
+        dialog.setAttribute('aria-labelledby', titleId);
+
+        var head = document.createElement('div');
+        head.className = 'nn-dialog-head';
+        var iconWrap = document.createElement('div');
+        iconWrap.className = 'nn-dialog-icon ' + (tone === 'danger' ? 'danger' : (tone === 'warning' ? 'warning' : 'primary'));
+        iconWrap.innerHTML = tone === 'primary'
+            ? '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>'
+            : '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+
+        var titleBox = document.createElement('div');
+        titleBox.style.minWidth = '0';
+        var h1 = document.createElement('h1');
+        h1.className = 'nn-dialog-title';
+        h1.id = titleId;
+        h1.textContent = String(titleText);
+        titleBox.appendChild(h1);
+        if (opts.sub) {
+            var subP = document.createElement('p');
+            subP.className = 'nn-dialog-sub';
+            subP.textContent = String(opts.sub);
+            titleBox.appendChild(subP);
+        }
+
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'nn-dialog-close';
+        closeBtn.setAttribute('aria-label', '关闭');
+        closeBtn.innerHTML = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+        closeBtn.addEventListener('click', function () { dialog.close('cancel'); });
+
+        head.appendChild(iconWrap);
+        head.appendChild(titleBox);
+        head.appendChild(closeBtn);
+
+        var body = document.createElement('div');
+        body.className = 'nn-dialog-body';
+        if (Array.isArray(opts.cards) && opts.cards.length > 0) {
+            var grid = document.createElement('div');
+            grid.className = 'nn-kv-compare';
+            opts.cards.forEach(function (item) {
+                if (!item) return;
+                var card = document.createElement('div');
+                card.className = 'nn-kv-card';
+                if (item.label) {
+                    var st = document.createElement('strong');
+                    st.textContent = String(item.label);
+                    card.appendChild(st);
+                }
+                card.appendChild(document.createTextNode(String(item.text == null ? '' : item.text)));
+                grid.appendChild(card);
+            });
+            body.appendChild(grid);
+        }
+        if (opts.callout) {
+            var co = document.createElement('div');
+            co.className = 'nn-callout warn';
+            co.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+            var coSpan = document.createElement('div');
+            coSpan.textContent = String(opts.callout);
+            co.appendChild(coSpan);
+            body.appendChild(co);
+        }
+        if (opts.message) {
+            var msgEl = document.createElement('div');
+            msgEl.style.whiteSpace = 'pre-line';
+            msgEl.textContent = String(opts.message);
+            body.appendChild(msgEl);
+        }
+
+        var foot = document.createElement('form');
+        foot.method = 'dialog';
+        foot.className = 'nn-dialog-foot';
+        var cancelBtn = document.createElement('button');
+        cancelBtn.type = 'submit';
+        cancelBtn.value = 'cancel';
+        cancelBtn.className = 'btn btn-secondary';
+        cancelBtn.autofocus = true;
+        cancelBtn.textContent = String(cancelText);
+
+        var okBtn = document.createElement('button');
+        okBtn.type = 'submit';
+        okBtn.value = 'confirm';
+        okBtn.className = 'btn ' + btnClass;
+        okBtn.textContent = String(confirmText);
+
+        foot.appendChild(cancelBtn);
+        foot.appendChild(okBtn);
+
+        dialog.appendChild(head);
+        dialog.appendChild(body);
+        dialog.appendChild(foot);
+        document.body.appendChild(dialog);
+
+        dialog.addEventListener('close', function () {
+            var choice = dialog.returnValue;
+            dialog.returnValue = '';
+            dialog.remove();
+            var confirmed = (choice === 'confirm');
+            if (confirmed && typeof onConfirm === 'function') {
+                onConfirm();
+            }
+            resolve(confirmed);
+        });
+
+        dialog.showModal();
+    });
+};
 
 /* ============================================
    后台布局交互（侧栏、菜单、全屏、折叠）

@@ -191,7 +191,8 @@ class ApiViewService
         $batch_link = url('api-batch', array('batch_id' => $batch_id), TRUE);
 
         if ('preview' === $stage) {
-            $previewData = \App\Service\Collection\ApiImportService::preview($code, $update_scope);
+            $forceRefresh = !empty($_POST['refresh']);
+            $previewData = \App\Service\Collection\ApiImportService::preview($code, $update_scope, $forceRefresh);
             return array(
                 'preview' => $previewData['preview'],
                 'update_scope_options' => $previewData['update_scope_options'],

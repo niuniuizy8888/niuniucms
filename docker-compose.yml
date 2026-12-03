@@ -21,7 +21,7 @@ services:
       NN_DB_PORT: "3306"
       NN_DB_NAME: ${NN_DB_NAME:-nncms}
       NN_DB_USER: ${NN_DB_USER:-nncms}
-      NN_DB_PASSWORD: ${NN_DB_PASSWORD:-nncms_change_me}
+      NN_DB_PASSWORD: ${NN_DB_PASSWORD:?Set NN_DB_PASSWORD in .env}
       TZ: Asia/Shanghai
     volumes: &app_volumes
       - nncms_data:/var/www/nncms/data
@@ -57,8 +57,8 @@ services:
     environment:
       MYSQL_DATABASE: ${NN_DB_NAME:-nncms}
       MYSQL_USER: ${NN_DB_USER:-nncms}
-      MYSQL_PASSWORD: ${NN_DB_PASSWORD:-nncms_change_me}
-      MYSQL_ROOT_PASSWORD: ${NN_DB_ROOT_PASSWORD:-nncms_root_change_me}
+      MYSQL_PASSWORD: ${NN_DB_PASSWORD:?Set NN_DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${NN_DB_ROOT_PASSWORD:?Set NN_DB_ROOT_PASSWORD in .env}
       TZ: Asia/Shanghai
     volumes:
       - nncms_mysql:/var/lib/mysql

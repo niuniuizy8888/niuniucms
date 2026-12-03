@@ -464,14 +464,21 @@ class TemplateService
         }
         // M-1（R4）：验签前置闸（fail-closed）——主题包必须带商店 Ed25519 签名，校验覆盖已下载字节的 sha256；
         // 任一环节不通过即删临时包、不解压。签名经 X-Store-Sig 头随包下发（绑定实际交付字节）。
-        $sigChk = \App\Service\System\CloudOpsService::verifyStoreSignature((string)($dl['sha256'] ?? ''), (string)($dl['store_sig'] ?? ''));
+        $sigChk = \App\Service\System\CloudOpsService::verifyStorePackageSignature(
+            'theme',
+            (string)$dir,
+            '',
+            (string)($dl['sha256'] ?? ''),
+            (string)($dl['store_sig'] ?? ''),
+            intval($dl['store_sig_exp'] ?? 0)
+        );
         if (!$sigChk['ok']) {
             @unlink($savePath);
             self::templateLogError('ZipArchive error: theme signature rejected: ' . $sigChk['msg'] . ' ' . $downurl);
             return false;
         }
         $destpath = self::templateRoot();
-        is_dir($destpath) || mkdir($destpath, 0777, TRUE);
+        is_dir($destpath) || mkdir($destpath, 0755, TRUE);
         $zip = new \ZipArchive();
         if ($zip->open($savePath) !== TRUE) {
             self::templateLogError('ZipArchive error: cannot open ' . $savePath);

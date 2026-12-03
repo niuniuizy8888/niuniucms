@@ -7,8 +7,8 @@
                 <h2 class="card-title">重复视频检测</h2>
                 <div class="ms-auto d-flex gap-2">
                     <a href="<?php echo url('vod-list', '', TRUE); ?>" class="btn btn-primary btn-sm">返回视频管理</a>
-                    <button type="button" class="btn btn-success btn-sm" onclick="batchMerge('max')">合并到最大ID</button>
-                    <button type="button" class="btn btn-success btn-sm" onclick="batchMerge('min')">合并到最小ID</button>
+                    <button type="button" class="btn btn-success btn-sm" id="btnMergeMax" onclick="batchMerge('max')" <?php echo empty($duplicate_list) ? 'disabled' : ''; ?>>合并到最大ID</button>
+                    <button type="button" class="btn btn-success btn-sm" id="btnMergeMin" onclick="batchMerge('min')" <?php echo empty($duplicate_list) ? 'disabled' : ''; ?>>合并到最小ID</button>
                 </div>
             </div>
             <div class="card-body">
@@ -16,7 +16,7 @@
                     <table class="table">
                         <thead>
                             <tr>
-                                <th class="text-center" style="width:40px;"><input type="checkbox" id="select-all"></th>
+                                <th class="text-center" style="width:40px;"><input type="checkbox" id="select-all" aria-label="全选重复视频组" <?php echo empty($duplicate_list) ? 'disabled' : ''; ?>></th>
                                 <th class="text-center" style="width:80px;">组ID</th>
                                 <th>视频名称</th>
                                 <th class="text-center" style="width:100px;">重复数量</th>
@@ -46,17 +46,13 @@
     </div>
 </div>
 
-<form id="merge-form" action="<?php echo url('vod-duplicate');?>" method="post" style="display:none;">
-    <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
-    <input type="hidden" name="action" id="merge-action">
-    <input type="hidden" name="groups" id="merge-groups">
-</form>
-
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 <script>
 document.getElementById('select-all').addEventListener('change', function() {
     document.querySelectorAll('.group-checkbox').forEach(function(cb) { cb.checked = this.checked; }.bind(this));
 });
+var dupActionUrl = <?php echo json_encode(url('vod-duplicate', '', TRUE), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>;
+var dupToken = <?php echo json_encode((string)($safe_token ?? ''), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>;
 function batchMerge(type) {
     var checkboxes = document.querySelectorAll('.group-checkbox:checked');
     if (checkboxes.length === 0) { window.showToast('请选择要合并的视频组', 'warning'); return; }
@@ -64,10 +60,28 @@ function batchMerge(type) {
     checkboxes.forEach(function(cb) {
         groups.push({ group_vid: cb.value, vids: cb.dataset.vids });
     });
-    if (confirm('确定要执行批量合并操作吗？')) {
-        document.getElementById('merge-action').value = type === 'max' ? 'batch_merge_max' : 'batch_merge_min';
-        document.getElementById('merge-groups').value = encodeURIComponent(JSON.stringify(groups));
-        document.getElementById('merge-form').submit();
-    }
+    var ruleLabel = (type === 'max') ? '保留最大 VID 记录（合并其余重复项播放源并移除重复记录）' : '保留最小 VID 记录（合并其余重复项播放源并移除重复记录）';
+    window.nnConfirm({
+        title: '确认批量合并重复视频？',
+        message: '已勾选 ' + groups.length + ' 组同名视频。\n合并策略：' + ruleLabel,
+        tone: 'warning',
+        confirmText: '确认合并'
+    }, function () {
+        var $btns = $('#btnMergeMax, #btnMergeMin').prop('disabled', true);
+        $.xpost(dupActionUrl, {
+            safe_token: dupToken,
+            action: type === 'max' ? 'batch_merge_max' : 'batch_merge_min',
+            groups: encodeURIComponent(JSON.stringify(groups))
+        }, function (code, message) {
+            if (code == 0) {
+                var cleanMsg = String(message || '').replace(/<[^>]*>/g, '').trim() || ('成功合并 ' + groups.length + ' 组视频');
+                if (window.showToast) window.showToast(cleanMsg, 'success', 2000);
+                setTimeout(function () { window.location.reload(); }, 700);
+            } else {
+                $btns.prop('disabled', false);
+                $.alert(message || '合并失败');
+            }
+        });
+    });
 }
 </script>

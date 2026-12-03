@@ -60,13 +60,22 @@ $(function () {
         var postdata = jthis.serializeObject();
         $.xpost(jthis.attr('action'), postdata, function (code, message) {
             if (code == 0) {
-                var referer = String(postdata.referer || '');
+                var referer = String(postdata.referer || '').replace(/[\u0000-\u0020\u007f]+/g, '');
+                var safeRef = '';
+                if (/^\/(?![\/\\])/.test(referer)) {
+                    safeRef = referer;
+                } else if (/^https?:/i.test(referer)) {
+                    try {
+                        var u = new URL(referer, window.location.origin);
+                        if (u.origin === window.location.origin) safeRef = u.pathname + u.search + u.hash;
+                    } catch (e) {}
+                }
                 $.alert(message || '注册成功');
                 setTimeout(function () {
-                    if (referer) {
-                        window.location.href = referer;
+                    if (safeRef) {
+                        window.location.href = safeRef;
                     } else {
-                        window.location.reload();
+                        window.location.href = '/';
                     }
                 }, 1000);
             } else if (xn.is_number(code)) {

@@ -63,7 +63,7 @@ trait SetManageDanmuTrait
             if ($v === '') {
                 return '';
             }
-            if (!preg_match('#^(https?://|/)#i', $v) || preg_match('/[<>"\'`\x00-\x1F\x7F\\\\]/', $v)) {
+            if (!preg_match('#^(https?://|/(?![/\\\\]))#i', $v) || preg_match('/[<>"\'`\x00-\x1F\x7F\\\\]/', $v)) {
                 message(1, '广告地址仅支持 http/https 或站内相对路径');
             }
             return $v;

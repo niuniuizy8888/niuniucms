@@ -39,6 +39,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
     #[\ReturnTypeWillChange]
     public function read($id): string
     {
+        $akTag = \App\Service\Account\SessionService::authKeyTag();
         // 1. Redis 快路径（匿名 session）
         $redis = _sess_redis();
         if ($redis) {
@@ -47,13 +48,18 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                 if ($val !== false) {
                     $arr = @unserialize($val, ['allowed_classes' => false]);
                     if (is_array($arr)) {
-                        \App\Service\Account\SessionService::$loadedFrom = 'redis';
-                        if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
-                        if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
-                        $GLOBALS['g_session'] = $arr;
                         $raw = (string)($arr['data'] ?? '');
-                        \App\Service\Account\SessionService::$initialKeys = $raw !== '' ? array_keys(\App\Service\Account\SessionService::parseSessionData($raw)) : array();
-                        return $raw;
+                        $parsed = $raw !== '' ? \App\Service\Account\SessionService::parseSessionData($raw) : array();
+                        if (isset($parsed['_ak']) && !hash_equals($akTag, (string)$parsed['_ak'])) {
+                            $this->delRedis($id);
+                        } else {
+                            \App\Service\Account\SessionService::$loadedFrom = 'redis';
+                            if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
+                            if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
+                            $GLOBALS['g_session'] = $arr;
+                            \App\Service\Account\SessionService::$initialKeys = array_keys($parsed);
+                            return $raw;
+                        }
                     }
                 }
             } catch (\Throwable $e) {
@@ -68,17 +74,22 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             $arr = null;
         }
         if ($arr && is_array($arr)) {
-            \App\Service\Account\SessionService::$loadedFrom = 'mysql';
             if (!empty($arr['bigdata'])) {
                 $arr2 = session_data_read($id);
                 $arr['data'] = $arr2['data'] ?? $arr['data'];
             }
-            $GLOBALS['g_session'] = $arr;
-            if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
-            if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
             $raw = (string)($arr['data'] ?? '');
-            \App\Service\Account\SessionService::$initialKeys = $raw !== '' ? array_keys(\App\Service\Account\SessionService::parseSessionData($raw)) : array();
-            return $raw;
+            $parsed = $raw !== '' ? \App\Service\Account\SessionService::parseSessionData($raw) : array();
+            if (isset($parsed['_ak']) && !hash_equals($akTag, (string)$parsed['_ak'])) {
+                $this->delMySQL($id);
+            } else {
+                \App\Service\Account\SessionService::$loadedFrom = 'mysql';
+                $GLOBALS['g_session'] = $arr;
+                if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
+                if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
+                \App\Service\Account\SessionService::$initialKeys = array_keys($parsed);
+                return $raw;
+            }
         }
 
         // 3. 全新 session：不调用 sess_new（避免预建 MySQL 记录），
@@ -127,7 +138,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             } catch (\Throwable $e) {
                 $curData = '';
             }
-            if ($data !== '' || $curData !== '') {
+            if ($data !== '' || $curData !== '' || $uid > 0) {
                 $parsedCur = \App\Service\Account\SessionService::parseSessionData($curData);
                 $parsedNew = $data !== '' ? \App\Service\Account\SessionService::parseSessionData($data) : array();
                 $merged = $parsedCur;
@@ -139,6 +150,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                 foreach ($parsedNew as $k => $v) {
                     $merged[$k] = $v;
                 }
+                $merged['_ak'] = \App\Service\Account\SessionService::authKeyTag();
                 $data = $merged === $parsedCur ? $curData : \App\Service\Account\SessionService::buildSessionData($merged);
             }
             // P-9（2026-10-10 性能修复）：会话数据未变化时短路写库。
@@ -190,12 +202,45 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             }
             $cid = (int)_SESSION('cid');
             unset($_SESSION['uid'], $_SESSION['cid']);
-            $data and $data = (session_status() === PHP_SESSION_ACTIVE) ? session_encode() : '';
-            // 全新匿名纯浏览请求且无任何会话数据时不落 Redis/MySQL，防爬虫/压测写放大
-            if ('' === $data && 0 === $cid && \App\Service\Account\SessionService::$loadedFrom === 'none') {
+            $rawNew = ($data && session_status() === PHP_SESSION_ACTIVE) ? session_encode() : '';
+            $parsedNew = $rawNew !== '' ? \App\Service\Account\SessionService::parseSessionData($rawNew) : array();
+            \App\Service\Account\SessionService::stripTransientAnonKeys($parsedNew);
+            unset($parsedNew['uid']);
+            $redis = _sess_redis();
+            $parsedCur = array();
+            if ($redis && \App\Service\Account\SessionService::$loadedFrom === 'redis') {
+                try {
+                    $curVal = $redis->get('sess_' . $id);
+                    if ($curVal !== false) {
+                        $curArr = @unserialize($curVal, ['allowed_classes' => false]);
+                        if (is_array($curArr) && !empty($curArr['data'])) {
+                            $parsedCur = \App\Service\Account\SessionService::parseSessionData((string)$curArr['data']);
+                            \App\Service\Account\SessionService::stripTransientAnonKeys($parsedCur);
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    \App\Service\Account\SessionService::markRedisFail();
+                    $redis = null;
+                }
+            }
+            $merged = $parsedCur;
+            foreach (\App\Service\Account\SessionService::$initialKeys as $initKey) {
+                if (!array_key_exists($initKey, $parsedNew)) {
+                    unset($merged[$initKey]);
+                }
+            }
+            foreach ($parsedNew as $k => $v) {
+                $merged[$k] = $v;
+            }
+            unset($merged['_ak']);
+            if (!empty($merged)) {
+                $merged['_ak'] = \App\Service\Account\SessionService::authKeyTag();
+            }
+            $data = empty($merged) ? '' : \App\Service\Account\SessionService::buildSessionData($merged);
+            // 全新匿名纯浏览请求（已剔除 cid/page 等瞬态渲染键）无任何有效会话数据时不落 Redis/MySQL，防爬虫/压测写放大
+            if ('' === $data && \App\Service\Account\SessionService::$loadedFrom === 'none') {
                 return true;
             }
-            $redis = _sess_redis();
             $redisSaved = false;
             if ($redis) {
                 $all = [

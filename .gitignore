@@ -42,6 +42,8 @@ runtime/throttle/*
 !/template/default/html/.htaccess
 !/template/user/html/.htaccess
 !/data/.htaccess
+!/docker/.htaccess
+!/route/.htaccess
 404.html
 /index.html
 core/install.lock

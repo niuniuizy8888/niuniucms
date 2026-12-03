@@ -80,7 +80,7 @@ class ThrottleService
             $appPath = defined('APP_PATH') ? APP_PATH : dirname(dirname(dirname(dirname(__DIR__)))) . '/';
             $dir = $appPath . 'runtime/throttle';
         }
-        if (!is_dir($dir) && !@mkdir($dir, 0777, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
             return null;
         }
         $file = $dir . '/' . md5($rateKey . '|' . $window) . '.cnt'; // 键含窗口参数，防不同调用方读同一文件

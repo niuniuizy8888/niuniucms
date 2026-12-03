@@ -111,7 +111,7 @@ function nn_message($code, $message)
 // 加密密文**，再交 CloudOpsService 的 legacy 分支 core_decrypt。官方 niuniuzs/niuniucms 云端
 // 已按裁定退出后，该函数既无调用方、又让出厂包带着一份指向已停用云端的密文，故整体移除。
 // 云端数据现一律经 CloudOpsService：storeFetch() 取 {cloud_api}api.php（**不加密**）。
-function bull_mkdirss($path, $mode = 0777)
+function bull_mkdirss($path, $mode = 0755)
 {
     if (!is_dir(dirname($path))) {
         bull_mkdirss(dirname($path));
@@ -148,8 +148,18 @@ function bull_format_text($str, $allow_space = false)
  */
 function url_domain()
 {
-    $protocol = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? "https://" : "http://";
-    $host = $_SERVER['HTTP_HOST'];
+    $conf = function_exists('_SERVER') ? _SERVER('conf') : ($GLOBALS['conf'] ?? array());
+    $confArr = is_array($conf) ? $conf : array();
+    $protocol = (function_exists('http_is_https') ? http_is_https($confArr) : (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' && $_SERVER['HTTPS'] !== '0'))
+        ? 'https://'
+        : 'http://';
+    $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', (string)($_SERVER['HTTP_HOST'] ?? ''));
+    $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
+    if ('' === $host || (function_exists('http_host_allowed') && !http_host_allowed($host, $domain, $confArr))) {
+        $fallback = !empty($confArr['site_host']) ? (string)$confArr['site_host'] : (string)($_SERVER['SERVER_NAME'] ?? '');
+        $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $fallback);
+    }
+    if ('' === $host) $host = 'localhost';
     return $protocol . $host;
 }
 // block_*_page 分页渲染函数已迁移至 core/func/pagination.php

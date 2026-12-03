@@ -172,17 +172,27 @@ class TypeService
             foreach ((array)$db->sql_find("SELECT cid, COUNT(*) AS n FROM `$tb` GROUP BY cid") as $r) $cnt[intval($r['cid'])] = intval($r['n']);
             function_exists('cache_set') && cache_set($key, $cnt, self::FACET_TTL);
         }
-        // 取影片最多的频道（「首个有数据」会落到排序靠前但只有几条的小频道，如伦理片 3 条）
-        $first = 0; $best = 0; $bestN = 0;
+        // 仅在模型为视频（model===0）且当前用户组可读的分类中选取默认片库频道
+        $visible = \App\Service\Content\ContentVisibilityService::categoryIds();
+        $visibleMap = array_fill_keys(array_map('intval', $visible), true);
+        $first = 0; $best = 0; $bestN = 0; $anyVod = 0;
         foreach ($catelist as $v) {
-            if (intval($v['category'] ?? 0) != 1) continue;
+            if (intval($v['model'] ?? 0) !== 0) continue;
             $c = intval($v['cid']);
+            if (!isset($visibleMap[$c])) continue;
+            $anyVod || $anyVod = $c;
+            if (intval($v['category'] ?? 0) != 1) continue;
             $first || $first = $c;
             $n = $cnt[$c] ?? 0;
-            foreach ($catelist as $s) if (intval($s['cup'] ?? 0) == $c) $n += $cnt[intval($s['cid'])] ?? 0;
+            foreach ($catelist as $s) {
+                $sc = intval($s['cid'] ?? 0);
+                if (intval($s['cup'] ?? 0) == $c && intval($s['model'] ?? 0) === 0 && isset($visibleMap[$sc])) {
+                    $n += $cnt[$sc] ?? 0;
+                }
+            }
             if ($n > $bestN) { $best = $c; $bestN = $n; }
         }
-        return $best ?: $first;
+        return $best ?: ($first ?: $anyVod);
     }
 
     /** 路由段解码 + 收尾转义（XSS F-01 口径：解码后 htmlspecialchars 是最后一步）。 */

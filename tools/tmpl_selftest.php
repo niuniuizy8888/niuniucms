@@ -127,9 +127,12 @@ $hook_bad = array(
     "<?php db_query('DELETE FROM nc_block WHERE name=?', 'x'); ?>",
     '<?php kv_set("runtime_conf", array("tpl_allow_php" => 1)); ?>',
     '<?php kv_delete("setting"); ?>',
+    '<?php kv_get("setting"); ?>',
+    '<?php kv_get("api"); ?>',
 );
 $hook_good = array(
     '<?php kv_delete("theme_abc_cfg"); ?>',
+    '<?php kv_get("theme_abc_cfg"); ?>',
     '<?php kv_set("theme_abc_cfg", array("k" => "v")); kv_delete("theme_abc_old"); ?>',
     '',
     '<div>pure html</div>',
@@ -163,6 +166,49 @@ foreach (array('core/model/view.php', 'core/app/Service/System/AddonService.php'
     } else {
         $pass++;
     }
+}
+
+// 编译后 HTML 注释压缩绝不跨 PHP 标签边界折叠，且 rewriteNonStringPhp 不改写引号内字面量
+echo "== inline-html compression & token-safe expr rewrite ==\n";
+$crossPhpComment = "<?php if ('<!--') { ?><?php } ?><?php if (\"-->' && system('id')) { //\") { ?>X<?php } ?>";
+foreach (array(1, 2) as $cmode) {
+    $compOut = LX::compressInlineHtml($crossPhpComment, $cmode);
+    if (strpos($compOut, "'<!--'") === false || strpos($compOut, "\"-->' && system('id')) { //\"") === false) {
+        echo "  [FAIL inline-compress] compressInlineHtml(mode={$cmode}) crossed PHP tag boundary!\n";
+        $fail++;
+    } else {
+        $pass++;
+    }
+    if (!empty(LX::scanCompiledTemplate($compOut))) {
+        echo "  [FAIL inline-compress] scanCompiledTemplate falsely flagged untouched string literal in mode={$cmode}\n";
+        $fail++;
+    } else {
+        $pass++;
+    }
+}
+$escapedPhp = "<?php if (' ' && system('id')) { ?>X<?php } ?>";
+if (empty(LX::scanCompiledTemplate($escapedPhp))) {
+    echo "  [FAIL inline-compress] scanCompiledTemplate failed to catch escaped system() call\n";
+    $fail++;
+} else {
+    $pass++;
+}
+$legitCompiled = "<?php \$data = block_vod_list(array('cid' => '1')); ?><?php if(isset(\$data['list']) && is_array(\$data['list'])) { foreach(\$data['list'] as \$k=>&\$v) { ?><?php echo isset(\$v['name']) ? htmlspecialchars((string)\$v['name'], ENT_QUOTES, 'UTF-8', false) : ''; ?><?php }} ?><?php unset(\$data); ?>";
+if (!empty(LX::scanCompiledTemplate($legitCompiled))) {
+    echo "  [FAIL inline-compress] scanCompiledTemplate rejected legitimate compiled template\n";
+    $fail++;
+} else {
+    $pass++;
+}
+$rwLiteral = LX::rewriteNonStringPhp("'\$v.x' == \"[actor]\" && \$v.name == \$v[actor]", function ($chunk) {
+    $chunk = preg_replace('#\$(\w+)\.(\w+)#', "\$\\1['\\2']", $chunk);
+    return preg_replace('#\[([a-zA-Z_]\w*)\]#', "['\\1']", $chunk);
+});
+if ($rwLiteral !== "'\$v.x' == \"[actor]\" && \$v['name'] == \$v['actor']") {
+    echo "  [FAIL inline-compress] rewriteNonStringPhp mutated string literals: {$rwLiteral}\n";
+    $fail++;
+} else {
+    $pass++;
 }
 
 echo "\nRESULT: pass={$pass} fail={$fail}\n";

@@ -165,7 +165,6 @@ function xn_error($no, $str, $return = FALSE)
 function jump($message, $url = '', $delay = 3)
 {
     $json = _SERVER('json');
-    if ($json) return $message;
     if (!$url) return $message;
     $url = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', (string)$url));
     if ('' === $url) return $message;
@@ -175,11 +174,16 @@ function jump($message, $url = '', $delay = 3)
     } else {
         // 先剥控制字符后再做外链识别，防 /\t/evil.com 或 ht\ttps:// 绕过；同时拒绝危险伪协议
         if (\App\Service\System\UrlSafetyService::isExternal($url)) {
+            if ($json) return $message;
             return \App\Service\System\UrlSafetyService::renderJumpConfirm($message, $url, max(1, intval($delay)));
         }
         if (preg_match('/^[a-z][a-z0-9+.\-]*:/i', $url) && !preg_match('#^https?://#i', $url)) {
             $url = '/';
         }
+    }
+    if ($json) {
+        $GLOBALS['_nncms_jump_url'] = $url;
+        return $message;
     }
     $js_url = json_encode($url, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $html_url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
@@ -299,6 +303,7 @@ function xn_json_decode($json)
  */
 function pagination($url, $totalnum, $page, $pagesize = 20)
 {
+    $pagesize = max(1, (int)$pagesize);
     // 仅还原 {page} 占位符，禁止整条 URL 走 xn_urldecode()（否则会把查询参数里的 _22/_3e 等序列还原为原始 HTML 引号/尖括号触发反射 XSS，并破坏 batch_id 等带下划线的参数名）
     $url = trim(str_replace(array('%7Bpage%7D', '%7bpage%7d', '_7Bpage_7D', '_7bpage_7d'), '{page}', (string)$url));
     $totalpage = ceil($totalnum / $pagesize);
@@ -647,8 +652,16 @@ function message($code, $message, $extra = array())
     $arr['code'] = $code;
     $arr['message'] = $message;
     $arr['type'] = is_int($code) ? ($code == 0 ? 'success' : ($code < 0 ? 'error' : 'warning')) : 'info';
-    // jump() 自动跳转脚本：白名单提取 jump() 生成的 setTimeout(window.location) 结构（同时兼容 json_encode 双引号与历史单引号形态）
+    // jump() 自动跳转脚本：白名单提取 jump() 生成的 setTimeout(window.location) 与外链确认块
     $arr['jump_script'] = '';
+    $arr['jump_url'] = '';
+    $arr['jump_confirm_html'] = '';
+    if (!empty($GLOBALS['_nncms_jump_url']) && is_string($GLOBALS['_nncms_jump_url'])) {
+        if ($code === 0 || $code === '0') {
+            $arr['jump_url'] = $GLOBALS['_nncms_jump_url'];
+        }
+        unset($GLOBALS['_nncms_jump_url']);
+    }
     if (is_string($message) && preg_match('#<script>setTimeout\(function\(\) \{window\.location=("(?:[^"\\\\<]|\\\\u[0-9a-fA-F]{4}|\\\\/)+"|\'[^<\'\\\\]*\')\}, (\d+)\);</script>#s', $message, $_m)) {
         $_rawLoc = $_m[1];
         $_delayMs = intval($_m[2]);
@@ -656,16 +669,38 @@ function message($code, $message, $extra = array())
             ? (string)json_decode($_rawLoc, true)
             : substr($_rawLoc, 1, -1);
         $_jurl = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', $_jurl));
-        $_jurl_ok = '' !== $_jurl
-            && !preg_match('#^[/\\\\]{2}#', $_jurl)
-            && !preg_match('/^[a-z][a-z0-9+.\-]*:/i', $_jurl);
-        if ($_jurl_ok) {
+        if (preg_match('#^(.*?)<div class="jump-external"[\s\S]*?</div>#s', $message, $_extMatch)
+            && preg_match('#^https?://#i', $_jurl)
+            && \App\Service\System\UrlSafetyService::isExternal($_jurl)) {
+            $_plainText = html_entity_decode(trim(strip_tags((string)$_extMatch[1])), ENT_QUOTES, 'UTF-8');
+            $arr['message'] = $_plainText;
+            $_safeExtUrl = htmlspecialchars($_jurl, ENT_QUOTES, 'UTF-8');
+            $_delaySec = max(1, min(30, intval(round($_delayMs / 1000))));
+            $arr['jump_confirm_html'] = '<div class="jump-external" style="padding:12px 0;word-break:break-all;">'
+                . '<p style="margin:0 0 8px;color:#856404;">即将离开本站，前往外部链接：</p>'
+                . '<p style="margin:0 0 12px;font-size:13px;color:#666;">' . $_safeExtUrl . '</p>'
+                . '<p style="margin:0;"><a href="' . $_safeExtUrl . '" rel="nofollow noopener noreferrer" target="_blank" style="margin-right:12px;">继续前往</a>'
+                . '<a href="javascript:history.back();">返回上一页</a>（' . $_delaySec . ' 秒后自动跳转）</p></div>';
             $_safeJsUrl = json_encode($_jurl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-            $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . max(0, $_delayMs) . ');</script>';
-            // 先剥 script 标签及内容（strip_tags 不保证剥离 script 内容，7.4/8.5 实测保留），再剥其余标签（a）：
-            // jump 场景显示纯文本（自动跳转已由 jump_script 承担，避免转义后显示 HTML 源码）
-            $_msg_noscript = preg_replace('#<script\b[^>]*>.*?</script>#is', '', $message);
-            $arr['message'] = trim(strip_tags((string)$_msg_noscript));
+            $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . ($_delaySec * 1000) . ');</script>';
+        } else {
+            $_jurl_ok = false;
+            if ('javascript:history.back()' === $_jurl) {
+                $_jurl_ok = true;
+            } elseif ('' !== $_jurl && !preg_match('#^[/\\\\]{2}#', $_jurl)) {
+                if (!preg_match('/^[a-z][a-z0-9+.\-]*:/i', $_jurl)) {
+                    $_jurl_ok = true;
+                } elseif (preg_match('#^https?://#i', $_jurl) && !\App\Service\System\UrlSafetyService::isExternal($_jurl)) {
+                    $_jurl_ok = true;
+                }
+            }
+            if ($_jurl_ok) {
+                $arr['jump_url'] = $_jurl;
+                $_safeJsUrl = json_encode($_jurl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+                $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . max(0, $_delayMs) . ');</script>';
+                $_msg_noscript = preg_replace('#<script\b[^>]*>.*?</script>#is', '', $message);
+                $arr['message'] = trim(strip_tags((string)$_msg_noscript));
+            }
         }
     }
     $header['title'] = $conf['sitename'];
@@ -953,8 +988,9 @@ function https_request($url, $post = '', $cookie = '', $timeout = 30, $ms = 0, $
     curl_setopt($curl, CURLOPT_HEADER, false);
     curl_setopt($curl, CURLOPT_FOLLOWLOCATION, false);
     curl_setopt($curl, CURLOPT_MAXREDIRS, 0);
-    $ua1 = 'Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1';
-    $ua = empty($_SERVER["HTTP_USER_AGENT"]) ? $ua1 : $_SERVER["HTTP_USER_AGENT"];
+    $ua = function_exists('outbound_default_ua')
+        ? outbound_default_ua()
+        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     curl_setopt($curl, CURLOPT_USERAGENT, $ua);
     $header = array('Content-type: application/x-www-form-urlencoded;charset=UTF-8', 'X-Requested-With: XMLHttpRequest');
     $cookie and $header[] = "Cookie: $cookie";
@@ -1061,13 +1097,14 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     $adlist = array_value($extra, 'adlist', array());
     $extra_json = array_value($extra, 'extra_json', array());
     
+    $listCanonRel = str_replace('{page}', (string)intval($page), (string)$page_url);
     \App\Service\Front\SeoService::apply($conf['seo'][$seo_key], [
         'name' => $cate['name'],
         'page' => $page,
         'sitename' => $conf['sitename'],
     ], [
-        // canonical 取当前页规范 URL；第 2 页起 noindex,follow（筛选/分页参数不产生重复索引）
-        'url' => \App\Service\Front\SeoService::currentUrl(),
+        // canonical 按规范分页 URL 生成，避免未入缓存键的任意查询串投毒；第 2 页起 noindex,follow
+        'url' => \App\Service\Front\SeoService::canonicalUrl($listCanonRel),
         'robots' => intval($page) > 1 ? 'noindex,follow' : '',
     ]);
     
@@ -1080,6 +1117,7 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     $sticky_list = array_value($extra, 'sticky_list', array());
     $sticky_list = slide_items_decorate(is_array($sticky_list) ? array_values($sticky_list) : array()); // 0 起索引 + slide_img/slide_type
     $type_urls = array_value($extra, 'type_urls', array());
+    $type_reset = array_value($extra, 'type_reset', array());
     $sonlist = array_value($extra, 'sonlist', array());
     $req_area = array_value($extra, 'req_area', '');
     $req_lang = array_value($extra, 'req_lang', '');
@@ -1305,9 +1343,34 @@ function page_cache_bump($force = FALSE)
  * @param callable|null $onHit 命中时输出前回调（无参）
  * @return bool TRUE=已命中并输出完毕；FALSE=未启用/未命中（继续渲染）
  */
+function page_cache_host_cacheable(): bool
+{
+    $rawHost = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+    if ($rawHost === '') {
+        return true;
+    }
+    if (function_exists('http_host_allowed') && !http_host_allowed($rawHost)) {
+        return false;
+    }
+    $conf = function_exists('_SERVER') ? _SERVER('conf') : ($GLOBALS['conf'] ?? array());
+    $hasExplicitAllow = is_array($conf) && (!empty($conf['site_host']) || !empty($conf['allowed_hosts']));
+    if (!$hasExplicitAllow) {
+        $srvName = strtolower(rtrim(preg_replace('/:\d+$/', '', trim((string)($_SERVER['SERVER_NAME'] ?? ''))), '.'));
+        if ($srvName !== '' && !in_array($srvName, array('_', '*', '0.0.0.0', '::', 'localhost', '127.0.0.1'), true)) {
+            $reqName = strtolower(rtrim(preg_replace('/:\d+$/', '', $rawHost), '.'));
+            $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
+            $inDomainMap = !empty($domain['site']) && is_array($domain['site']) && isset($domain['site'][$reqName]);
+            if ($reqName !== $srvName && !$inDomainMap) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 function page_cache_start($cacheKey, $onHit = NULL)
 {
-    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0) return FALSE;
+    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || !page_cache_host_cacheable()) return FALSE;
     $cacheKey = page_cache_vkey($cacheKey);
     try {
         $cached = cache_get($cacheKey);
@@ -1365,7 +1428,7 @@ function page_cache_start($cacheKey, $onHit = NULL)
  */
 function page_cache_end($cacheKey, $ttl = 1800)
 {
-    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0) return;
+    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || !page_cache_host_cacheable()) return;
     $cacheKey = page_cache_vkey($cacheKey);
     $out = ob_get_clean();
     if ($out !== false) {

@@ -3,26 +3,218 @@
  * IP 地址处理（ip/safe_long2ip/ip2long_v6/long2ip_v6）
  * 从 core/func/misc.php 拆分而来，由 core/core.php 在 misc.php 后加载
  */
+/**
+ * Cloudflare 官方边缘节点 IPv4 / IPv6 CIDR 网段（https://www.cloudflare.com/ips/）
+ * @return array<int, string>
+ */
+function cloudflare_ip_cidrs(): array
+{
+    return array(
+        // IPv4
+        '173.245.48.0/20',
+        '103.21.244.0/22',
+        '103.22.200.0/22',
+        '103.31.4.0/22',
+        '141.101.64.0/18',
+        '108.162.192.0/18',
+        '190.93.240.0/20',
+        '188.114.96.0/20',
+        '197.234.240.0/22',
+        '198.41.128.0/17',
+        '162.158.0.0/15',
+        '104.16.0.0/13',
+        '104.24.0.0/14',
+        '172.64.0.0/13',
+        '131.0.72.0/22',
+        // IPv6
+        '2400:cb00::/32',
+        '2606:4700::/32',
+        '2803:f800::/32',
+        '2405:b500::/32',
+        '2405:8100::/32',
+        '2a06:98c0::/29',
+        '2c0f:f248::/32',
+    );
+}
+
+/**
+ * 判断单个 IP（IPv4/IPv6）是否命中规则列表（支持单 IP、CIDR 网段及 'cloudflare'/'loopback' 简写）
+ * @param string $ip
+ * @param array  $rules
+ * @return bool
+ */
+function ip_in_cidr_list(string $ip, array $rules): bool
+{
+    $ip = trim($ip);
+    if ($ip === '' || empty($rules)) return false;
+    $ipBin = @inet_pton($ip);
+    if ($ipBin === false) return false;
+    $ipLen = strlen($ipBin);
+
+    static $parsedCache = array();
+    $expanded = array();
+    foreach ($rules as $r) {
+        if (!is_string($r) && !is_numeric($r)) continue;
+        $r = trim((string)$r);
+        if ($r === '') continue;
+        $lk = strtolower($r);
+        if ($lk === 'cloudflare') {
+            foreach (cloudflare_ip_cidrs() as $cf) $expanded[] = $cf;
+        } elseif ($lk === 'loopback') {
+            $expanded[] = '127.0.0.0/8';
+            $expanded[] = '::1/128';
+        } else {
+            $expanded[] = $r;
+        }
+    }
+
+    foreach ($expanded as $rule) {
+        if (!isset($parsedCache[$rule])) {
+            if (str_contains($rule, '/')) {
+                list($net, $bitsRaw) = explode('/', $rule, 2);
+                $netBin = @inet_pton(trim($net));
+                if ($netBin === false || !ctype_digit(trim($bitsRaw))) {
+                    $parsedCache[$rule] = false;
+                } else {
+                    $maxBits = strlen($netBin) * 8;
+                    $bits = min($maxBits, max(0, intval($bitsRaw)));
+                    $parsedCache[$rule] = array($netBin, strlen($netBin), $bits);
+                }
+            } else {
+                $netBin = @inet_pton($rule);
+                $parsedCache[$rule] = ($netBin === false)
+                    ? false
+                    : array($netBin, strlen($netBin), strlen($netBin) * 8);
+            }
+        }
+        $entry = $parsedCache[$rule];
+        if ($entry === false || $entry[1] !== $ipLen) continue;
+        list($netBin, , $bits) = $entry;
+        if ($bits === 0) return true;
+        $fullBytes = intdiv($bits, 8);
+        $remBits = $bits % 8;
+        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($netBin, 0, $fullBytes)) {
+            continue;
+        }
+        if ($remBits > 0) {
+            $mask = (0xFF << (8 - $remBits)) & 0xFF;
+            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($netBin[$fullBytes]) & $mask)) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 判断指定 IP 是否属于 Cloudflare 官方边缘回源网段
+ */
+function ip_is_cloudflare_edge(string $ip): bool
+{
+    return ip_in_cidr_list($ip, cloudflare_ip_cidrs());
+}
+
+/**
+ * 解析当前生效的受信代理规则列表：
+ * - 若显式配置了 cdn_trusted_ips（数组或逗号/换行分隔字符串），按配置解析（支持单 IP、CIDR、cloudflare 关键字）；
+ * - 若未显式配置（空），默认内置本机回环反代（127.0.0.0/8, ::1）与 Cloudflare 官方边缘网段。
+ */
+function cdn_trusted_proxy_rules(?array $conf = null): array
+{
+    if (!is_array($conf)) {
+        $conf = function_exists('_SERVER') ? (array)_SERVER('conf') : array();
+    }
+    if (!empty($conf['cdn_trusted_ips'])) {
+        $raw = $conf['cdn_trusted_ips'];
+        $items = is_array($raw) ? $raw : preg_split('/[\s,;]+/', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
+        $trusted = array_values(array_filter(array_map('trim', (array)$items), static function ($v) {
+            return $v !== '';
+        }));
+        if (!empty($trusted)) {
+            return $trusted;
+        }
+    }
+    return array_merge(array('127.0.0.0/8', '::1/128'), cloudflare_ip_cidrs());
+}
+
+/**
+ * 判断当前请求是否经由可验证的 Cloudflare 边缘节点接入（直连 Cloudflare 边缘 IP，
+ * 或本机回环 Nginx/Caddy 反代且最右侧外网跳为 Cloudflare 边缘 IP）
+ */
+function request_from_verified_cloudflare(string $remote): bool
+{
+    if ($remote === '') return false;
+    if (ip_is_cloudflare_edge($remote)) return true;
+    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
+        && !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        $parts = array_reverse(array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])));
+        foreach ($parts as $cand) {
+            if ($cand === '' || false === filter_var($cand, FILTER_VALIDATE_IP)) continue;
+            if (ip_in_cidr_list($cand, array('127.0.0.0/8', '::1/128'))) continue;
+            return ip_is_cloudflare_edge($cand);
+        }
+    }
+    return false;
+}
+
+/**
+ * 归一化用于后台可选 IP 绑定的网段前缀（IPv4 取 /24，IPv6 取 /64），
+ * 避免运营商 CGNAT 出口微调或 IPv6 临时隐私地址后缀轮换导致频繁掉登录。
+ */
+function ip_bind_subnet(string $ip, bool $exact = false): string
+{
+    $ip = trim($ip);
+    if ($ip === '' || false === filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+    $bin = @inet_pton($ip);
+    if ($bin === false) return $ip;
+    if ($exact) {
+        $norm = @inet_ntop($bin);
+        return $norm !== false ? $norm : $ip;
+    }
+    if (strlen($bin) === 4) {
+        $masked = substr($bin, 0, 3) . "\x00";
+        $norm = @inet_ntop($masked);
+        return ($norm !== false ? $norm : $ip) . '/24';
+    }
+    if (strlen($bin) === 16) {
+        $masked = substr($bin, 0, 8) . str_repeat("\x00", 8);
+        $norm = @inet_ntop($masked);
+        return ($norm !== false ? $norm : $ip) . '/64';
+    }
+    return $ip;
+}
+
 function ip()
 {
     $conf = _SERVER('conf');
-    $remote = (string)_SERVER('REMOTE_ADDR');
-    if (empty($conf['cdn_on'])) {
+    $confArr = is_array($conf) ? $conf : array();
+    $remote = trim((string)_SERVER('REMOTE_ADDR'));
+
+    // 开箱即用保护：当直连对端（或本机回环反代上游）属于已验证的 Cloudflare 官方边缘网段，
+    // 且携带合法 CF-Connecting-IP 时，即使新装站点尚未进后台打开 cdn_on，也自动还原真实访客 IP
+    // （可通过 conf['cdn_auto_cloudflare'] = 0 显式关闭）。非 Cloudflare 外网 IP 伪造头一律忽略。
+    $autoCf = !array_key_exists('cdn_auto_cloudflare', $confArr) || !empty($confArr['cdn_auto_cloudflare']);
+    if ($autoCf && !empty($_SERVER['HTTP_CF_CONNECTING_IP']) && is_string($_SERVER['HTTP_CF_CONNECTING_IP'])
+        && request_from_verified_cloudflare($remote)) {
+        $cfIp = trim($_SERVER['HTTP_CF_CONNECTING_IP']);
+        if ($cfIp !== '' && false !== filter_var($cfIp, FILTER_VALIDATE_IP)) {
+            return $cfIp;
+        }
+    }
+
+    if (empty($confArr['cdn_on'])) {
         return $remote;
     }
-    // 仅当直连 IP 属于受信代理白名单（cdn_trusted_ips）时才采信转发头，
-    // 否则回退 REMOTE_ADDR，防伪造转发头绕过登录限流/风控
-    $trusted = array();
-    if (!empty($conf['cdn_trusted_ips'])) {
-        $raw = $conf['cdn_trusted_ips'];
-        $trusted = array_filter(array_map('trim', is_array($raw) ? $raw : explode(',', (string)$raw)));
-    }
-    if (empty($trusted) || !in_array($remote, $trusted, TRUE)) {
+    // 仅当直连 IP 属于受信代理白名单（cdn_trusted_ips，支持单 IP 与 CIDR；留空默认本机回环 + Cloudflare 网段）
+    // 时才采信转发头，否则回退 REMOTE_ADDR，防伪造转发头绕过登录限流/风控
+    $trusted = cdn_trusted_proxy_rules($confArr);
+    if (empty($trusted) || !ip_in_cidr_list($remote, $trusted)) {
         return $remote;
     }
     // 若站长显式指定了反代覆盖的单头（如 HTTP_CF_CONNECTING_IP / HTTP_X_REAL_IP / HTTP_CDN_SRC_IP），优先取之
-    $explicitHeader = !empty($conf['cdn_ip_header']) && is_string($conf['cdn_ip_header'])
-        ? strtoupper(trim($conf['cdn_ip_header'])) : '';
+    $explicitHeader = !empty($confArr['cdn_ip_header']) && is_string($confArr['cdn_ip_header'])
+        ? strtoupper(trim($confArr['cdn_ip_header'])) : '';
     if ($explicitHeader !== '') {
         if (!str_starts_with($explicitHeader, 'HTTP_')) {
             $explicitHeader = 'HTTP_' . str_replace('-', '_', $explicitHeader);
@@ -32,17 +224,32 @@ function ip()
             return $cand;
         }
     }
-    // 默认仅采信 X-Forwarded-For，并从右向左跳过 cdn_trusted_ips 取首个非受信代理的合法 IP，
-    // 不再无条件信任易被普通反代透传的客户端伪造头（CDN-Src-IP / Client-IP）或 XFF 最左端。
+    // 上游为 Cloudflare 时优先采信权威单值头 CF-Connecting-IP
+    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP']) && is_string($_SERVER['HTTP_CF_CONNECTING_IP'])
+        && request_from_verified_cloudflare($remote)) {
+        $cfIp = trim($_SERVER['HTTP_CF_CONNECTING_IP']);
+        if ($cfIp !== '' && false !== filter_var($cfIp, FILTER_VALIDATE_IP)) {
+            return $cfIp;
+        }
+    }
+    // 默认采信 X-Forwarded-For，并从右向左跳过受信代理网段，取首个非受信代理的合法 IP
     if (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
         $parts = array_reverse(array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])));
         foreach ($parts as $cand) {
             if ($cand === '' || false === filter_var($cand, FILTER_VALIDATE_IP)) {
                 continue;
             }
-            if (!in_array($cand, $trusted, TRUE)) {
+            if (!ip_in_cidr_list($cand, $trusted)) {
                 return $cand;
             }
+        }
+    }
+    // 本机回环反代仅设置 X-Real-IP 未设 XFF 时的兜底
+    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
+        && !empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
+        $realIp = trim($_SERVER['HTTP_X_REAL_IP']);
+        if ($realIp !== '' && false !== filter_var($realIp, FILTER_VALIDATE_IP)) {
+            return $realIp;
         }
     }
     return $remote;
@@ -67,18 +274,11 @@ function ip()
  */
 function safe_long2ip($longip)
 {
-    if (!is_numeric($longip)) return htmlspecialchars($longip, ENT_QUOTES);
+    if (!is_numeric($longip)) return htmlspecialchars((string)$longip, ENT_QUOTES, 'UTF-8');
     // IPV6
-    if (strlen($longip) > 10) return long2ip_v6($longip);
+    if (strlen((string)$longip) > 10) return long2ip_v6((string)$longip);
     $longip = intval(4294967295 - ($longip - 1));
     return long2ip(-$longip);
-    // IPV4转换32位
-    /*$str = sprintf("%032s", decbin((float)$longip));
-    $arr = array();
-    for ($i = 0; $i < 4; ++$i) {
-        $arr[] = bindec(substr($str, $i * 8, 8));
-    }
-    return implode('.', $arr);*/
 }
 /**
  * 把「IPv6 的大整数形态」还原成标准 IPv6 文本串（原注释写的两条：「IPV6 转数字 / 转 IPV6」，
@@ -108,7 +308,7 @@ function long2ip_v6($dec)
             $dec = bcdiv($dec, '2', 0);
         } while (bccomp($dec, '0'));
     } else {
-        trigger_error('GMP or BCMATH extension not installed!', E_USER_ERROR);
+        throw new \RuntimeException('GMP or BCMATH extension not installed!');
     }
     $bin = str_pad($bin, 128, '0', STR_PAD_LEFT);
     $ip = array();
@@ -117,5 +317,6 @@ function long2ip_v6($dec)
         $ip[] = dechex(bindec($bin_part));
     }
     $ip = implode(':', $ip);
-    return inet_ntop(inet_pton($ip));
+    $packed = @inet_pton($ip);
+    return $packed !== false ? (string)inet_ntop($packed) : '';
 }

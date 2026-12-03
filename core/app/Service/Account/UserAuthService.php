@@ -88,7 +88,8 @@ class UserAuthService
         $conf = _SERVER('conf');         $time = _SERVER('time');
         if (empty($uid)) return '';
         $token = self::tokenGen($uid);
-        $https = (!empty(_SERVER('HTTPS')) && strtolower(_SERVER('HTTPS')) != 'off') || (NULL !== _SERVER('HTTP_X_FORWARDED_PROTO') && _SERVER('HTTP_X_FORWARDED_PROTO') === 'https');
+        if ('' === $token) return '';
+        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
         $opt = array(
             'expires' => $time + 2592000,
             'path' => $conf['cookie_path'],
@@ -109,7 +110,7 @@ class UserAuthService
     public static function tokenClear()
     {
         $conf = _SERVER('conf');         $time = _SERVER('time');
-        $https = (!empty(_SERVER('HTTPS')) && strtolower(_SERVER('HTTPS')) != 'off') || (NULL !== _SERVER('HTTP_X_FORWARDED_PROTO') && _SERVER('HTTP_X_FORWARDED_PROTO') === 'https');
+        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
         $opt = array(
             'expires' => $time - 8640000,
             'path' => $conf['cookie_path'],
@@ -136,6 +137,7 @@ class UserAuthService
         static $cache = array();
         if (isset($cache[$key])) return $cache[$key];
         $user = user_read($uid);
+        if (empty($user) || empty($user['password'])) return '';
         $pwd = md5($user['password']);
         $ua_md5 = md5($useragent);
         $tokenkey = md5(xn_key());
@@ -167,9 +169,12 @@ class UserAuthService
     public static function httpReferer()
     {
         $conf = _SERVER('conf');
-        $referer = param('referer');
-        empty($referer) and $referer = array_value($_SERVER, 'HTTP_REFERER', '');
-        $referer = str_replace(array('\"', '"', '<', '>', ' ', '*', "\t", "\r", "\n"), '', (string)$referer);
+        $referer = (string)param('referer', '', FALSE);
+        if ('' === $referer) {
+            $referer = (string)array_value($_SERVER, 'HTTP_REFERER', '');
+        }
+        $referer = str_replace('&amp;', '&', $referer);
+        $referer = str_replace(array('\"', '"', "'", '<', '>', ' ', '*', "\t", "\r", "\n", "\0"), '', $referer);
         if (
             !self::refererIsSameSite($referer)
             || FALSE !== strpos($referer, url('user-login'))
@@ -178,7 +183,7 @@ class UserAuthService
             || FALSE !== strpos($referer, url('user-setpw'))
             || FALSE !== strpos($referer, url('user-resetpw_complete'))
         ) {
-            $referer = $conf['path'];
+            $referer = (is_string($conf['path'] ?? null) && str_starts_with($conf['path'], '/')) ? $conf['path'] : '/';
         }
         return $referer;
     }
@@ -187,14 +192,14 @@ class UserAuthService
      * 回跳地址同站判定（安全审查 L-1，2026-10-24；旧实现只要 http(s)://+词符即放行 ⇒ 开放重定向）。
      * 放行：① 以单个 `/` 开头的站内相对路径（排除协议相对 `//host` 与 `/\host`）；
      *       ② http(s) 绝对地址且 host[:port] 与本次请求 HTTP_HOST 完全一致（大小写不敏感）。
-     * 路径字符沿用旧白名单 [\w\-=/.%#?]。
+     * 路径与查询串字符沿用安全白名单 [\w\-=/.%#?&]。
      */
     public static function refererIsSameSite($referer): bool
     {
         $referer = (string)$referer;
         if ('' === $referer) return FALSE;
-        if (preg_match('#^/(?![/\\\\])[\w\-=/.%\#?]*$#', $referer)) return TRUE;
-        if (!preg_match('#^https?://([\w\-.]+(?::\d{1,5})?)(?:/[\w\-=/.%\#?]*)?$#i', $referer, $m)) return FALSE;
+        if (preg_match('#^/(?![/\\\\])[\w\-=/.%\#?&]*$#', $referer)) return TRUE;
+        if (!preg_match('#^https?://([\w\-.]+(?::\d{1,5})?)(?:/[\w\-=/.%\#?&]*)?$#i', $referer, $m)) return FALSE;
         $host = strtolower((string)array_value($_SERVER, 'HTTP_HOST', ''));
         return '' !== $host && strtolower($m[1]) === $host;
     }

@@ -351,7 +351,7 @@ class VodManageService
                 !is_array($groups) and message(-1, '参数格式错误: ' . json_last_error_msg());
                 $successCount = self::duplicateBatchMerge($action, $groups);
                 admin_audit_log('vod_duplicate_' . $action, array('count' => $successCount));
-                return array('code' => 0, 'message' => "成功合并 $successCount 组视频");
+                return array('code' => 0, 'message' => jump("成功合并 $successCount 组视频", url('vod-duplicate', array(), TRUE), 2));
             case 'delete_max':
             case 'delete_min':
                 $groupVid = param('group_vid');

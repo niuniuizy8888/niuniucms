@@ -84,6 +84,16 @@ if ($json) {
     // 会员（uid>0）不走共享缓存（key 按 uid 隔离），token 按人派生，继续直发。
     $danmu_token = ($uid > 0 && !_SERVER('NNCMS_L0')) ? bull_token_set(0, 'danmu_send') : '';
     $dmConf = is_array($conf['danmu'] ?? null) ? $conf['danmu'] : array();
+    $safeAdUrl = static function ($u): string {
+        if (!is_string($u)) {
+            return '';
+        }
+        $s = trim($u);
+        if ($s === '' || !preg_match('#^(https?://|/(?![/\\\\]))#i', $s) || preg_match('/[<>"\'`\x00-\x1F\x7F\\\\]/', $s)) {
+            return '';
+        }
+        return $s;
+    };
     $danmu_config_json = json_encode(array(
         'danmu_toggle' => intval($dmConf['danmu_toggle'] ?? 1),
         'pause_ad' => intval($dmConf['pause_ad'] ?? 1),
@@ -96,13 +106,13 @@ if ($json) {
         'danmu_token_api' => (string)($danmu_token_api ?? ''),
         'start_ad_on' => intval($dmConf['start_ad_on'] ?? 1),
         'start_ad' => intval($dmConf['start_ad'] ?? 0),
-        'start_img_ad' => (string)($dmConf['start_img_ad'] ?? ''),
-        'start_mp4_ad' => (string)($dmConf['start_mp4_ad'] ?? ''),
-        'start_ad_url' => (string)($dmConf['start_ad_url'] ?? ''),
+        'start_img_ad' => $safeAdUrl($dmConf['start_img_ad'] ?? ''),
+        'start_mp4_ad' => $safeAdUrl($dmConf['start_mp4_ad'] ?? ''),
+        'start_ad_url' => $safeAdUrl($dmConf['start_ad_url'] ?? ''),
         'start_close_time' => intval($dmConf['start_close_time'] ?? 5),
         'start_all_time' => intval($dmConf['start_all_time'] ?? 10),
-        'stop_ad' => (string)($dmConf['stop_ad'] ?? ''),
-        'stop_ad_url' => (string)($dmConf['stop_ad_url'] ?? ''),
+        'stop_ad' => $safeAdUrl($dmConf['stop_ad'] ?? ''),
+        'stop_ad_url' => $safeAdUrl($dmConf['stop_ad_url'] ?? ''),
     ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?: '{}';
     include _file(view_load('player', $cid));
 }

@@ -50,12 +50,34 @@
 var body = $('body');
 body.on('click', '.install, .uninstall, .down', function () {
     var jthis = $(this);
+    if (jthis.data('busy')) return false;
     var href = jthis.data('href') || jthis.attr('href');
-    var token = jthis.hasClass('down') ? '<?php echo $safe_token_down??''; ?>' : '<?php echo $safe_token??''; ?>';
-    $.xpost(href, {safe_token: token}, function (code, message) {
-        if (code == 0) { $.alert(message).delay(1000).location(); }
-        else { $.alert(message); }
-    });
+    var isDown = jthis.hasClass('down');
+    var isUninstall = jthis.hasClass('uninstall');
+    var token = isDown ? '<?php echo $safe_token_down??''; ?>' : '<?php echo $safe_token??''; ?>';
+    var runAction = function () {
+        var origHtml = jthis.html();
+        jthis.data('busy', 1).addClass('disabled').text(isDown ? '下载校验中...' : (isUninstall ? '卸载中...' : '安装中...'));
+        $.xpost(href, {safe_token: token}, function (code, message) {
+            if (code == 0) {
+                if (window.showToast) window.showToast(message || '操作成功', 'success');
+                setTimeout(function(){ window.location.reload(); }, 650);
+            } else {
+                jthis.removeData('busy').removeClass('disabled').html(origHtml);
+                $.alert(message);
+            }
+        });
+    };
+    if (isUninstall) {
+        window.nnConfirm({
+            title: '确认卸载该模板？',
+            message: '卸载将移除该模板的安装启用状态（已下载目录保留）。',
+            tone: 'warning',
+            confirmText: '确认卸载'
+        }, runAction);
+    } else {
+        runAction();
+    }
     return false;
 });
 </script>

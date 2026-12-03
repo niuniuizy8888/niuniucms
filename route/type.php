@@ -50,7 +50,7 @@ $_SESSION['cid'] = $cid;
     'year' => $req_year,
     'sitename' => $conf['sitename'],
 ], [
-    'url' => $filter_canonical,
+    'url' => \App\Service\Front\SeoService::canonicalUrl((string)$filter_canonical),
     'robots' => $filter_noindex ? 'noindex,follow' : '',
 ]);
 if ($json) {

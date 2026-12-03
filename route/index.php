@@ -11,10 +11,11 @@ $page = param(1, 1);
 $page = min(max(1, intval($page)), max(1, intval($conf['listsize'] ?? 50)));
 extract(\App\Service\Front\IndexService::build($catelist, intval($cid_count), $conf, intval($page), $route));
 $_SESSION['cid'] = $cid;
+$indexCanonRel = intval($page) > 1 ? str_replace('{page}', (string)intval($page), (string)$page_url) : '/';
 \App\Service\Front\SeoService::apply($conf['seo']['index'], [
     'sitename' => $conf['sitename'],
 ], [
-    'url' => \App\Service\Front\SeoService::currentUrl(),
+    'url' => \App\Service\Front\SeoService::canonicalUrl($indexCanonRel),
     'robots' => intval($page) > 1 ? 'noindex,follow' : '',
 ]);
 if ($json) {

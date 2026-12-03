@@ -11,10 +11,10 @@ class ApiImportService
      * @param string $updateScope 更新范围
      * @return array 预览数据与视图参数
      */
-    public static function preview(string $code, string $updateScope): array
+    public static function preview(string $code, string $updateScope, bool $forceRefresh = false): array
     {
         api_import_batch_require_tables();
-        $preview = self::fastDbPreview($code, 12, $updateScope);
+        $preview = self::fastDbPreview($code, 12, $updateScope, $forceRefresh);
         $updateScopeOptions = self::fastDbUpdateScopeOptions();
         
         admin_audit_log('api_fastdb_preview', array(
@@ -51,6 +51,9 @@ class ApiImportService
             || !array_key_exists($updateScope, self::fastDbUpdateScopeOptions())) throw new \InvalidArgumentException('快速采集策略无效');
         $categories = self::fastCat($code, $canCreateCategories);
         if (!$categories['bound']) throw new \RuntimeException('没有可采集的已绑定视频分类，请先在视频采集中配置分类');
+        // 在创建批次事务前确保本地快照已就绪并锁定 sha256 摘要，保证后续 import 阶段快照一致性
+        self::fastDbLoadList($code, true, false);
+        $digest = self::fastDbSnapshotDigest($code);
         $sourceMeta = api_import_batch_source_meta($code);
         
         $note = $updateMode === 'update' 
@@ -70,7 +73,7 @@ class ApiImportService
                 'note' => $note,
             ));
             if (!$batchId) throw new \RuntimeException('无法创建采集批次');
-            CollectionBatchStateService::save((int)$batchId, ['v'=>1, 'items_version'=>1, 'code'=>$code, 'limit'=>$limit, 'mode'=>$updateMode, 'scope'=>$updateScope]);
+            CollectionBatchStateService::save((int)$batchId, ['v'=>1, 'items_version'=>1, 'code'=>$code, 'limit'=>$limit, 'mode'=>$updateMode, 'scope'=>$updateScope, 'digest'=>$digest]);
             if (!$db->commit()) throw new \RuntimeException('采集批次保存失败');
         } catch (\Throwable $e) { $db->rollBack(); throw $e; }
         

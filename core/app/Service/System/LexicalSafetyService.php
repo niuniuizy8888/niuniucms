@@ -164,8 +164,8 @@ class LexicalSafetyService
                         $findings[] = array('kind' => 'hook_call', 'name' => $tok[1], 'expr' => '');
                         continue;
                     }
-                    // kv_set / kv_delete 首参必须为 theme_ 前缀的字符串字面量，防止覆盖核心 runtime_conf/api/setting
-                    if ($low === 'kv_set' || $low === 'kv_delete') {
+                    // kv_get / kv_set / kv_delete 首参必须为 theme_ 前缀的字符串字面量，防止读取或覆盖核心 runtime_conf/api/setting
+                    if ($low === 'kv_get' || $low === 'kv_set' || $low === 'kv_delete') {
                         $argIdx = self::nextSignificantIndex($tokens, $nextIdx + 1);
                         $argTok = $argIdx !== null ? $tokens[$argIdx] : null;
                         $keyVal = (is_array($argTok) && $argTok[0] === T_CONSTANT_ENCAPSED_STRING)
@@ -623,5 +623,187 @@ class LexicalSafetyService
             return is_array($t) ? $t : array(0 => $t, 1 => (string)$t);
         }
         return null;
+    }
+
+    /**
+     * 仅对编译产物中的 T_INLINE_HTML 分段执行 HTML 注释剥离与空白压缩，
+     * 所有 PHP 段（T_OPEN_TAG..T_CLOSE_TAG）原样保留，彻底阻断跨 PHP 边界的正则折叠。
+     */
+    public static function compressInlineHtml(string $s, int $mode): string
+    {
+        if ($s === '' || ($mode !== 1 && $mode !== 2)) {
+            return $s;
+        }
+        $tokens = @token_get_all($s);
+        $out = '';
+        foreach ($tokens as $tok) {
+            if (is_array($tok) && $tok[0] === T_INLINE_HTML) {
+                $chunk = $tok[1];
+                if ($mode === 1) {
+                    $chunk = str_replace("\t", ' ', $chunk);
+                    $c = preg_replace(
+                        array('#> *([^ ]*) *<#', '#<!--(?!\{hook\b)[\s\S]*?-->#', '#>\s+<#', "#>\s+\r\n#"),
+                        array('>\\1<', ' ', '><', '>'),
+                        $chunk
+                    );
+                    if (is_string($c)) {
+                        $chunk = $c;
+                    }
+                } else {
+                    $c = preg_replace(
+                        array('#> *([^ ]*) *<#', '#[\s]+#', '#<!--(?!\{hook\b)[\s\S]*?-->#', '#>\s+<#'),
+                        array('>\\1<', ' ', ' ', '><'),
+                        $chunk
+                    );
+                    if (is_string($c)) {
+                        $chunk = $c;
+                    }
+                }
+                $out .= $chunk;
+            } else {
+                $out .= is_array($tok) ? $tok[1] : $tok;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * 仅对 PHP 表达式中的非字符串/非注释分段执行改写回调（供 view.php rep_dot / rep_vars 使用），
+     * 防止字符串字面量内的 `$v.x` 或 `[word]` 被正则改写导致引号逃逸。
+     */
+    public static function rewriteNonStringPhp(string $expr, callable $rewriter): string
+    {
+        if ($expr === '') {
+            return '';
+        }
+        $tokens = @token_get_all('<?php ' . $expr);
+        $n = count($tokens);
+        $out = '';
+        $buf = '';
+        for ($i = 1; $i < $n; $i++) {
+            $tok = $tokens[$i];
+            $isProtected = is_array($tok) && (
+                $tok[0] === T_CONSTANT_ENCAPSED_STRING
+                || $tok[0] === T_ENCAPSED_AND_WHITESPACE
+                || $tok[0] === T_COMMENT
+                || $tok[0] === T_DOC_COMMENT
+                || $tok[0] === T_START_HEREDOC
+                || $tok[0] === T_END_HEREDOC
+            );
+            if ($isProtected) {
+                if ($buf !== '') {
+                    $out .= (string)$rewriter($buf);
+                    $buf = '';
+                }
+                $out .= $tok[1];
+            } else {
+                $buf .= is_array($tok) ? $tok[1] : $tok;
+            }
+        }
+        if ($buf !== '') {
+            $out .= (string)$rewriter($buf);
+        }
+        return $out;
+    }
+
+    /**
+     * 编译后前台主题模板终态词法复验（作用于 Step 5 压缩后、插件 hook 内联与头部导言拼接前）。
+     * 放行编译器固定骨架（if/elseif/else/foreach/echo/unset/$data=block_*()），
+     * 拦截任何逃逸出的非白名单函数调用、静态/成员调用、动态调用、代码执行构造与超全局。
+     * @return array[] findings
+     */
+    public static function scanCompiledTemplate(string $compiledPhp): array
+    {
+        $findings = array();
+        if ($compiledPhp === '') {
+            return $findings;
+        }
+        $tokens = @token_get_all($compiledPhp);
+        $n = count($tokens);
+        static $bannedTokens = null;
+        if ($bannedTokens === null) {
+            $bannedTokens = array();
+            foreach (array(
+                'T_EVAL', 'T_INCLUDE', 'T_INCLUDE_ONCE', 'T_REQUIRE', 'T_REQUIRE_ONCE',
+                'T_NEW', 'T_USE', 'T_FUNCTION', 'T_FN', 'T_CLASS', 'T_TRAIT', 'T_INTERFACE',
+                'T_GOTO', 'T_HALT_COMPILER', 'T_GLOBAL', 'T_STATIC', 'T_DECLARE',
+                'T_START_HEREDOC', 'T_THROW', 'T_YIELD', 'T_YIELD_FROM',
+                'T_DOUBLE_COLON', 'T_OBJECT_OPERATOR', 'T_NULLSAFE_OBJECT_OPERATOR',
+                'T_DOLLAR_OPEN_CURLY_BRACES',
+            ) as $c) {
+                if (defined($c)) {
+                    $bannedTokens[constant($c)] = $c;
+                }
+            }
+        }
+        static $bannedVars = array(
+            '$GLOBALS' => 1, '$_SERVER' => 1, '$_SESSION' => 1, '$_COOKIE' => 1,
+            '$_GET' => 1, '$_POST' => 1, '$_REQUEST' => 1, '$_ENV' => 1, '$_FILES' => 1,
+            '$secret_conf' => 1, '$secret_value' => 1, '$dbConf' => 1, '$sid' => 1,
+        );
+        $allowFuncs = array_fill_keys(\App\Service\System\TemplateService::safeTemplateCallAllowlist(), true);
+        $inPhp = false;
+        for ($i = 0; $i < $n; $i++) {
+            $tok = $tokens[$i];
+            if (is_array($tok)) {
+                $t = $tok[0];
+                if ($t === T_INLINE_HTML) {
+                    continue;
+                }
+                if ($t === T_OPEN_TAG || $t === T_OPEN_TAG_WITH_ECHO) {
+                    $inPhp = true;
+                    continue;
+                }
+                if ($t === T_CLOSE_TAG) {
+                    $inPhp = false;
+                    continue;
+                }
+                if (!$inPhp || $t === T_WHITESPACE || $t === T_COMMENT || $t === T_DOC_COMMENT) {
+                    continue;
+                }
+                if (isset($bannedTokens[$t])) {
+                    $findings[] = array('kind' => 'compiled_banned_token', 'name' => $tok[1], 'expr' => '');
+                    continue;
+                }
+                if ($t === T_VARIABLE && isset($bannedVars[$tok[1]])) {
+                    $findings[] = array('kind' => 'compiled_superglobal', 'name' => $tok[1], 'expr' => '');
+                    continue;
+                }
+                $isName = ($t === T_STRING)
+                    || (defined('T_NAME_FULLY_QUALIFIED') && $t === T_NAME_FULLY_QUALIFIED)
+                    || (defined('T_NAME_QUALIFIED') && $t === T_NAME_QUALIFIED);
+                if ($isName) {
+                    $lower = strtolower(ltrim($tok[1], '\\'));
+                    if (in_array($lower, self::$reflectionClasses, true)) {
+                        $findings[] = array('kind' => 'compiled_reflection', 'name' => $tok[1], 'expr' => '');
+                        continue;
+                    }
+                    $next = self::nextSignificant($tokens, $i + 1);
+                    if ($next !== null && $next[0] === '(') {
+                        if ($t !== T_STRING || (!isset($allowFuncs[$lower]) && !preg_match('/^block_[a-z0-9_]+$/', $lower))) {
+                            $findings[] = array('kind' => 'compiled_unknown_call', 'name' => $tok[1], 'expr' => '');
+                        }
+                    }
+                }
+            } else {
+                if (!$inPhp) {
+                    continue;
+                }
+                if ($tok === '`') {
+                    $findings[] = array('kind' => 'compiled_backtick', 'name' => '`', 'expr' => '');
+                } elseif ($tok === '$') {
+                    $after = self::nextSignificant($tokens, $i + 1);
+                    if ($after !== null && $after[0] === T_VARIABLE) {
+                        $findings[] = array('kind' => 'compiled_var_var', 'name' => '$$' . $after[1], 'expr' => '');
+                    }
+                } elseif ($tok === '(') {
+                    $prev = self::prevSignificant($tokens, $i - 1);
+                    if ($prev !== null && ($prev[1] === ')' || $prev[1] === ']' || $prev[0] === T_VARIABLE || $prev[0] === T_CONSTANT_ENCAPSED_STRING)) {
+                        $findings[] = array('kind' => 'compiled_dynamic_call', 'name' => (string)$prev[1], 'expr' => '');
+                    }
+                }
+            }
+        }
+        return $findings;
     }
 }

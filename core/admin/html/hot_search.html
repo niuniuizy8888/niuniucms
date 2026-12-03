@@ -7,7 +7,7 @@
                 <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
                 <h2 class="card-title">搜索热词</h2>
                 <div class="ms-auto">
-                    <button class="btn btn-outline-danger btn-sm clear-all" type="button">清空热词</button>
+                    <button class="btn <?php echo empty($arrlist) ? 'btn-outline-secondary' : 'btn-outline-danger'; ?> btn-sm clear-all" type="button" <?php echo empty($arrlist) ? 'disabled title="当前暂无热词"' : ''; ?>>清空热词</button>
                 </div>
             </div>
             <div class="card-body">
@@ -64,18 +64,49 @@
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 <script>
 var body = $('body');
+var hotSafeToken = <?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>;
 body.on('click', 'a.delete', function() {
-    var id = $(this).attr('data-id');
-    $.xpost(xn.url('hot-search', '', true), {type:1,id:id,safe_token:'<?php echo $safe_token??''; ?>'}, function(code, message) {
-        if(code == 0) { window.location.reload(); }
-        else { $.alert(message); }
+    var $el = $(this), id = $el.attr('data-id'), $tr = $el.closest('tr');
+    window.nnConfirm({
+        title: '确认删除该热词？',
+        message: '删除后该关键词的搜索统计记录将被移除。',
+        tone: 'danger',
+        confirmText: '确认删除'
+    }, function () {
+        $.xpost(xn.url('hot-search', '', true), {type:1, id:id, safe_token: hotSafeToken}, function(code, message) {
+            if (code == 0) {
+                if (window.showToast) window.showToast('热词已删除', 'success');
+                $tr.fadeOut(160, function(){
+                    $tr.remove();
+                    if ($('table.table tbody tr').length === 0) window.location.reload();
+                });
+            } else {
+                $.alert(message);
+            }
+        });
     });
+    return false;
 });
 body.on('click', 'button.clear-all', function() {
-    if(!window.confirm('确定清空全部搜索热词？该操作不可撤销')) return false;
-    $.xpost(xn.url('hot-search', '', true), {type:2,safe_token:<?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>}, function(code, message) {
-        if(code == 0) { window.location.reload(); }
-        else { $.alert(message); }
+    var $btn = $(this);
+    if ($btn.prop('disabled')) return false;
+    window.nnConfirm({
+        title: '确认清空全部搜索热词？',
+        message: '清空后全站热词统计将被重置且不可撤销。',
+        tone: 'danger',
+        confirmText: '确认清空'
+    }, function () {
+        $btn.prop('disabled', true);
+        $.xpost(xn.url('hot-search', '', true), {type:2, safe_token: hotSafeToken}, function(code, message) {
+            if (code == 0) {
+                $('table.table tbody').html('<tr><td colspan="5"><div class="empty-state">暂无数据</div></td></tr>');
+                $btn.removeClass('btn-outline-danger').addClass('btn-outline-secondary').attr('title', '当前暂无热词');
+                if (window.showToast) window.showToast('搜索热词已清空', 'success');
+            } else {
+                $btn.prop('disabled', false);
+                $.alert(message);
+            }
+        });
     });
 });
 </script>

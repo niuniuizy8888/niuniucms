@@ -123,14 +123,15 @@ function http_host_allowed($host = null, $domain = null, $conf = null)
 
 /**
  * 判断当前请求是否为 HTTPS：
- * - 优先认 conf['force_https']、SERVER_PORT=443、HTTPS!=off；
- * - 仅当开启 cdn_on 且直连 REMOTE_ADDR 命中 cdn_trusted_ips 白名单时，才采信 X-Forwarded-Proto，
- *   防止直连客户端伪造转发头触发 HTTPS 判定或缓存键/Origin 校验绕过。
+ * - $honorForceHttps=true（URL/重定向生成侧）认 conf['force_https']；Cookie Secure 位传 false 仅认真实传输层，防纯 HTTP 误开 force_https 锁死后台；
+ * - 认 SERVER_PORT=443、HTTPS!=off/0；
+ * - 当直连 REMOTE_ADDR 为本机回环（127.0.0.1/::1，常见本机 Nginx/Caddy 反代）或开启 cdn_on 且命中 cdn_trusted_ips 时，采信 X-Forwarded-Proto。
  *
  * @param array|null $conf 站点配置；NULL 时取 _SERVER('conf') / $GLOBALS['conf']
+ * @param bool $honorForceHttps 是否把 conf['force_https'] 视为 HTTPS
  * @return bool
  */
-function http_is_https($conf = null): bool
+function http_is_https($conf = null, bool $honorForceHttps = true): bool
 {
     if (!is_array($conf)) {
         $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
@@ -138,28 +139,42 @@ function http_is_https($conf = null): bool
             $conf = (isset($GLOBALS['conf']) && is_array($GLOBALS['conf'])) ? $GLOBALS['conf'] : array();
         }
     }
-    if (!empty($conf['force_https'])) {
+    if ($honorForceHttps && !empty($conf['force_https'])) {
         return true;
     }
-    if (443 == _SERVER('SERVER_PORT')) {
+    if (443 == intval(_SERVER('SERVER_PORT'))) {
         return true;
     }
-    $https = strtolower((string)_SERVER('HTTPS', 'off'));
-    if ($https !== '' && $https !== 'off') {
+    $https = strtolower(trim((string)_SERVER('HTTPS', 'off')));
+    if ($https !== '' && $https !== 'off' && $https !== '0') {
         return true;
     }
-    if (!empty($conf['cdn_on']) && !empty($conf['cdn_trusted_ips'])) {
-        $remote = (string)_SERVER('REMOTE_ADDR');
-        $raw = $conf['cdn_trusted_ips'];
-        $trusted = array_filter(array_map('trim', is_array($raw) ? $raw : explode(',', (string)$raw)));
-        if ($remote !== '' && in_array($remote, $trusted, TRUE)) {
-            $proto = strtolower(trim((string)_SERVER('HTTP_X_FORWARDED_PROTO')));
-            if (str_contains($proto, ',')) {
-                $proto = trim(explode(',', $proto)[0]);
-            }
-            if ('https' === $proto) {
-                return true;
-            }
+    $remote = trim((string)_SERVER('REMOTE_ADDR'));
+    $trustedProxy = ($remote === '127.0.0.1' || $remote === '::1');
+    $autoCf = !array_key_exists('cdn_auto_cloudflare', $conf) || !empty($conf['cdn_auto_cloudflare']);
+    if (!$trustedProxy && $autoCf && function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare($remote)) {
+        $trustedProxy = true;
+    }
+    if (!$trustedProxy && !empty($conf['cdn_on'])) {
+        if (function_exists('cdn_trusted_proxy_rules') && function_exists('ip_in_cidr_list')) {
+            $trustedProxy = ($remote !== '' && ip_in_cidr_list($remote, cdn_trusted_proxy_rules($conf)));
+        } elseif (!empty($conf['cdn_trusted_ips'])) {
+            $raw = $conf['cdn_trusted_ips'];
+            $trusted = array_filter(array_map('trim', is_array($raw) ? $raw : explode(',', (string)$raw)));
+            $trustedProxy = ($remote !== '' && in_array($remote, $trusted, TRUE));
+        }
+    }
+    if ($trustedProxy) {
+        $proto = strtolower(trim((string)_SERVER('HTTP_X_FORWARDED_PROTO')));
+        if (str_contains($proto, ',')) {
+            $proto = trim(explode(',', $proto)[0]);
+        }
+        if ('https' === $proto) {
+            return true;
+        }
+        $cfVisitor = (string)_SERVER('HTTP_CF_VISITOR');
+        if ($cfVisitor !== '' && preg_match('/"scheme"\s*:\s*"https"/i', $cfVisitor)) {
+            return true;
         }
     }
     return false;
@@ -179,10 +194,12 @@ function http_url_path()
         $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $fallback);
     }
     if ('' === $host) $host = 'localhost';
-    $phpSelf = (string)($_SERVER['PHP_SELF'] ?? '/index.php');
-    $len = strrpos($phpSelf, '//');
-    FALSE === $len and $len = strrpos($phpSelf, '/');
-    $path = FALSE === $len ? '' : substr($phpSelf, 0, $len);
+    $script = (string)($_SERVER['SCRIPT_NAME'] ?? '/index.php');
+    $script = preg_replace('#[^A-Za-z0-9._/\-]#', '', $script);
+    $script = preg_replace('#/+#', '/', (string)$script);
+    if ($script === '' || $script[0] !== '/') $script = '/index.php';
+    $len = strrpos($script, '/');
+    $path = ($len === FALSE || $len === 0) ? '' : substr($script, 0, $len);
     !isset($conf['url_rewrite_on']) and $conf['url_rewrite_on'] = 0;
     $conf['url_rewrite_on'] < 2 and $path = $path . '/';
     $http = http_is_https(is_array($conf) ? $conf : array()) ? 'https' : 'http';

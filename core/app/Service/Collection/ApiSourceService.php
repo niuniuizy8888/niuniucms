@@ -48,15 +48,6 @@ class ApiSourceService
      */
     public static function set(string $code, string $api, string $name, string $play, ?int $model = null): array
     {
-        $conf = _SERVER('conf');
-        // 读取最新 KV 态，避免同请求循环批量导入（import_sources）读到过期快照互相覆盖
-        $kvApi = kv_get('api');
-        if (is_array($kvApi)) $conf['api'] = $kvApi;
-        $kvPlayer = kv_get('vodplayer');
-        if (is_array($kvPlayer)) $conf['vodplayer'] = $kvPlayer;
-
-        // 上线前审计修复（H-A1）：code 字符集白名单（缓存键与 KV 键共用此值，
-        // 历史表单仅 htmlspecialchars 未限字符集；缓存键前缀 api_cls_ 已在读侧隔离，此为写入侧纵深）。
         if ('' === $code || !preg_match('#^[A-Za-z0-9_.-]{1,32}$#', $code)) {
             return ['success' => false, 'msg' => '采集源编码仅允许字母/数字/下划线/点/短横线（1-32 位）'];
         }
@@ -72,62 +63,64 @@ class ApiSourceService
                 return ['success' => false, 'msg' => '播放器解析地址必须为 http/https 协议'];
             }
         }
-        
-        $model = $model ?? CollectionCategoryService::sourceModel($code, $conf);
-        if ($model !== null && !in_array($model, [0, 1], true)) return ['success' => false, 'msg' => '采集类型无效'];
-        $conf['api'][$code] = [
-            'api' => $api,
-            'code' => $code,
-        ];
-        if ($model !== null) $conf['api'][$code]['model'] = $model;
-        
-        if (isset($conf['vodplayer'])) {
-            unset($conf['vodplayer'][$code]);
+
+        if ($model !== null && !in_array($model, [0, 1], true)) {
+            return ['success' => false, 'msg' => '采集类型无效'];
         }
-        $conf['vodplayer'][$code] = [
-            'status' => '1',
-            'from' => $code,
-            'show' => $name,
-            'des' => $name,
-            'target' => '_self',
-            'ps' => '1',
-            'parse' => $play,
-            'sort' => '1000',
-            'tip' => '无需安装任何插件',
-        ];
-        
-        kv_set('api', $conf['api'] ?? array());
-        kv_set('vodplayer', $conf['vodplayer'] ?? array());
-        if (class_exists('\App')) \App::set('conf', $conf);
-        $GLOBALS['conf'] = $conf;
-        
+
+        $ok = CollectionCategoryService::updateKvKeys(['api', 'vodplayer'], static function (array $current) use ($code, $api, $name, $play, $model) {
+            $apiMap = $current['api'] ?? [];
+            $playerMap = $current['vodplayer'] ?? [];
+            $resolvedModel = $model ?? CollectionCategoryService::sourceModel($code, ['api' => $apiMap]);
+            $entry = [
+                'api' => $api,
+                'code' => $code,
+            ];
+            if ($resolvedModel !== null) $entry['model'] = $resolvedModel;
+            $apiMap[$code] = $entry;
+            unset($playerMap[$code]);
+            $playerMap[$code] = [
+                'status' => '1',
+                'from' => $code,
+                'show' => $name,
+                'des' => $name,
+                'target' => '_self',
+                'ps' => '1',
+                'parse' => $play,
+                'sort' => '1000',
+                'tip' => '无需安装任何插件',
+            ];
+            return ['api' => $apiMap, 'vodplayer' => $playerMap];
+        });
+        if (!$ok) {
+            return ['success' => false, 'msg' => '保存采集源失败，请稍后重试'];
+        }
+
         admin_audit_log('api_source_set', ['code' => $code]);
-        
+
         return ['success' => true, 'msg' => '设置采集源、播放器成功'];
     }
 
     /**
-     * 删除采集源
+     * 删除采集源（注意：保留 vodplayer[$code]，防止已入库历史视频失去播放器配置导致无法播放）
      * 
      * @param string $code 采集源编码
      * @return array ['success' => bool, 'msg' => string]
      */
     public static function delete(string $code): array
     {
-        $conf = _SERVER('conf');
-        
-        if (isset($conf['api'][$code])) {
-            unset($conf['api'][$code]);
+        $ok = CollectionCategoryService::updateKvKeys(['api', 'bind'], static function (array $current) use ($code) {
+            $apiMap = $current['api'] ?? [];
+            $bindMap = $current['bind'] ?? [];
+            unset($apiMap[$code], $bindMap[$code]);
+            return ['api' => $apiMap, 'bind' => $bindMap];
+        });
+        if (!$ok) {
+            return ['success' => false, 'msg' => '移除采集源失败，请稍后重试'];
         }
-        if (isset($conf['bind'][$code])) {
-            unset($conf['bind'][$code]);
-        }
-        
-        kv_set('api', $conf['api'] ?? array());
-        kv_set('bind', $conf['bind'] ?? array());
-        
+
         admin_audit_log('api_source_del', ['code' => $code]);
-        
+
         return ['success' => true, 'msg' => '移除采集源成功'];
     }
 }

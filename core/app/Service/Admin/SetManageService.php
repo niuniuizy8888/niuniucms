@@ -459,10 +459,15 @@ class SetManageService
         $GLOBALS['conf'] = $conf;
         $newApi = (string)api_wire_token('collect');
         $newReplace = (string)api_wire_token('replace');
-        // 所有会话下线（前台 + 后台）：会话行本身不依赖 auth_key，需显式清空
+        // 所有会话下线（前台 + 后台）：清空会话表并同步销毁当前请求内存会话与前台免登录 Cookie，防止 shutdown 写回复活
         $s1 = db_truncate('session');
         $s2 = db_truncate('session_data');
         admin_token_clean();
+        \App\Service\Account\UserAuthService::tokenClear();
+        $_SESSION = array();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_destroy();
+        }
         admin_audit_log('auth_key_rotate', array('uid' => $uid, 'session_cleared' => ($s1 && $s2) ? 1 : 0));
         $reg = '';
         if (!empty($conf['install_report']) && class_exists('\\App\\Service\\System\\CloudOpsService')) {

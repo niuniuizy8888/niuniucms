@@ -1417,7 +1417,7 @@ class HTML_White
         'iframe', 'layer', 'link', 'meta', 'object', 'style',
         'title', 'script',
     );
-    public $deleteTagsContent = array('script', 'style', 'title', 'xml',);
+    public $deleteTagsContent = array('script', 'style', 'title', 'xml', 'svg', 'math', 'iframe', 'object', 'template', 'applet');
     /**
      * Type of protocols filtering ('white' or 'black')
      *
@@ -1503,6 +1503,13 @@ class HTML_White
      */
     public function parse($doc)
     {
+        $doc = (string)$doc;
+        if ($doc !== '' && !mb_check_encoding($doc, 'UTF-8')) {
+            $doc = function_exists('mb_scrub')
+                ? mb_scrub($doc, 'UTF-8')
+                : (string)@iconv('UTF-8', 'UTF-8//IGNORE', $doc);
+        }
+
         // Save all '<' symbols
         $doc = preg_replace("/<(?=[^a-zA-Z\/\!\?\%])/", '&lt;', $doc);
 
@@ -1516,7 +1523,10 @@ class HTML_White
         // $doc = $this->repackUTF7($doc);
 
         // 过滤泰文, Filter Thai Character
-        $doc = preg_replace('/\p{Thai}/u', '', $doc);
+        $_thaiDoc = preg_replace('/\p{Thai}/u', '', $doc);
+        if (is_string($_thaiDoc)) {
+            $doc = $_thaiDoc;
+        }
 
         // Instantiate the parser
         $parser = new XML_HTMLSax3();
@@ -1615,21 +1625,34 @@ class HTML_White
                     }
                     $v = $this->white_css[$cssname];
                     if ($v[0] == 'range') {
-                        $px = 0;
-                        if (strtolower(substr($cssvalue, -2)) == 'px') {
-                            $cssvalue = intval($cssvalue);
-                            $px = 1;
+                        $rawCssVal = trim((string)$cssvalue);
+                        if (!preg_match('/^(-?\d+(?:\.\d+)?)(px|%)?$/i', $rawCssVal, $rm)) {
+                            if ($v[1] === '' || $v[1] === null) {
+                                unset($csskv[$cssname]);
+                                continue;
+                            }
+                            $cssvalue = $v[1];
+                            continue;
                         }
-                        if ($cssvalue < $v[2][0]) {
-                            $cssvalue = $v[2][0];
-                        } else if ($cssvalue > $v[2][1]) {
-                            $cssvalue = $v[2][1];
+                        $numVal = str_contains($rm[1], '.') ? floatval($rm[1]) : intval($rm[1]);
+                        $unit = strtolower($rm[2] ?? '');
+                        if ($unit === '%') {
+                            $numVal = max(0, min(100, $numVal));
+                            $cssvalue = $numVal . '%';
+                        } else {
+                            $px = ($unit === 'px') ? 1 : 0;
+                            if ($numVal < $v[2][0]) {
+                                $numVal = $v[2][0];
+                            } elseif ($numVal > $v[2][1]) {
+                                $numVal = $v[2][1];
+                            }
+                            // 如果为 table，转换为百分比，参考值可以通过参数控制。
+                            if (($cssname == 'width' || $cssname == 'min-width') && $px && $numVal > $this->args['table_max_width']) {
+                                $cssvalue = '100%';
+                            } else {
+                                $cssvalue = $numVal . ($px ? 'px' : '');
+                            }
                         }
-                        // 如果为 table，转换为百分比，参考值可以通过参数控制。
-                        if ($cssname == 'width' || $cssname == 'min-width') {
-                            $px AND $cssvalue > $this->args['table_max_width'] AND $cssvalue = '100%' AND $px = 0;
-                        }
-                        $px AND $cssvalue .= 'px';
 
                     } elseif ($v[0] == 'list') {
                         if (!in_array($cssvalue, $v[2])) $cssvalue = $v[1];
@@ -1689,13 +1712,21 @@ class HTML_White
             } elseif (isset($this->white_value[$name])) {
                 $v = $this->white_value[$name];
                 if ($v[0] == 'range') {
-                    $px = 0;
-                    if (strtolower(substr($value, -2)) == 'px') {
-                        $value = intval($value);
-                        $px = 1;
+                    $rawAttrVal = trim((string)$value);
+                    if (!preg_match('/^(-?\d+)(px|%)?$/i', $rawAttrVal, $rm)) {
+                        $value = $v[1];
+                    } else {
+                        $numVal = intval($rm[1]);
+                        $unit = strtolower($rm[2] ?? '');
+                        if ($unit === '%' && ($name === 'width' || $name === 'height')) {
+                            $numVal = max(0, min(100, $numVal));
+                            $value = $numVal . '%';
+                        } elseif ($numVal < $v[2][0] || $numVal > $v[2][1]) {
+                            $value = $v[1];
+                        } else {
+                            $value = $numVal . ($unit === 'px' ? 'px' : '');
+                        }
                     }
-                    if ($value < $v[2][0] || $value > $v[2][1]) $value = $v[1];
-                    if ($px) $value .= 'px';
                 } elseif ($v[0] == 'list') {
                     if (!in_array($value, $v[2])) $value = $v[1];
                 } elseif ($v[0] == 'pcre') {
@@ -1770,38 +1801,30 @@ class HTML_White
 
     /**
      * XML_HTMLSax3 开标签回调（SAX 处理器，白名单过滤核心）：
-     * 删除危险标签（deleteTags）、非白名单标签连内容一并吞（_dcStack 压栈）；
-     * 单标签自闭合输出；table 上下文/段落隐式闭合/同层 li 互斥/list 层级栈等 XHTML 规整逻辑；
-     * 通过者经 _writeAttrs 过滤属性后写入 _xhtml。
-     * @param object $parser 解析器实例（引用，SAX 约定签名）
-     * @param string $name 标签名（小写化后判定）
-     * @param array $attrs 属性键值
-     * @return bool 恒 TRUE（SAX 处理器契约）
+     * 危险块标签（deleteTagsContent）压入 _dcStack 吞没子树并立即返回（消除 <xml> 双重压栈）；
+     * 普通非白名单标签仅剥除标签自身、保留安全内部正文（避免 <figure>/<input> 等吞没后续全文）。
      */
     public function _openHandler(&$parser, $name, $attrs)
     {
         $name = strtolower($name);
 
-        // 删除危险标签内容
-        if (in_array($name, $this->deleteTagsContent)) {
+        // 删除危险块标签及其全部子树内容（立即返回，避免落入下方再次压栈导致双重计数）
+        if (in_array($name, $this->deleteTagsContent, true) && !in_array($name, $this->allowTags, true)) {
             array_push($this->_dcStack, $name);
             $this->_dcCounter[$name] = isset($this->_dcCounter[$name])
                 ? $this->_dcCounter[$name] + 1 : 1;
-        }
-
-        // 删除危险标签
-        if (in_array($name, $this->deleteTags) && !in_array($name, $this->allowTags)
-        ) {
             return true;
         }
 
-        // 删除标签和内容
-        if (!in_array($name, $this->white_tag)) {
-            array_push($this->_dcStack, $name);
-            $this->_dcCounter[$name] = isset($this->_dcCounter[$name]) ? $this->_dcCounter[$name] + 1 : 1;
+        // 当前处于危险块子树吞没上下文：忽略内部全部开标签
+        if (count($this->_dcStack) != 0) {
+            return true;
         }
 
-        if (count($this->_dcStack) != 0) {
+        // 非白名单普通标签（如 <figure>/<input>/<html>/<body>）仅剥除标签自身，不压入 _dcStack 吞正文
+        if ((in_array($name, $this->deleteTags, true) && !in_array($name, $this->allowTags, true))
+            || !in_array($name, $this->white_tag, true)
+        ) {
             return true;
         }
 
@@ -1855,21 +1878,19 @@ class HTML_White
     /**
      * XML_HTMLSax3 闭标签回调：维持 _dcStack/_dcCounter（被吞标签的配对计数）；
      * 栈非空时继续吞内容不输出；正常标签回退栈补齐未闭合的中间标签后闭合。
-     * @param object $parser 解析器实例（引用，SAX 约定签名）
-     * @param string $name 标签名
-     * @return bool 恒 TRUE
      */
     public function _closeHandler(&$parser, $name)
     {
-
         $name = strtolower($name);
 
         if (isset($this->_dcCounter[$name])
             && ($this->_dcCounter[$name] > 0)
-            && (in_array($name, $this->deleteTagsContent))
+            && (in_array($name, $this->deleteTagsContent, true))
         ) {
-            while ($name != ($tag = array_pop($this->_dcStack))) {
-                --$this->_dcCounter[$tag];
+            while (!empty($this->_dcStack) && $name != ($tag = array_pop($this->_dcStack))) {
+                if (isset($this->_dcCounter[$tag])) {
+                    --$this->_dcCounter[$tag];
+                }
             }
 
             --$this->_dcCounter[$name];

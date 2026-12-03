@@ -126,9 +126,15 @@ switch ($action) {
         }
         break;
     case 'rsync':
+        if ('POST' == $method) {
+            $rsyncType = param('type');
+            !in_array($rsyncType, array('start', 'stop', 'restart'), TRUE) and message(-1, lang('data_malformation'));
+            admin_require_bull_token($uid, 'admin_api_rsync');
+            $result = \App\Service\Collection\ApiExecutionService::rsync($rsyncType, param('code'));
+            message(0, jump($result['msg'] ?? '操作完成', url('api-rsync', array('type' => 'seeall'), TRUE), 2));
+        }
         if ('GET' == $method) {
-            // 副作用动作（start/stop/restart）校验 CSRF token；查看类（see/seeall）免校验（审计修复）
-            in_array(param('type'), array('start', 'stop', 'restart'), TRUE) and admin_require_bull_token($uid, 'admin_api_rsync');
+            in_array(param('type'), array('start', 'stop', 'restart'), TRUE) and message(-1, lang('illegal_operation'));
             $result = \App\Service\Collection\ApiExecutionService::rsync(param('type'), param('code'));
             if (($result['mode'] ?? '') === 'redirect') {
                 message(0, jump($result['msg'], url('api-list', array(), TRUE), 3));
@@ -140,22 +146,34 @@ switch ($action) {
         }
         break;
     case 'api':
-        if ('GET' == $method) {
-            admin_require_bull_token($uid, 'admin_api_exec');
+        if ('POST' == $method || 'GET' == $method) {
+            $collectCode = param('code');
+            $collectType = param('type', 'day');
+            $collectJob = param('job', '');
+            if ('POST' == $method) {
+                admin_require_bull_token($uid, 'admin_api_exec');
+                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType);
+            } elseif ($collectJob !== '') {
+                if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType, (string)$collectJob)) {
+                    message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
+                }
+            } else {
+                admin_require_bull_token($uid, 'admin_api_exec');
+                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType);
+            }
             $p = intval(param('p', 0));
-            // 连采页数（1..10）：一次请求内顺序处理多页，省掉每页固定 3s 跳转延迟与整页加载。
-            // 真机实测单页服务端 ~1.1s（远端取页占 87%），旧行为 4.1s/页 ⇒ 连采 5 页约 6.8s/5 页。
             $pages = intval(param('pages', 0));
             $pages < 1 and $pages = 1;
             $pages > 10 and $pages = 10;
-            $pages > 1 and set_time_limit(90);   // 连采预算 20s，留足单页超时余量
+            $pages > 1 and set_time_limit(90);
             $result = \App\Service\Collection\ApiExecutionService::videoApi(
-                param('type', 'day'),
+                $collectType,
                 param('api'),
-                param('code'),
+                $collectCode,
                 $p,
                 intval($uid),
-                $pages
+                $pages,
+                (string)$collectJob
             );
             !empty($result['error']) and message(-1, $result['msg']);
             !empty($result['done']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));
@@ -395,7 +413,12 @@ switch ($action) {
         $force = admin_param_int('force', 0, 0, 1);
         $result = \App\Service\Collection\ApiMiscService::truncateCategory($code, $force, $canManageCategories);
         empty($result['success']) and message(1, $result['msg']);
-        message(0, jump($result['msg'], url('api-list', array(), TRUE), 3));
+        message(0, jump($result['msg'], url('cate-list', array(), TRUE), 2), array(
+            'cleared' => intval($result['cleared'] ?? 0),
+            'backup' => (string)($result['backup'] ?? ''),
+            'vod_ref' => intval($result['vod_ref'] ?? 0),
+            'art_ref' => intval($result['art_ref'] ?? 0),
+        ));
         break;
     case 'intov':
     case 'intox':
@@ -453,20 +476,34 @@ switch ($action) {
         }
         break;
     case 'art_api':
-        if ('GET' == $method) {
-            admin_require_bull_token($uid, 'admin_api_exec');
+        if ('POST' == $method || 'GET' == $method) {
+            $collectCode = param('code');
+            $collectType = param('type', 'day');
+            $collectJob = param('job', '');
+            if ('POST' == $method) {
+                admin_require_bull_token($uid, 'admin_api_exec');
+                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType);
+            } elseif ($collectJob !== '') {
+                if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType, (string)$collectJob)) {
+                    message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
+                }
+            } else {
+                admin_require_bull_token($uid, 'admin_api_exec');
+                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType);
+            }
             $p = intval(param('p', 0));
-            $pages = intval(param('pages', 0));       // 图文采集同样支持连采（1..10）
+            $pages = intval(param('pages', 0));
             $pages < 1 and $pages = 1;
             $pages > 10 and $pages = 10;
-            $pages > 1 and set_time_limit(90);   // 连采预算 20s，留足单页超时余量
+            $pages > 1 and set_time_limit(90);
             $result = \App\Service\Collection\ApiExecutionService::artApi(
-                param('type', 'day'),
+                $collectType,
                 param('api'),
-                param('code'),
+                $collectCode,
                 $p,
                 intval($uid),
-                $pages
+                $pages,
+                (string)$collectJob
             );
             !empty($result['error']) and message(-1, $result['msg']);
             !empty($result['done']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));

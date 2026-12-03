@@ -81,8 +81,19 @@
             const button = document.createElement('button'); button.type = 'button'; button.className = 'btn btn-primary btn-sm'; button.textContent = '确认此片及分类';
             button.addEventListener('click', async () => {
                 if (busy || running) return;
-                if (!window.confirm(row.source_name + ' · 资源 ' + row.remote_id + '\n' + sourceInfo + '\n\n本地 #' + row.vid + '《' + row.name + '》\n' + localInfo + '\n\n确认是同一部影片，并将分类设为“' + path(select.value) + '”？')) return;
-                await action({operation:'confirm', source:row.source, remote_id:row.remote_id, vid:row.vid, cid:select.value});
+                const ok = await window.nnConfirm({
+                    title: '确认影片及分类匹配',
+                    tone: 'primary',
+                    confirmText: '确认归入此分类',
+                    cards: [
+                        { label: row.source_name + ' · 资源 ' + row.remote_id, text: sourceInfo },
+                        { label: '本地 #' + row.vid + '《' + row.name + '》', text: localInfo }
+                    ],
+                    message: '确认以上为同一部影片，并将本地分类设为「' + path(select.value) + '」？'
+                });
+                if (!ok) return;
+                const done = await action({operation:'confirm', source:row.source, remote_id:row.remote_id, vid:row.vid, cid:select.value});
+                if (done && window.showToast) window.showToast('已确认影片并更新分类', 'success');
                 if (row.source !== el('source').value) await action({operation:'list'});
             });
             actions.append(select, button); el('rows').appendChild(tr);

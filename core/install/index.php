@@ -93,13 +93,13 @@ if (empty($action)) {
         $adminemail = param('adminemail');
         $adminuser = param('adminuser');
         $adminpassRaw = (string)param('adminpass', '', FALSE);
+        $adminpassrepeatRaw = (string)param('adminpassrepeat', '', FALSE);
         $adminpass = param('adminpass');
-        $adminpassrepeat = param('adminpassrepeat');
         empty($host) AND message('host', lang('dbhost_is_empty'));
         empty($name) AND message('name', lang('dbname_is_empty'));
         empty($user) AND message('user', lang('dbuser_is_empty'));
         empty($adminpassRaw) AND message('adminpass', lang('adminuser_is_empty'));
-        $adminpassrepeat != $adminpass and message('adminpassrepeat', lang('password_incorrect'));
+        $adminpassrepeatRaw !== $adminpassRaw and message('adminpassrepeat', lang('password_incorrect'));
         empty($adminemail) AND message('adminemail', lang('adminpass_is_empty'));
         // 主机格式白名单（支持域名、IPv4、[IPv6] 及可选 :port），阻断 PDO DSN 分号参数注入
         if (!preg_match('/^(?:[A-Za-z0-9.-]{1,253}|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/D', $host)) {
@@ -244,6 +244,11 @@ if (empty($action)) {
         $conf['admin_entry'] = 'admin.php'; // done.html 展示实际入口名
         // 安全审查 M-3：新安装显式写入出站内网拦截=1（config.default 已同口径；显式写一次防模板被改）
         $replace['outbound_block_private'] = 1;
+        $replace['admin_bind_ip'] = 0;
+        if (function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare(trim((string)($_SERVER['REMOTE_ADDR'] ?? '')))
+            && !empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+            $replace['cdn_on'] = 1;
+        }
         if (!file_replace_var($cfgFile, $replace)) {
             @unlink($cfgFile);
             message(-1, '写入配置文件失败（' . (isset($cfgFile)?$cfgFile:nncms_runtime_path_w('config.php')) . '）：请确认目录可写后重试。');

@@ -63,6 +63,84 @@ class DomainReplaceService
         return max(self::TIMEOUT_MIN, min(self::TIMEOUT_MAX, $t));
     }
 
+    public static function replaceUrlAuthority(string $url, string $old, string $new): string
+    {
+        $trimmed = trim($url);
+        if ($trimmed === '' || !preg_match('#^((?:https?:)?//)([^/?\#]+)(.*)$#is', $trimmed, $m)) {
+            return $url;
+        }
+        $prefix = $m[1];
+        $authority = $m[2];
+        $rest = $m[3];
+        $userInfo = '';
+        $hostPort = $authority;
+        $atPos = strrpos($authority, '@');
+        if ($atPos !== false) {
+            $userInfo = substr($authority, 0, $atPos + 1);
+            $hostPort = substr($authority, $atPos + 1);
+        }
+        $oldLower = strtolower($old);
+        if (str_contains($oldLower, ':')) {
+            if (strtolower($hostPort) !== $oldLower) {
+                return $url;
+            }
+            $newHostPort = $new;
+        } else {
+            $uHost = $hostPort;
+            $uPort = '';
+            if (preg_match('/^([^:]+):(\d{1,5})$/D', $hostPort, $pm)) {
+                $uHost = $pm[1];
+                $uPort = $pm[2];
+            }
+            if (strtolower($uHost) !== $oldLower) {
+                return $url;
+            }
+            $newHostPort = (str_contains($new, ':') || $uPort === '') ? $new : ($new . ':' . $uPort);
+        }
+        $rebuilt = $prefix . $userInfo . $newHostPort . $rest;
+        return $trimmed === $url ? $rebuilt : str_replace($trimmed, $rebuilt, $url);
+    }
+
+    public static function replaceFieldValue(string $val, string $type, string $old, string $new): string
+    {
+        if ($val === '' || stripos($val, $old) === false) {
+            return $val;
+        }
+        if ($type === 'pic') {
+            return self::replaceUrlAuthority($val, $old, $new);
+        }
+        $groups = explode('$$$', $val);
+        $gChanged = false;
+        foreach ($groups as $gi => $group) {
+            if (stripos($group, $old) === false) continue;
+            $eps = explode('#', $group);
+            $eChanged = false;
+            foreach ($eps as $ei => $ep) {
+                if (stripos($ep, $old) === false) continue;
+                $parts = explode('$', $ep);
+                $pChanged = false;
+                foreach ($parts as $pi => $part) {
+                    if (preg_match('#^(?:https?:)?//#i', ltrim($part))) {
+                        $replaced = self::replaceUrlAuthority($part, $old, $new);
+                        if ($replaced !== $part) {
+                            $parts[$pi] = $replaced;
+                            $pChanged = true;
+                        }
+                    }
+                }
+                if ($pChanged) {
+                    $eps[$ei] = implode('$', $parts);
+                    $eChanged = true;
+                }
+            }
+            if ($eChanged) {
+                $groups[$gi] = implode('#', $eps);
+                $gChanged = true;
+            }
+        }
+        return $gChanged ? implode('$$$', $groups) : $val;
+    }
+
     /**
      * 执行一条替换
      *
@@ -80,7 +158,7 @@ class DomainReplaceService
             return array('code' => -1, 'msg' => '域名格式非法（只允许字母数字点横线，可带端口；不含 http:// 与路径）',
                 'updated' => 0, 'col' => '', 'old' => $old, 'new' => $new, 'timeout' => $timeout);
         }
-        if ($old === $new) {
+        if (strtolower($old) === strtolower($new)) {
             return array('code' => -1, 'msg' => '新旧域名相同，无需替换',
                 'updated' => 0, 'col' => '', 'old' => $old, 'new' => $new, 'timeout' => $timeout);
         }
@@ -90,21 +168,102 @@ class DomainReplaceService
         }
         $col = self::COLUMNS[$type];
         $vod = $db->tablepre . 'vod';
+        $dryRun = !empty($p['dry_run']);
 
-        // 单次替换单独放宽执行时限：大站 play_url 是 TEXT，全表 REPLACE 可能跑很久
         if (function_exists('set_time_limit')) {
             @set_time_limit($timeout);
         }
 
-        $stmt = $db->prepare_execute(
-            "UPDATE `{$vod}` SET `{$col}` = REPLACE(`{$col}`, ?, ?) WHERE `{$col}` LIKE ?",
-            array($old, $new, '%' . $old . '%')
-        );
-        if (!$stmt) {
-            return array('code' => -1, 'msg' => 'SQL 执行失败（详见 runtime/log 的 sql 错误通道）',
-                'updated' => 0, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+        $pdo = method_exists($db, 'connect') ? $db->connect() : null;
+        $lockName = '';
+        $isMysql = stripos((string)($db->type ?? 'mysql'), 'mysql') !== false;
+        if (!$dryRun && $pdo instanceof \PDO && $isMysql) {
+            try {
+                $dbName = (string)$pdo->query('SELECT DATABASE()')->fetchColumn();
+                $lockName = 'collect_vod_' . substr(hash('sha256', $db->tablepre . $dbName), 0, 32);
+                $lkStmt = $pdo->prepare('SELECT GET_LOCK(?, 30)');
+                $lkStmt->execute(array($lockName));
+                if ((int)$lkStmt->fetchColumn() !== 1) {
+                    return array('code' => -1, 'failed' => true, 'msg' => '当前有采集或替换任务正在执行，请稍后重试',
+                        'updated' => 0, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+                }
+            } catch (\Throwable $e) {
+                return array('code' => -1, 'failed' => true, 'msg' => '获取替换锁失败，请稍后重试',
+                    'updated' => 0, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+            }
         }
-        $updated = intval($stmt->rowCount());
+
+        $likeEscaped = '%' . strtr($old, array('!' => '!!', '%' => '!%', '_' => '!_')) . '%';
+        $lastVid = 0;
+        $updated = 0;
+        $samples = array();
+        try {
+            while (true) {
+                $selStmt = $db->prepare_execute(
+                    "SELECT `vid`, `{$col}` FROM `{$vod}` WHERE `vid` > ? AND `{$col}` LIKE ? ESCAPE '!' ORDER BY `vid` ASC LIMIT 500",
+                    array($lastVid, $likeEscaped)
+                );
+                if (!$selStmt) {
+                    return array('code' => -1, 'failed' => true, 'msg' => 'SQL 执行失败（详见 runtime/log 的 sql 错误通道）',
+                        'updated' => $updated, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+                }
+                $rows = $selStmt->fetchAll(\PDO::FETCH_ASSOC);
+                if (empty($rows)) break;
+                $batchUpdates = array();
+                foreach ($rows as $row) {
+                    $vid = (int)$row['vid'];
+                    $lastVid = $vid;
+                    $origVal = (string)($row[$col] ?? '');
+                    $nextVal = self::replaceFieldValue($origVal, $type, $old, $new);
+                    if ($nextVal === $origVal) continue;
+                    if ($dryRun) {
+                        $updated++;
+                        if (count($samples) < 10) {
+                            $samples[] = array(
+                                'vid' => $vid,
+                                'before' => mb_substr($origVal, 0, 160, 'UTF-8'),
+                                'after' => mb_substr($nextVal, 0, 160, 'UTF-8'),
+                            );
+                        }
+                    } else {
+                        $batchUpdates[$vid] = $nextVal;
+                    }
+                }
+                if (!$dryRun && !empty($batchUpdates)) {
+                    $inTx = false;
+                    if (method_exists($db, 'beginTransaction') && !$db->inTransaction()) {
+                        $inTx = (bool)$db->beginTransaction();
+                    }
+                    try {
+                        foreach ($batchUpdates as $uVid => $uVal) {
+                            $upStmt = $db->prepare_execute(
+                                "UPDATE `{$vod}` SET `{$col}` = ? WHERE `vid` = ?",
+                                array($uVal, $uVid)
+                            );
+                            if (!$upStmt) throw new \RuntimeException('vod update failed vid=' . $uVid);
+                            $updated += max(0, intval($upStmt->rowCount()));
+                        }
+                        if ($inTx) $db->commit();
+                    } catch (\Throwable $e) {
+                        if ($inTx) $db->rollBack();
+                        return array('code' => -1, 'failed' => true, 'msg' => '批量写回失败：' . $e->getMessage(),
+                            'updated' => $updated, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+                    }
+                }
+                if (count($rows) < 500) break;
+            }
+        } finally {
+            if ($lockName !== '' && $pdo instanceof \PDO) {
+                try {
+                    $relStmt = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+                    $relStmt->execute(array($lockName));
+                } catch (\Throwable $e) {}
+            }
+        }
+        if ($dryRun) {
+            return array('code' => 0, 'msg' => '预览完成（未写入数据库）', 'updated' => $updated,
+                'dry_run' => true, 'samples' => $samples, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+        }
         if ($updated > 0) {
             // 同步推进单行读缓存版本，避免 vod_{vid} 详情/播放缓存继续返回旧域名长达 1800s
             if (function_exists('cache_shared_set')) {
@@ -122,7 +281,7 @@ class DomainReplaceService
      * 批量执行（供「从商店拉取并应用」用）：逐条调用 run()，累计改写行数
      *
      * @param array $rows 形如 [['type'=>'play','old_domain'=>'a','new_domain'=>'b'], …]
-     * @return array {code,msg,rows,applied,changed,skipped,timeout}
+     * @return array {code,msg,rows,applied,changed,skipped,failed,timeout}
      */
     public static function runBatch(array $rows, $timeout = 0): array
     {
@@ -133,6 +292,7 @@ class DomainReplaceService
         $applied = 0;
         $changed = 0;
         $skipped = 0;
+        $failed = 0;
         foreach ($rows as $r) {
             if (!is_array($r)) { $skipped++; continue; }
             $one = self::run(array(
@@ -141,10 +301,24 @@ class DomainReplaceService
                 'new_domain' => isset($r['new_domain']) ? $r['new_domain'] : '',
                 'timeout'    => $timeout,
             ));
-            if (0 === $one['code']) { $applied++; $changed += intval($one['updated']); }
-            else { $skipped++; }
+            if (0 === $one['code']) {
+                $applied++;
+                $changed += intval($one['updated']);
+            } elseif (!empty($one['failed'])) {
+                $failed++;
+            } else {
+                $skipped++;
+            }
         }
-        return array('code' => 0, 'msg' => '批量替换完成', 'rows' => count($rows),
-            'applied' => $applied, 'changed' => $changed, 'skipped' => $skipped, 'timeout' => $timeout);
+        return array(
+            'code' => $failed > 0 ? -1 : 0,
+            'msg' => $failed > 0 ? '批量替换部分或全部执行失败，请稍后重试' : '批量替换完成',
+            'rows' => count($rows),
+            'applied' => $applied,
+            'changed' => $changed,
+            'skipped' => $skipped,
+            'failed' => $failed,
+            'timeout' => $timeout,
+        );
     }
 }

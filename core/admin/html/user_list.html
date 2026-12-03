@@ -82,12 +82,25 @@ jkeyword.on('keydown', function(e) {
     }
 });
 $('#userlist').on('click', '.delete-user', function() {
-    var uid = $(this).data('uid');
+    var $btn = $(this), uid = $btn.data('uid'), $tr = $btn.closest('tr');
     if(uid == 1) { window.showToast('<?php echo lang('user_admin_cant_be_deleted');?>', 'warning'); return; }
-    if(!window.confirm("<?php echo lang('user_delete_confirm');?>")) return false;
-    $.xpost(xn.url('user-delete', '', true), {uid: uid, safe_token: '<?php echo $safe_token;?>'}, function (code, message) {
-        if (code == 0) { window.location.reload(); }
-        else { $.alert(message); }
+    window.nnConfirm({
+        title: '确认删除该用户？',
+        message: <?php echo json_encode((string)lang('user_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>,
+        tone: 'danger',
+        confirmText: '确认删除'
+    }, function () {
+        $.xpost(xn.url('user-delete', '', true), {uid: uid, safe_token: '<?php echo $safe_token;?>'}, function (code, message) {
+            if (code == 0) {
+                if (window.showToast) window.showToast('用户已删除', 'success');
+                $tr.fadeOut(160, function(){
+                    $tr.remove();
+                    if ($('#userlist tbody tr').length === 0) window.location.reload();
+                });
+            } else {
+                $.alert(message);
+            }
+        });
     });
 });
 $('#user_search').on('click', function(e) {

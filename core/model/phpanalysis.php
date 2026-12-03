@@ -203,13 +203,19 @@ class PhpAnalysis
         {
             $rs = true;
             if( preg_match("/^utf/", $source_charset) ) {
-                $this->sourceString = iconv('utf-8', UCS2, $source);
+                $bmpSource = preg_replace('/[\x{10000}-\x{10FFFF}]/u', ' ', (string)$source);
+                if (!is_string($bmpSource)) {
+                    $bmpSource = (string)@iconv('UTF-8', 'UTF-8//IGNORE', (string)$source);
+                }
+                $this->sourceString = (string)@iconv('utf-8', UCS2 . '//IGNORE', $bmpSource);
             }
             else if( preg_match("/^gb/", $source_charset) ) {
-                $this->sourceString = iconv('utf-8', UCS2, iconv('gb18030', 'utf-8', $source));
+                $utfSource = (string)@iconv('gb18030', 'utf-8//IGNORE', (string)$source);
+                $this->sourceString = (string)@iconv('utf-8', UCS2 . '//IGNORE', $utfSource);
             }
             else if( preg_match("/^big/", $source_charset) ) {
-                $this->sourceString = iconv('utf-8', UCS2, iconv('big5', 'utf-8', $source));
+                $utfSource = (string)@iconv('big5', 'utf-8//IGNORE', (string)$source);
+                $this->sourceString = (string)@iconv('utf-8', UCS2 . '//IGNORE', $utfSource);
             }
             else {
                 $rs = false;

@@ -175,20 +175,42 @@ class SystemMaintenanceService
     public static function esCreate(): array
     {
         admin_audit_log('es_create', array());
-        \App\Service\System\ElasticService::createIndex();
-        return array('success' => true, 'msg' => 'es索引创建成功');
+        $res = \App\Service\System\ElasticService::createIndex();
+        if (!is_array($res)) {
+            return array('success' => false, 'msg' => 'ES 服务连接失败，请检查主机地址、认证凭据及网络可达性');
+        }
+        if (isset($res['error'])) {
+            $errType = is_array($res['error']) ? (string)($res['error']['type'] ?? '') : '';
+            if ('resource_already_exists_exception' === $errType) {
+                return array('success' => false, 'msg' => 'ES 索引已存在，无需重复创建');
+            }
+            $reason = is_array($res['error']) ? (string)($res['error']['reason'] ?? $errType) : (string)$res['error'];
+            return array('success' => false, 'msg' => 'ES 索引创建失败' . ($reason !== '' ? '：' . $reason : ''));
+        }
+        return array('success' => true, 'msg' => 'ES 索引创建成功');
     }
 
     /**
-     * 删除 ES 搜索索引（门禁在 SetManageEsTrait::deleteEs，场景 'admin_set_es'）。
-     * 不可逆操作但本层无二次确认开关——确认逻辑在后台页面/调用层。
-     * @return array{success:true, msg:string}
+     * 删除 ES 搜索索引数据（门禁在 SetManageEsTrait::deleteEs，场景 'admin_set_es'）。
+     * @return array{success:bool, msg:string}
      */
     public static function esDelete(): array
     {
         admin_audit_log('es_del', array());
-        \App\Service\System\ElasticService::clearIndex();
-        return array('success' => true, 'msg' => 'es索引删除成功');
+        $res = \App\Service\System\ElasticService::clearIndex();
+        if (!is_array($res)) {
+            return array('success' => false, 'msg' => 'ES 服务连接失败，无法清空索引数据');
+        }
+        if (isset($res['error'])) {
+            $errType = is_array($res['error']) ? (string)($res['error']['type'] ?? '') : '';
+            if ('index_not_found_exception' === $errType) {
+                return array('success' => false, 'msg' => 'ES 索引尚未创建，无需清空');
+            }
+            $reason = is_array($res['error']) ? (string)($res['error']['reason'] ?? $errType) : (string)$res['error'];
+            return array('success' => false, 'msg' => 'ES 索引清空失败' . ($reason !== '' ? '：' . $reason : ''));
+        }
+        $deleted = intval($res['deleted'] ?? 0);
+        return array('success' => true, 'msg' => "ES 索引数据已清空（共清理 {$deleted} 条文档）");
     }
 
     /**
@@ -246,10 +268,10 @@ class SystemMaintenanceService
             }
         }
         admin_audit_log('es_bulk', array('total' => $total, 'success' => $total_success, 'failed' => $total_failed));
-        $msg = "批量写入完成！\n";
-        $msg .= "总数据量: {$total}\n";
-        $msg .= "成功: {$total_success}\n";
-        $msg .= "失败: {$total_failed}\n";
+        if ($total > 0 && $total_success === 0 && $total_failed === 0) {
+            return array('success' => false, 'msg' => 'ES 批量写入失败：无法连接 ES 服务或索引不可用，请先检查连接状态并确认已创建索引');
+        }
+        $msg = "批量写入完成！总数据量：{$total}，成功：{$total_success}，失败：{$total_failed}";
         return array('success' => true, 'msg' => $msg);
     }
 }

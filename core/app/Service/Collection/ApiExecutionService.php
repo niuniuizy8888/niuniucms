@@ -178,11 +178,64 @@ class ApiExecutionService
      * @param int $uid 操作者 UID（下一页 safe_token 派生用）
      * @return array runPagedApi 的三态结果（error/done/待跳转 resstr+jump）
      */
-    public static function videoApi(string $type, string $api, string $code, int $page, int $uid = 0, int $batch = 1): array
+    public static function issueCollectJob(int $uid, string $route, string $code, string $type): string
+    {
+        $now = time();
+        if (!isset($_SESSION['_collect_jobs']) || !is_array($_SESSION['_collect_jobs'])) {
+            $_SESSION['_collect_jobs'] = array();
+        }
+        foreach ($_SESSION['_collect_jobs'] as $jid => $meta) {
+            if (!is_array($meta) || intval($meta['exp'] ?? 0) < $now) {
+                unset($_SESSION['_collect_jobs'][$jid]);
+            }
+        }
+        $jobId = bin2hex(random_bytes(16));
+        $_SESSION['_collect_jobs'][$jobId] = array(
+            'uid' => $uid,
+            'route' => $route,
+            'code' => $code,
+            'type' => $type,
+            'exp' => $now + 1800,
+        );
+        if (count($_SESSION['_collect_jobs']) > 16) {
+            $_SESSION['_collect_jobs'] = array_slice($_SESSION['_collect_jobs'], -16, NULL, TRUE);
+        }
+        return $jobId;
+    }
+
+    public static function verifyCollectJob(int $uid, string $route, string $code, string $type, string $jobId): bool
+    {
+        if ($jobId === '' || !isset($_SESSION['_collect_jobs'][$jobId]) || !is_array($_SESSION['_collect_jobs'][$jobId])) {
+            return false;
+        }
+        $meta = $_SESSION['_collect_jobs'][$jobId];
+        $now = time();
+        if (intval($meta['exp'] ?? 0) < $now) {
+            unset($_SESSION['_collect_jobs'][$jobId]);
+            return false;
+        }
+        if (intval($meta['uid'] ?? -1) !== $uid
+            || (string)($meta['route'] ?? '') !== $route
+            || (string)($meta['code'] ?? '') !== $code
+            || (string)($meta['type'] ?? '') !== $type) {
+            return false;
+        }
+        $_SESSION['_collect_jobs'][$jobId]['exp'] = $now + 1800;
+        return true;
+    }
+
+    public static function clearCollectJob(string $jobId): void
+    {
+        if ($jobId !== '' && isset($_SESSION['_collect_jobs'][$jobId])) {
+            unset($_SESSION['_collect_jobs'][$jobId]);
+        }
+    }
+
+    public static function videoApi(string $type, string $api, string $code, int $page, int $uid = 0, int $batch = 1, string $jobId = ''): array
     {
         $page = max(1, $page);
         admin_audit_log('api_collect_video', array('type' => $type, 'code' => $code, 'page' => $page, 'batch' => $batch));
-        return self::runPagedApi($type, $api, $code, $page, 'videoApiPage', 'pg', 'api-list', $uid, $batch);
+        return self::runPagedApi($type, $api, $code, $page, 'videoApiPage', 'pg', 'api-list', $uid, $batch, $jobId);
     }
 
     /**
@@ -192,14 +245,14 @@ class ApiExecutionService
      * @param string $api 采集源 api 地址（密文或明文 http(s)）
      * @param string $code 采集源编码
      * @param int $page 起始页码
-     * @param int $uid 操作者 UID（下一页 safe_token 派生用）
+     * @param int $uid 操作者 UID（下一页作业号绑定用）
      * @return array runPagedApi 的三态结果
      */
-    public static function artApi(string $type, string $api, string $code, int $page, int $uid = 0, int $batch = 1): array
+    public static function artApi(string $type, string $api, string $code, int $page, int $uid = 0, int $batch = 1, string $jobId = ''): array
     {
         $page = max(1, $page);
         admin_audit_log('api_collect_art', array('type' => $type, 'code' => $code, 'page' => $page, 'batch' => $batch));
-        return self::runPagedApi($type, $api, $code, $page, 'artApiPage', 'artpg', 'api-art_list', $uid, $batch);
+        return self::runPagedApi($type, $api, $code, $page, 'artApiPage', 'artpg', 'api-art_list', $uid, $batch, $jobId);
     }
 
     /**
@@ -429,7 +482,7 @@ class ApiExecutionService
      * @param int $uid 操作者 UID
      * @return array 三态：{error,msg} | {done,msg,success_url} | {done:false,resstr,jump}
      */
-    private static function runPagedApi(string $type, string $api, string $code, int $page, string $runner, string $cacheSuffix, string $successUrl, int $uid = 0, int $batch = 1): array
+    private static function runPagedApi(string $type, string $api, string $code, int $page, string $runner, string $cacheSuffix, string $successUrl, int $uid = 0, int $batch = 1, string $jobId = ''): array
     {
         $hoursMap = array(
             'day' => '24',
@@ -473,6 +526,7 @@ class ApiExecutionService
             $lastDone = $curp;
             if ($resstr == lang('api_ok')) {
                 if ($type === 'all') cache_set(self::pageBookmarkKey($code, $cacheSuffix), $curp);
+                self::clearCollectJob($jobId);
                 return array(
                     'done' => true,
                     'msg' => lang('api_ok'),
@@ -499,13 +553,17 @@ class ApiExecutionService
             $resstr = '<div class="text-muted fs-13 mb-2">本次连采 ' . count($lines) . ' 页（' . $page . ' → ' . $lastDone . '）</div>' . $resstr;
         }
 
+        $jumpRoute = $successUrl === 'api-list' ? 'api-api' : 'api-art_api';
+        if ($jobId === '') {
+            $jobId = self::issueCollectJob($uid, $jumpRoute, $code, $type);
+        }
         return array(
             'done' => false,
             'page' => $page,
             'resstr' => $resstr,
             'jump' => url(
-                $successUrl === 'api-list' ? 'api-api' : 'api-art_api',
-                array('api' => $api, 'p' => $nextp, 'h' => $h, 't' => $t, 'code' => $code, 'type' => $type, 'pages' => $batch, 'safe_token' => bull_token_get($uid, 'admin_api_exec')),
+                $jumpRoute,
+                array('p' => $nextp, 'h' => $h, 't' => $t, 'code' => $code, 'type' => $type, 'pages' => $batch, 'job' => $jobId),
                 TRUE
             ),
         );
@@ -654,7 +712,9 @@ class ApiExecutionService
                 } elseif ($pg > $apires['page']['pagecount']) {
                     $res .= lang('api_ok');
                 } else {
-                    $data = call_user_func($import, $apires, $code);
+                    $data = ($import === array(__CLASS__, 'importArtData'))
+                        ? self::importArtData($apires, $code, $strict)
+                        : call_user_func($import, $apires, $code);
                     // 容器方案 P3：采集页导入完成事件（插件可 App::listen 注册；
                     // 0 监听时零行为变化。payload 仅摘要，不携带全量结果）
                     \App::fire('addon.hook.collect.page', array(
@@ -764,6 +824,37 @@ class ApiExecutionService
                 $fastOptions !== null ? array_keys(ApiImportService::fastDbDiffLabels()) : [], $origins['excluded']);
             $candidates = $origins['rows'];
             foreach ($existing_vods as $rows) foreach ($rows as $vid => $row) $candidates[$vid] = $row;
+            if (!empty($candidates) && stripos((string)($db->type ?? 'mysql'), 'sqlite') === false) {
+                $candVids = array_values(array_unique(array_filter(array_map('intval', array_keys($candidates)), static fn($id) => $id > 0)));
+                sort($candVids);
+                if (!empty($candVids)) {
+                    $vodTbl = $db->qi($db->tablepre . 'vod');
+                    foreach (array_chunk($candVids, 500) as $vidChunk) {
+                        $ph = implode(',', array_fill(0, count($vidChunk), '?'));
+                        $lkSel = $pdo->prepare("SELECT * FROM {$vodTbl} WHERE vid IN ({$ph}) ORDER BY vid ASC FOR UPDATE");
+                        if ($lkSel && $lkSel->execute($vidChunk)) {
+                            foreach ($lkSel->fetchAll(\PDO::FETCH_ASSOC) as $freshRow) {
+                                $fVid = (int)$freshRow['vid'];
+                                if (isset($candidates[$fVid])) {
+                                    $manualCid = $candidates[$fVid]['_manual_cid'] ?? null;
+                                    $candidates[$fVid] = array_merge($candidates[$fVid], $freshRow);
+                                    if ($manualCid !== null) $candidates[$fVid]['_manual_cid'] = $manualCid;
+                                }
+                                if (isset($origins['rows'][$fVid])) {
+                                    $mCid = $origins['rows'][$fVid]['_manual_cid'] ?? null;
+                                    $origins['rows'][$fVid] = array_merge($origins['rows'][$fVid], $freshRow);
+                                    if ($mCid !== null) $origins['rows'][$fVid]['_manual_cid'] = $mCid;
+                                }
+                                foreach ($existing_vods as $idKey => $bucket) {
+                                    if (isset($bucket[$fVid])) {
+                                        $existing_vods[$idKey][$fVid] = array_merge($bucket[$fVid], $freshRow);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             $versionStates = VideoVersionService::load($candidates);
             $originalStates = $versionStates;
             foreach ($data['data'] as $k => $v) {
@@ -1407,37 +1498,68 @@ class ApiExecutionService
                     if ($strict && $rows === false) throw new \RuntimeException('文章查重失败，本页已回滚，请重试');
                     $info = $rows[0] ?? null;
                     if (!$info) {
-                        $aid = \App\Repository\RepositoryFactory::art()->insert($arr);
-                        if (!$aid || (int)$aid <= 0) {
-                            if ($strict) throw new \RuntimeException('文章入库失败，本页已回滚，请重试');
-                            $color = 'red';
-                            $des = lang('api_db_err');
-                        } else {
-                            $aid = (int)$aid;
-                            $touched[$aid] = $aid;
-                            $art_aid = array('aid' => $aid, 'cid' => $cid);
-                            $indexed = art_aid_create($art_aid);
-                            if ($strict && $indexed === false) throw new \RuntimeException('文章分类关联写入失败，本页已回滚，请重试');
-                            $counted = cate_update($cid, array('arts+' => 1));
-                            if ($strict && !$counted) throw new \RuntimeException('文章分类计数更新失败，本页已回滚，请重试');
-                            $color = 'green';
-                            $des = lang('api_db_ok');
-                            $vod_update = array();
-                            $tag_json = \App\Service\Content\ArticleTagService::post($aid, $cid, $tags);
-                            $tagCache += (array)json_decode($tag_json, true);
-                            if (xn_strlen($tag_json) >= 120) {
-                                $s = xn_substr($tag_json, -1, NULL);
-                                if ('}' != $s) {
-                                    $len = mb_strripos($tag_json, ',', 0, 'UTF-8');
-                                    $tag_json = $len ? xn_substr($tag_json, 0, $len) . '}' : '';
+                        $rowTx = false;
+                        if (!$strict && !$db->inTransaction()) {
+                            $rowTx = (bool)$db->beginTransaction();
+                        }
+                        try {
+                            $aid = \App\Repository\RepositoryFactory::art()->insert($arr);
+                            if (!$aid || (int)$aid <= 0) {
+                                if ($strict) throw new \RuntimeException('文章入库失败，本页已回滚，请重试');
+                                if ($rowTx) $db->rollBack();
+                                $color = 'red';
+                                $des = lang('api_db_err');
+                            } else {
+                                $aid = (int)$aid;
+                                $art_aid = array('aid' => $aid, 'cid' => $cid);
+                                $indexed = art_aid_create($art_aid);
+                                if ($indexed === false) {
+                                    if ($strict) throw new \RuntimeException('文章分类关联写入失败，本页已回滚，请重试');
+                                    if ($rowTx) $db->rollBack();
+                                    $color = 'red';
+                                    $des = lang('api_db_err');
+                                } else {
+                                    $counted = cate_update($cid, array('arts+' => 1));
+                                    if (!$counted) {
+                                        if ($strict) throw new \RuntimeException('文章分类计数更新失败，本页已回滚，请重试');
+                                        if ($rowTx) $db->rollBack();
+                                        $color = 'red';
+                                        $des = lang('api_db_err');
+                                    } else {
+                                        $vod_update = array();
+                                        $tag_json = \App\Service\Content\ArticleTagService::post($aid, $cid, $tags);
+                                        $rowTags = (array)json_decode($tag_json, true);
+                                        if (xn_strlen($tag_json) >= 120) {
+                                            $s = xn_substr($tag_json, -1, NULL);
+                                            if ('}' != $s) {
+                                                $len = mb_strripos($tag_json, ',', 0, 'UTF-8');
+                                                $tag_json = $len ? xn_substr($tag_json, 0, $len) . '}' : '';
+                                            }
+                                        }
+                                        !empty($tag_json) and $vod_update['tag'] = $tag_json;
+                                        if (!empty($vod_update) && FALSE === art_update($aid, $vod_update)) {
+                                            if ($strict) throw new \RuntimeException('文章标签保存失败，本页已回滚，请重试');
+                                            xn_log('article tag update failed: aid=' . $aid, 'error');
+                                            $msg .= '（标签写入失败）';
+                                        }
+                                        if ($rowTx && !$db->commit()) {
+                                            $color = 'red';
+                                            $des = lang('api_db_err');
+                                        } else {
+                                            $touched[$aid] = $aid;
+                                            $tagCache += $rowTags;
+                                            $color = 'green';
+                                            $des = lang('api_db_ok');
+                                        }
+                                    }
                                 }
                             }
-                            !empty($tag_json) and $vod_update['tag'] = $tag_json;
-                            if (!empty($vod_update) && FALSE === art_update($aid, $vod_update)) {
-                                if ($strict) throw new \RuntimeException('文章标签保存失败，本页已回滚，请重试');
-                                xn_log('article tag update failed: aid=' . $aid, 'error');
-                                $msg .= '（标签写入失败）';
-                            }
+                        } catch (\Throwable $rowErr) {
+                            if ($rowTx) $db->rollBack();
+                            if ($strict) throw $rowErr;
+                            xn_log('article row import failed: ' . $rowErr->getMessage(), 'error');
+                            $color = 'red';
+                            $des = lang('api_db_err');
                         }
                     } else {
                         $art_update = array();
@@ -1449,12 +1571,12 @@ class ApiExecutionService
                         }
                         if (!empty($art_update)) {
                             $aid = intval($info['aid']);
-                            $touched[$aid] = $aid;
                             if (FALSE === art_update($aid, $art_update)) {
                                 if ($strict) throw new \RuntimeException('文章更新失败，本页已回滚，请重试');
                                 xn_log('article content patch failed: aid=' . $aid, 'error');
                                 $des .= '内容补全失败。';
                             } else {
+                                $touched[$aid] = $aid;
                                 $des .= '内容补全成功。';
                             }
                         } else {
@@ -1474,18 +1596,18 @@ class ApiExecutionService
                 $relStmt->execute(array($lock));
             } catch (\Throwable $ignore) {
             }
-            if ($strict && $touched) {
-                // 事务结束后再次失效，避免其他请求在提交前重新缓存旧文章或分类计数。
-                foreach ($touched as $aid) content_cache_delete('art_', $aid);
-                foreach ($tagCache as $tagid => $name) {
-                    cache_delete('web_tag_' . $tagid);
-                    cache_delete('web_tag_' . md5($name));
-                }
-                cache_delete('cate-alias-cache');
-                cache_delete('catelist');
-                page_cache_bump();
-                \App\Service\Front\TypeService::bumpFacets();
+        }
+        // 仅在事务成功提交后（含非严格模式新增/补全）统一失效文章与整页缓存，杜绝回滚误刷缓存与存量补全漏刷缓存
+        if (!empty($touched)) {
+            foreach ($touched as $aid) content_cache_delete('art_', $aid);
+            foreach ($tagCache as $tagid => $name) {
+                cache_delete('web_tag_' . $tagid);
+                cache_delete('web_tag_' . md5($name));
             }
+            cache_delete('cate-alias-cache');
+            cache_delete('catelist');
+            page_cache_bump();
+            \App\Service\Front\TypeService::bumpFacets();
         }
         if (!empty($conf['down_pic']) && $touched) self::syncArticlePosters($touched);
         return $ress;
@@ -1850,9 +1972,10 @@ class ApiExecutionService
         $json = json_decode((string)$html, true);
         if (!is_array($json) || !isset($json['page'], $json['pagecount'], $json['limit'], $json['total'], $json['list'])
             || !is_array($json['list']) || !is_numeric($json['pagecount']) || (int)$json['pagecount'] < 0) {
-            // 源不可达 / 被出站闸拦截（https_request 返回 FALSE）/ 非 JSON：留错误日志，不再静默
-            xn_log('collect fetch failed: ' . (FALSE === $html ? 'request blocked or unreachable' : 'invalid json') . ', url: ' . $url, 'error');
-            return array('code' => 1002, 'msg' => 'JSON格式错误' . ', url: ' . $url . ', response: ' . mb_substr((string)$html, 0, 150));
+            // 源不可达 / 被出站闸拦截（https_request 返回 FALSE）/ 非 JSON：留错误日志（URL 预先剥离 userinfo 与敏感 query），不再静默
+            $safeLogUrl = \App\Service\System\LoggerService::redactUrl((string)$url);
+            xn_log('collect fetch failed: ' . (FALSE === $html ? 'request blocked or unreachable' : 'invalid json') . ', url: ' . $safeLogUrl, 'error');
+            return array('code' => 1002, 'msg' => 'JSON格式错误' . ', url: ' . $safeLogUrl . ', response: ' . mb_substr((string)$html, 0, 150));
         }
         $array_page = array();
         $array_page['page'] = $json['page'];
@@ -1935,7 +2058,7 @@ class ApiExecutionService
                 return $arr['class'];
             }
         }
-        xn_log('collect class list failed: ' . $api, 'error');
+        xn_log('collect class list failed: ' . \App\Service\System\LoggerService::redactUrl($api), 'error');
         return array();
     }
 

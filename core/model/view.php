@@ -100,6 +100,7 @@ function _file($srcfile)
         if ($s !== '' && substr($s, 0, 3) === "\xEF\xBB\xBF") $s = substr($s, 3);
         $s = ltrim($s);
         $s = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $s);
+        $s = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $s);
         $tplScope = view_tpl_in_scope($srcfile);
         $blockedHtml = '<!-- template blocked --><div style="margin:12px;padding:10px 14px;border:1px solid #e0b4b4;background:#fff6f6;color:#9f3a38;font-size:14px">'
             . '该页面模板未通过安全检查，已停止渲染。请站长到后台查看提示并修正模板文件。</div>';
@@ -152,7 +153,8 @@ function _file($srcfile)
             }
         }
         // 3) 展开后的总闸复检：此时尚未内联插件 hook，也尚未发射编译器 PHP 标签；
-        // 任何残留或借拼接重组出的 <? 标签与跨边界表达式都会在此被阻断，再统一执行作用域改写。
+        // 先剥离跨 {inc:}/<template include> 拼合出的非 hook HTML 注释，再复检残留 <? 标签与表达式安全闸。
+        $s = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $s);
         if ($tplScope && '' === $tplGateWhy) {
             if (!$allow_tpl_php && str_contains($s, '<?')) {
                 $tplGateWhy = 'php_tag_reconstructed';
@@ -183,31 +185,30 @@ function _file($srcfile)
             $s = preg_replace('#\{\@([^\}]+)\}#', '<?php echo(\\1); ?>', $s);
         }
         $s = preg_replace_callback('#\{(\$' . $reg_arr . ')\}#', 'process_vars', $s);
-        // 5) 压缩处理在插件 hook 内联与最终语法闸之前完成（保留 <!--{hook ...}--> 标记，移除非法 "//" 空正则，注释改替为空格）
+        // 5) 压缩处理在插件 hook 内联与最终语法闸之前完成：仅对 T_INLINE_HTML 段做空白与注释压缩，绝不跨越 PHP 标签边界
         $ext = file_ext($tmpfile);
         $is_html = in_array($ext, array('htm', 'html'), true);
         if ($is_html && 0 == DEBUG && !empty($conf['compress'])) {
             $preCompress = $s;
-            if (1 == $conf['compress']) {
-                // 禁止将 \t 替换为空串（否则 <\t?php 可在全部安全闸之后重组为合法 PHP 开标签），改为单空格
-                $s = str_replace("\t", ' ', $s);
-                $compressed = preg_replace(
-                    array("#> *([^ ]*) *<#", "#<!--(?!\{hook\b)[\s\S]*?-->#", '#>\s+<#', "#>\s+\r\n#"),
-                    array(">\\1<", ' ', '><', '>'),
-                    $s
-                );
-                if (is_string($compressed) && '' !== trim($compressed)) $s = $compressed;
-            } elseif (2 == $conf['compress']) {
-                $compressed = preg_replace(
-                    array("#> *([^ ]*) *<#", "#[\s]+#", "#<!--(?!\{hook\b)[\s\S]*?-->#", '#>\s+<#'),
-                    array(">\\1<", ' ', ' ', '><'),
-                    $s
-                );
-                if (is_string($compressed) && '' !== trim($compressed)) $s = $compressed;
+            $compressed = \App\Service\System\LexicalSafetyService::compressInlineHtml($s, (int)$conf['compress']);
+            if (is_string($compressed) && '' !== trim($compressed)) {
+                $s = $compressed;
             }
             if ('' === trim($s) && '' !== trim($preCompress)) {
                 xn_log('template compress empty, fallback uncompressed ' . $tmpfile, 'compile_error');
                 $s = $preCompress;
+            }
+        }
+        // 5b) 终态词法复验（仅限前台主题模板且未开启原生 PHP/自由表达式）：阻断任何编译/压缩后逃逸出的危险调用
+        if ($tplScope && !$allow_tpl_php && !$allow_tpl_expr && '' === $tplGateWhy) {
+            $compiledFindings = \App\Service\System\LexicalSafetyService::scanCompiledTemplate($s);
+            if (!empty($compiledFindings)) {
+                $cf0 = $compiledFindings[0];
+                $tplGateWhy = trim((string)($cf0['kind'] ?? '') . ' ' . (string)($cf0['name'] ?? ''));
+                if ('' === $tplGateWhy) $tplGateWhy = 'compiled template gate rejected';
+                xn_log('template compiled content gate rejected: ' . $srcfile . ' :: ' . $tplGateWhy, 'addon_compile_error');
+                \App\Service\System\AddonService::degradedMark($tmpfile, $srcfile, 'template content gate: ' . $tplGateWhy);
+                $s = $blockedHtml;
             }
         }
         // 6) 内联受信插件 hook（含主模板与 {inc:} 子模板中的 <!--{hook ...}--> 标记）
@@ -340,9 +341,9 @@ function rep_vars($s)
 {
     // hook model_view_rep_vars_start.php
 
-    $s = preg_replace('#\[(\w+)\]#', "['\\1']", $s);
-    $s = preg_replace('#\[\"(\w+)\"\]#', "['\\1']", $s);
-    $s = preg_replace('#\[\'(\d+)\'\]#', '[\\1]', $s);
+    $s = \App\Service\System\LexicalSafetyService::rewriteNonStringPhp((string)$s, function ($chunk) {
+        return preg_replace('#\[([a-zA-Z_]\w*)\]#', "['\\1']", $chunk);
+    });
     // hook model_view_rep_vars_end.php
     return $s;
 }
@@ -350,17 +351,19 @@ function rep_vars($s)
  * 审查轮 U-1：{if:}/{elseif:}/{loop:} 表达式里的 `$var.key.key2` 点号路径转数组下标（与 {$a.b} 同义）。
  * 修复 {if:$conf.db} 之类「`.db` 被当成字符串拼接未定义常量」导致的 500 fatal——现编译为
  * `$conf['db']`（再经作用域改写/脱敏 + 保存/渲染内容闸的凭据键闸统一处置）。
- * 仅匹配 `$变量(.标识符)+`：不触及 `$a.'str'`（引号）、`$a.$b`（变量）等合法拼接。
+ * 仅对非字符串分段匹配 `$变量(.标识符)+`：不触及字符串字面量、`$a.'str'`、`$a.$b` 等。
  */
 function rep_dot($s)
 {
-    return preg_replace_callback('#\$[a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+)+#', function ($m) {
-        $parts = explode('.', $m[0]);
-        $base = array_shift($parts);
-        return $base . implode('', array_map(function ($v) {
-            return ctype_digit($v) ? '[' . $v . ']' : "['" . $v . "']";
-        }, $parts));
-    }, $s);
+    return \App\Service\System\LexicalSafetyService::rewriteNonStringPhp((string)$s, function ($chunk) {
+        return preg_replace_callback('#\$[a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+)+#', function ($m) {
+            $parts = explode('.', $m[0]);
+            $base = array_shift($parts);
+            return $base . implode('', array_map(function ($v) {
+                return ctype_digit($v) ? '[' . $v . ']' : "['" . $v . "']";
+            }, $parts));
+        }, $chunk);
+    });
 }
 /**
  * 编译 `{if:EXPR}...{elseif:EXPR}...{else}...{/if}` 块为 PHP if 结构（支持嵌套，_file() 里 while 循环反复调用直至无残留）。
@@ -483,8 +486,9 @@ function process_inc($matches, $basedir = '', $tplScope = false, &$incDeps = nul
 function process_inc_body($s, $tplScope = false)
 {
     if (!is_string($s) || $s === '') return ' ';
-    // ① 与 _file() 同口径剥离原生 PHP（{inc:} 引入的子模板不接受编剧作者 PHP）
+    // ① 与 _file() 同口径剥离原生 PHP 与非 hook HTML 注释（{inc:} 引入的子模板不接受模板作者原生 PHP）
     $s = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $s);
+    $s = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $s);
     // ② 内容闸：与模板编辑器保存路径同口径，命中即拒绝整段内联
     try {
         if (class_exists('\App\Service\System\TemplateService')

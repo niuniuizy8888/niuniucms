@@ -329,9 +329,9 @@ class VodBlockService
      */
     protected static function periodType(string $type): string
     {
-        if ('d' === $type) return 'hits_day';
-        if ('w' === $type) return 'hits_week';
-        if ('m' === $type) return 'hits_month';
+        if ('d' === $type || 'hits_day' === $type) return 'hits_day';
+        if ('w' === $type || 'hits_week' === $type) return 'hits_week';
+        if ('m' === $type || 'hits_month' === $type) return 'hits_month';
         return 'hits';
     }
 }

@@ -61,11 +61,15 @@ if (!api_wire_token_allows($token, $route, $hdrTok !== '')) {
     exit('invalid token');
 }
 
-// L-4（R4）：鉴权通过且用了已弃用的 ?token= 查询串 ⇒ 记一条脱敏弃用告警（token 永不原样落日志；每小时至多一条，避免刷屏）。
-if ($tokFromGet && function_exists('xn_log')) {
+// L-4（R4）：鉴权通过且用了已弃用的 ?token= 查询串 ⇒ 记一条脱敏弃用告警（WARN 级别在 DEBUG=0 生产环境亦落盘；每小时至多一条，避免刷屏）。
+if ($tokFromGet && class_exists('\App\Service\System\LoggerService')) {
     $__m = strlen($token) > 8 ? substr($token, 0, 4) . str_repeat('*', max(0, strlen($token) - 8)) . substr($token, -4) : '****';
     if (!class_exists('\App\Service\System\ThrottleService') || \App\Service\System\ThrottleService::check('api_token_dep', 'g', 1, 3600)) {
-        xn_log('api.php 使用了已弃用的 ?token= 查询串鉴权（token 已脱敏：' . $__m . '）；请改用 header X-NNCMS-Token', 'api_token_deprecated');
+        \App\Service\System\LoggerService::channel(
+            'api_token_deprecated',
+            \App\Service\System\LoggerService::LEVEL_WARN,
+            'api.php 使用了已弃用的 ?token= 查询串鉴权（token 已脱敏：' . $__m . '）；请改用 header X-NNCMS-Token'
+        );
     }
 }
 
@@ -241,13 +245,6 @@ switch ($route) {
             echo json_encode(array('code' => 1, 'msg' => 'store_push signature rejected: ' . $pushChk['msg']));
             exit;
         }
-        // 重放防护：同一已签名推送摘要在有效期内拒绝重复应用
-        $replayKey = 'store_push_seen_' . $payloadSha;
-        if (function_exists('cache_shared_get') && cache_shared_get($replayKey)) {
-            http_response_code(409);
-            echo json_encode(array('code' => 1, 'msg' => 'store_push payload already processed'));
-            exit;
-        }
         $pushData = json_decode($pushPayload, TRUE);
         if (!is_array($pushData) && '' !== $pushPayload) {
             $pushData = json_decode(htmlspecialchars_decode($pushPayload, ENT_QUOTES), TRUE);
@@ -263,7 +260,61 @@ switch ($route) {
             echo json_encode(array('code' => 1, 'msg' => 'too many replacements (max 100)'));
             exit;
         }
-        $batchRes = \App\Service\Content\DomainReplaceService::runBatch($pushReps, 300);
+        // 重放防护：利用主库 kv 主键原子抢占消除并发 TOCTOU；若后续 runBatch 失败则回滚释放重放键以允许合法重试
+        $replayKey = 'store_push_seen_' . $payloadSha;
+        $replayDbKey = 'spush_' . substr($payloadSha, 0, 26); // 32 字符适配 kv.k char(32)
+        $replayExp = max(time() + 60, $pushExp + 60);
+        $dbClaimed = false;
+        $spDb = _SERVER('db');
+        $spPdo = ($spDb && method_exists($spDb, 'connect')) ? $spDb->connect() : null;
+        if ($spPdo instanceof \PDO) {
+            $kvTbl = $spDb->qi($spDb->tablepre . 'kv');
+            $delExpStmt = $spPdo->prepare("DELETE FROM {$kvTbl} WHERE k = ? AND expiry > 0 AND expiry < ?");
+            $delExpStmt->execute(array($replayDbKey, time()));
+            $insSql = stripos((string)($spDb->type ?? 'mysql'), 'sqlite') !== false
+                ? "INSERT OR IGNORE INTO {$kvTbl} (k, v, expiry) VALUES (?, '1', ?)"
+                : (in_array(strtolower((string)($spDb->type ?? 'mysql')), array('pgsql', 'postgres'), true)
+                    ? "INSERT INTO {$kvTbl} (k, v, expiry) VALUES (?, '1', ?) ON CONFLICT (k) DO NOTHING"
+                    : "INSERT IGNORE INTO {$kvTbl} (k, v, expiry) VALUES (?, '1', ?)");
+            $claimStmt = $spPdo->prepare($insSql);
+            $claimStmt->execute(array($replayDbKey, $replayExp));
+            if ($claimStmt->rowCount() < 1) {
+                http_response_code(409);
+                echo json_encode(array('code' => 1, 'msg' => 'store_push payload already processed'));
+                exit;
+            }
+            $dbClaimed = true;
+        } elseif (function_exists('cache_shared_get') && cache_shared_get($replayKey)) {
+            http_response_code(409);
+            echo json_encode(array('code' => 1, 'msg' => 'store_push payload already processed'));
+            exit;
+        }
+        try {
+            $batchRes = \App\Service\Content\DomainReplaceService::runBatch($pushReps, 300);
+        } catch (\Throwable $e) {
+            if ($dbClaimed && $spPdo instanceof \PDO) {
+                try {
+                    $relKv = $spPdo->prepare("DELETE FROM {$kvTbl} WHERE k = ?");
+                    $relKv->execute(array($replayDbKey));
+                } catch (\Throwable $ignore) {}
+            }
+            if (function_exists('cache_delete')) cache_delete($replayKey);
+            http_response_code(503);
+            echo json_encode(array('code' => 1, 'msg' => 'store_push execution error, please retry'));
+            exit;
+        }
+        if (0 !== intval($batchRes['code'] ?? 0)) {
+            if ($dbClaimed && $spPdo instanceof \PDO) {
+                try {
+                    $relKv = $spPdo->prepare("DELETE FROM {$kvTbl} WHERE k = ?");
+                    $relKv->execute(array($replayDbKey));
+                } catch (\Throwable $ignore) {}
+            }
+            if (function_exists('cache_delete')) cache_delete($replayKey);
+            http_response_code(503);
+            echo json_encode(array('code' => 1, 'msg' => $batchRes['msg'] ?? 'store_push batch failed, please retry'));
+            exit;
+        }
         $pushDone = intval($batchRes['changed'] ?? 0);
         if (function_exists('cache_shared_set')) {
             cache_shared_set($replayKey, 1, max(60, $pushExp - time() + 60));

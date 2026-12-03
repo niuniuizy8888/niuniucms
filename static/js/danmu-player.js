@@ -1,10 +1,20 @@
         // 控制开关（0开启、1关闭）
         var config = window.__DANMU_CONFIG__ || {};
+        function safeAdUrl(u) {
+            if (typeof u !== 'string') return '';
+            var s = u.trim();
+            return (/^(https?:\/\/|\/(?![\/\\]))/i.test(s) && !/[<>"'`\x00-\x1f\x7f\\]/.test(s)) ? s : '';
+        }
+        function escHtmlAttr(s) {
+            return String(s).replace(/[&"'<>]/g, function (ch) {
+                return ({ '&': '&amp;', '"': '&quot;', "'": '&#39;', '<': '&lt;', '>': '&gt;' })[ch];
+            });
+        }
         // player_urls 由 player.html <head> 注入（route/play.php 经 $play_json_safe 交给模板）
         var nid = config.ep;
         var nextNid = nid + 1;
         var vodId = config.vid;
-                const danmakuUrl = config.danmu_list + '?vid=' + vodId + '&max=1000&format=xml';
+        const danmakuUrl = config.danmu_list + (String(config.danmu_list || '').indexOf('?') === -1 ? '?' : '&') + 'vid=' + encodeURIComponent(vodId) + '&max=1000&format=xml';
         var currentEpisode = player_urls[nid - 1] || player_urls[0];
         var videoUrl = currentEpisode ? currentEpisode.play_url : "";
         // ---- 弹幕发送令牌：页面内嵌值优先；为空或被拒时改去 POST 端点现签 ----
@@ -97,7 +107,7 @@
             const playerContainer = document.getElementById('artplayer');
             if (!playerContainer) return;
             playerContainer.style.position = 'relative';
-            const safeStopAd = (typeof config.stop_ad === 'string' && /^(https?:\/\/|\/(?!\/))/i.test(config.stop_ad)) ? config.stop_ad : '';
+            const safeStopAd = safeAdUrl(config.stop_ad);
             const adHTML = `
                 <div id="pauseAdContainer" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); display: none; align-items: center; justify-content: center; z-index: 9999; cursor: pointer; overflow: hidden;">
                     <div style="position: relative; max-width: 80%; max-height: 80%; transform: translateY(-10px); animation: fadeIn 0.5s ease-out; box-sizing: border-box;">
@@ -166,10 +176,9 @@
                     const adImage = pauseAd.querySelector('img');
                     if (adImage) {
                         adImage.onclick = function () {
-                            // 修复：原为字符串字面量 'config.stop_ad_url'（永不生效，点击打开站内相对路径）。
-                            // 与开始广告的 `url: config.start_ad_url`（见下方 __o 装配）保持同一取值口径。
-                            if (typeof config.stop_ad_url === 'string' && /^(https?:\/\/|\/(?!\/))/i.test(config.stop_ad_url.trim())) {
-                                window.open(config.stop_ad_url.trim(), '_blank', 'noopener,noreferrer');
+                            var stopTarget = safeAdUrl(config.stop_ad_url);
+                            if (stopTarget) {
+                                window.open(stopTarget, '_blank', 'noopener,noreferrer');
                             }
                         };
                     } 
@@ -265,9 +274,10 @@
             id: "vod_" + vodId,
             autoPlayback: true,
                         plugins: [
-                ...(config.start_ad_on === 0 ? [artplayerPluginAds((function(){
+                ...((function () {
+                    if (config.start_ad_on !== 0) return [];
                     var __o = {
-                        url: config.start_ad_url,
+                        url: safeAdUrl(config.start_ad_url),
                         playDuration: config.start_close_time,
                         totalDuration: config.start_all_time,
                         i18n: {
@@ -278,13 +288,18 @@
                         }
                     };
                     if (config.start_ad === 0) {
-                        var safeImg = (typeof config.start_img_ad === 'string' && /^(https?:\/\/|\/(?!\/))/i.test(config.start_img_ad)) ? config.start_img_ad : '';
-                        var escImg = safeImg.replace(/[&"'<>]/g, function(ch){ return ({'&':'&amp;','"':'&quot;',"'":'&#39;','<':'&lt;','>':'&gt;'})[ch]; });
-                        __o.html = escImg ? '<img alt="广告" src="' + escImg + '">' : '';
+                        var safeImg = safeAdUrl(config.start_img_ad);
+                        if (!safeImg) return [];
+                        __o.html = '<img alt="广告" src="' + escHtmlAttr(safeImg) + '">';
+                    } else if (config.start_ad === 1) {
+                        var safeMp4 = safeAdUrl(config.start_mp4_ad);
+                        if (!safeMp4) return [];
+                        __o.video = escHtmlAttr(safeMp4);
+                    } else {
+                        return [];
                     }
-                    else if (config.start_ad === 1) { __o.video = config.start_mp4_ad; }
-                    return __o;
-                })())] : []),
+                    return [artplayerPluginAds(__o)];
+                })()),
 (config.danmu_toggle === 0) ? artplayerPluginDanmuku({
                     danmuku: async () => {
                         try {
@@ -381,23 +396,24 @@
                 setTimeout(function () {
                     try {
                         var nextEpisode = player_urls[nextNid - 1];
-                        if (nextEpisode && nextEpisode.play_url) { 
-                            if (art.video) {
-                                art.video.currentTime = 0;
-                            }
-                            art.url = nextEpisode.play_url;
-                            if (art.video) {
-                                art.video.src = nextEpisode.play_url;
-                                art.video.load();   
-                                art.video.onloadeddata = function () {
-                                    art.video.play().catch(function (e) {
-                                        console.warn('自动播放被阻止，可能需要用户交互:', e);
-                                        art.notice.show = '请点击播放下一集';
-                                    });
-                                };
-                            }
+                        if (nextEpisode && nextEpisode.play_url) {
+                            var nextUrl = nextEpisode.play_url;
                             nid = nextNid;
                             nextNid = nid + 1;
+                            if (nextUrl !== art.url) {
+                                art.switchUrl(nextUrl).then(function () {
+                                    return art.play();
+                                }).catch(function (e) {
+                                    console.warn('自动播放被阻止，可能需要用户交互:', e);
+                                    art.notice.show = '请点击播放下一集';
+                                });
+                            } else {
+                                art.seek = 0;
+                                Promise.resolve(art.play()).catch(function (e) {
+                                    console.warn('自动播放被阻止，可能需要用户交互:', e);
+                                    art.notice.show = '请点击播放下一集';
+                                });
+                            }
                         } else {
                             console.error('无法获取下一集的m3u8地址');
                             art.notice.show = '该集暂无播放地址';
@@ -436,7 +452,7 @@
                 $panel.css({
                     'position': 'absolute',
                     'top': '0',
-                    'right': '-300px',
+                    'right': '-360px',
                     'width': '360px',
                     'background': 'rgba(0, 0, 0, 0.7)',
                     'color': 'white',
@@ -475,7 +491,7 @@
                 });
                 
                 $closeBtn.on('click', function () { 
-                    $panel.css('right', '-300px');
+                    $panel.css('right', '-360px');
                     setTimeout(() => {
                         $panel.hide();
                     }, 300);
@@ -550,27 +566,26 @@
                     }
                     return;
                 } 
-                var episodeUrl = currentEpisode.play_url; 
-                art.url = episodeUrl; 
-                if (art.video) {
-                    art.video.currentTime = 0;
-                }
-                 
-                if (art.video) {
-                    art.video.src = episodeUrl;
-                    art.video.load(); 
-                    art.video.onloadeddata = function () {
-                        art.video.play().catch(function (e) {
-                            console.warn('自动播放被阻止，可能需要用户交互:', e);
-                            art.notice.show = '请点击播放该集';
-                        });
-                    };
-                }
+                var episodeUrl = currentEpisode.play_url;
                 nid = episodeId;
-                nextNid = nid + 1; 
+                nextNid = nid + 1;
+                if (episodeUrl !== art.url) {
+                    art.switchUrl(episodeUrl).then(function () {
+                        return art.play();
+                    }).catch(function (e) {
+                        console.warn('自动播放被阻止，可能需要用户交互:', e);
+                        art.notice.show = '请点击播放该集';
+                    });
+                } else {
+                    art.seek = 0;
+                    Promise.resolve(art.play()).catch(function (e) {
+                        console.warn('自动播放被阻止，可能需要用户交互:', e);
+                        art.notice.show = '请点击播放该集';
+                    });
+                }
                 var $panel = $('#customEpisodePanel');
                 if ($panel.length > 0) {
-                    $panel.css('right', '-300px');
+                    $panel.css('right', '-360px');
                     setTimeout(() => {
                         $panel.hide();
                     }, 300);

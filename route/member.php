@@ -9,7 +9,12 @@ $header['title'] = '会员中心';
 switch ($action) {
     case 'like':
         if ('GET' == $method) {
-            $header['title'] = '我的点赞';
+            $page = param('page', 1);
+            $limit = 20;
+            $data = \App\Service\Front\MemberService::buildLikeList($uid, $page, $limit, '0');
+            $pagination = $data['pagination'];
+            $header['title'] = $data['title'];
+            $lfarrlis = $data['lfarrlis'];
             include _include(\App\Service\System\TemplateService::userHtmlFile('like.html'));
         } elseif ('POST' == $method) {
             \App\Service\Front\MemberService::toggleLike($uid);
@@ -39,7 +44,12 @@ switch ($action) {
         break;
     case 'favorite':
         if ('GET' == $method) {
-            $header['title'] = '我的收藏';
+            $page = param('page', 1);
+            $limit = 20;
+            $data = \App\Service\Front\MemberService::buildFavoriteList($uid, $page, $limit, '0');
+            $pagination = $data['pagination'];
+            $header['title'] = $data['title'];
+            $lfarrlis = $data['lfarrlis'];
             include _include(\App\Service\System\TemplateService::userHtmlFile('favorite.html'));
         } elseif ('POST' == $method) {
             \App\Service\Front\MemberService::toggleFavorite($uid);

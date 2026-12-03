@@ -231,7 +231,7 @@ function xn_html_safe($doc, $arg = array())
         'list-style' => array('list', 'none', array('disc', 'circle', 'square', 'decimal', 'lower-roman', 'upper-roman', 'none')),
         'text-align' => array('list', 'left', array('left', 'right', 'center', 'justify')),
         'text-indent' => array('range', 0, array(0, 100)),
-        'display' => array('range', 0, array(0, 100)),
+        'display' => array('list', 'inline', array('none', 'inline', 'block', 'inline-block', 'list-item', 'table', 'table-row', 'table-cell', 'flex', 'inline-flex', 'grid')),
     );
     $safehtml = new HTML_White($white_tag, $white_value, $white_css, $arg);
     $result = $safehtml->parse($doc);
@@ -282,14 +282,18 @@ function bull_token_is_isolated_scene($safe_key): bool
 
 function bull_token_scene_salt($pwd, $safe_key = '')
 {
-    return bull_token_is_isolated_scene($safe_key) ? md5($pwd . '|' . $safe_key) : $pwd;
+    $safe_key = (string)$safe_key;
+    return $safe_key !== '' ? md5($pwd . '|' . $safe_key) : (string)$pwd;
 }
 
 function bull_token_reuse_get($uid, $pwd, $safe_key = '')
 {
+    $safe_key = (string)$safe_key;
     $salt = bull_token_scene_salt($pwd, $safe_key);
     if (bull_token_is_isolated_scene($safe_key)) {
         $row = isset($_SESSION['_bull_token_isolated'][$safe_key]) ? $_SESSION['_bull_token_isolated'][$safe_key] : NULL;
+    } elseif ($safe_key !== '') {
+        $row = isset($_SESSION['_bull_token_scene'][$safe_key]) ? $_SESSION['_bull_token_scene'][$safe_key] : NULL;
     } else {
         $row = isset($_SESSION['_bull_token']) ? $_SESSION['_bull_token'] : NULL;
     }
@@ -304,6 +308,7 @@ function bull_token_reuse_get($uid, $pwd, $safe_key = '')
  */
 function bull_token_reuse_set($uid, $pwd, $token, $safe_key = '')
 {
+    $safe_key = (string)$safe_key;
     $salt = bull_token_scene_salt($pwd, $safe_key);
     $entry = array(
         'token' => $token,
@@ -315,17 +320,26 @@ function bull_token_reuse_set($uid, $pwd, $token, $safe_key = '')
             $_SESSION['_bull_token_isolated'] = array();
         }
         $_SESSION['_bull_token_isolated'][$safe_key] = $entry;
+    } elseif ($safe_key !== '') {
+        if (!isset($_SESSION['_bull_token_scene']) || !is_array($_SESSION['_bull_token_scene'])) {
+            $_SESSION['_bull_token_scene'] = array();
+        }
+        unset($_SESSION['_bull_token_scene'][$safe_key]);
+        $_SESSION['_bull_token_scene'][$safe_key] = $entry;
+        if (count($_SESSION['_bull_token_scene']) > 24) {
+            $_SESSION['_bull_token_scene'] = array_slice($_SESSION['_bull_token_scene'], -24, NULL, TRUE);
+        }
     } else {
         $_SESSION['_bull_token'] = $entry;
     }
 }
 
 /**
- * 活跃 token 的上下文指纹（不落敏感原文，仅存摘要）
+ * 活跃 token 的上下文指纹（不落敏感原文，仅存摘要；不绑单 IP，兼容 CDN/Cloudflare 及双栈网络切换）
  */
 function bull_token_reuse_sig($uid, $pwd)
 {
-    return md5($pwd . '|' . $uid . '|' . ip() . '|' . _SERVER('HTTP_USER_AGENT') . '|' . xn_key());
+    return md5($pwd . '|' . $uid . '|' . _SERVER('HTTP_USER_AGENT') . '|' . xn_key());
 }
 
 /**
@@ -379,7 +393,7 @@ function bull_session_is_empty()
     }
     if (!is_array($_SESSION) || empty($_SESSION)) return TRUE;
     foreach ($_SESSION as $k => $v) {
-        if ('_bull_token' === $k || 'uid' === $k || 'cid' === $k) continue;
+        if ('_bull_token' === $k || '_bull_token_scene' === $k || '_bull_token_isolated' === $k || '_collect_jobs' === $k || '_ak' === $k || 'uid' === $k || 'cid' === $k) continue;
         if (is_array($v) && !empty($v)) return FALSE; // 任一场景环有值 => 会话里存着指纹
     }
     return TRUE;
@@ -533,16 +547,16 @@ function bull_token_get($uid = 0, $safe_key = '')
  */
 function bull_token_set($uid = 0, $safe_key = '')
 {
-    $isolated = bull_token_is_isolated_scene($safe_key);
-    $key = $isolated ? ('safe_token_' . $uid . '_scene_' . $safe_key) : ('safe_token_' . $uid);
+    $safe_key = (string)$safe_key;
+    $key = $safe_key !== '' ? ('safe_token_' . $uid . '_scene_' . $safe_key) : ('safe_token_' . $uid);
     static $cache = array();
     if (isset($cache[$key])) {
         $safe_key and bull_session_token_push($safe_key, $cache[$key]);
         return $cache[$key];
     }
     if ($uid) {
-        $user = user_read_cache($uid);
-        if (empty($user)) return FALSE;
+        $user = user_read($uid);
+        if (empty($user) || empty($user['password'])) return FALSE;
         $pwd = md5($user['password']);
     } else {
         $useragent = _SERVER('HTTP_USER_AGENT');
@@ -575,8 +589,8 @@ function bull_token_verify($uid, $token, $safe_key = '', $life = 3600)
     if ($safe_key && !bull_session_token_has($safe_key, $token)) return FALSE;
     $useragent = _SERVER('HTTP_USER_AGENT');
     if ($uid) {
-        $user = user_read_cache($uid);
-        if (empty($user)) return FALSE;
+        $user = user_read($uid);
+        if (empty($user) || empty($user['password'])) return FALSE;
         $pwd = md5($user['password']);
     } else {
         if (empty($useragent)) return FALSE;
@@ -636,8 +650,8 @@ function bull_token_validate($uid, $token, $life = 3600, &$reason = null, $safe_
     $time = time();
     $useragent = _SERVER('HTTP_USER_AGENT');
     if ($uid) {
-        $user = user_read_cache($uid);
-        if (empty($user)) return FALSE;
+        $user = user_read($uid);
+        if (empty($user) || empty($user['password'])) return FALSE;
         $pwd = md5($user['password']);
     } else {
         if (empty($useragent)) return FALSE;
@@ -652,7 +666,8 @@ function bull_token_validate($uid, $token, $life = 3600, &$reason = null, $safe_
     list($_ip, $_uid, $_time, $ua_md5) = $arr;
     $life < 10 and $life = 1800;
     if (!hash_equals((string)$ua_md5, md5((string)$useragent)) || $time - $_time > $life || $uid != $_uid) return FALSE;
-    if ($ip != $_ip) { $reason = 'ip_changed'; return FALSE; }
+    // CSRF 令牌已绑定服务端 HttpOnly 会话指纹环 + 场景盐 + uid + UA + 时效（高危场景且单次消费）；
+    // 不再对单次请求强判客户端完整 IP 相等，彻底消除 Cloudflare 多边缘回源与 IPv4/IPv6 双栈切换下的误拒。
     return TRUE;
 }
 
@@ -710,7 +725,7 @@ function bull_token_decrypt($token, $uid, $salt = '', $safe_key = '', $life = 36
  */
 function filter_all_html($text)
 {
-    $text = trim($text);
+    $text = trim((string)$text);
     $text = stripslashes($text);
     $text = strip_tags($text);
     $text = str_replace(array('&nbsp;', '/', "\t", "\r\n", "\r", "\n", '  ', '   ', '    ', '	'), '', $text);

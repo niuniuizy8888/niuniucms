@@ -35,7 +35,7 @@
                     {$nncms.site_name}内容均来自互联网，不提供存储/录制/上传。
                 </p>
                 <p class="text-[var(--text-disabled)] text-xs">
-                    Copyright &copy; 2026 {$nncms.site_url} All Rights Reserved
+                    Copyright &copy; 2026 {h:$nncms.site_url} All Rights Reserved
                 </p>
                 {if:isset($sitemap_url) && !empty($sitemap_url)}
                 <p class="mt-2"><a href="{$sitemap_url}" rel="nofollow" class="text-xs text-[var(--text-disabled)] hover:text-[var(--color-primary)] transition-colors duration-200">站点地图</a></p>

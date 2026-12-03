@@ -165,7 +165,7 @@ document.addEventListener('DOMContentLoaded', function () {
             var text = await resp.text();
             var s = null;
             try { s = JSON.parse(text); } catch (e) {}
-            if (!s || s.code === undefined) { $.alert('上传失败：' + xn.htmlspecialchars(text)); return; }
+            if (!s || s.code === undefined) { $.alert('上传失败：' + text); return; }
             if (s.code != 0) { $.alert(s.message || '上传失败'); return; }
             if (s.url) picInput.value = s.url;
         } catch (e) { $.alert('上传失败：' + e); }

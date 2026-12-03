@@ -64,6 +64,10 @@ class PdoDriver
     protected $txDepth = 0;
     /** @var bool 嵌套事务内层已回滚（外层 commit 不得真提交） */
     protected $txRollbackPending = false;
+    /** @var bool 仅在 QueryBuilder::transaction() 内开启严格异常重抛，保持普通查询 false 契约 */
+    protected $strictTxException = false;
+    /** @var bool 是否已从跨请求存储加载从库健康状态 */
+    private static $slaveHealthLoaded = false;
     /** @var bool 本请求粘滞 cookie 已下发（防重复 Set-Cookie） */
     private $stickyCookieSent = false;
 
@@ -76,6 +80,19 @@ class PdoDriver
         $this->rwSplit = !empty($conf['rw_split']);
         $this->rwShadow = !empty($conf['rw_shadow']);
         $this->rwStickySeconds = max(0, (int)($conf['rw_sticky_seconds'] ?? 0));
+        if (!empty($conf['slaves'])) {
+            self::loadSharedSlaveHealth();
+        }
+    }
+
+    public function setStrictTxException(bool $strict): void
+    {
+        $this->strictTxException = $strict;
+    }
+
+    public function isStrictTxException(): bool
+    {
+        return $this->strictTxException;
     }
 
     /** @var array 测试钩子：表主键覆盖（供离线/方言测试注入；生产恒走 primaryKeys() 内省） */
@@ -250,9 +267,8 @@ class PdoDriver
      */
     protected function routeLink(string $sql): ?PDO
     {
-        // 事务感知（任务5 补强）：事务必须整体跑在同一连接上——
-        // 从库看到的是事务前快照，事务内 SELECT 走从库=读不到自己未提交的写
-        if ($this->txDepth > 0) return $this->getWriteLink();
+        // 事务感知（含原始 $pdo->beginTransaction() 场景）：事务必须整体跑在同一连接上
+        if ($this->inTransaction()) return $this->getWriteLink();
         $isSelect = (bool)preg_match('/^\s*\(?\s*SELECT\b/i', $sql);
         // 锁定读（SELECT...FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE）必须走写连接：
         // 在从库上锁不到主库行（read_only=ON 报 1290；未设 read_only=静默无锁竞态）。
@@ -460,10 +476,10 @@ class PdoDriver
         return true;
     }
 
-    /** 是否在事务内（routeLink 事务感知依据） */
+    /** 是否在事务内（routeLink 事务感知依据，兼容原始 $pdo->beginTransaction()） */
     public function inTransaction(): bool
     {
-        return $this->txDepth > 0;
+        return $this->txDepth > 0 || ($this->wlink instanceof \PDO && $this->wlink->inTransaction());
     }
 
     /**
@@ -480,6 +496,7 @@ class PdoDriver
             return $r === false ? null : $r;
         } catch (PDOException $e) {
             $this->error($e->getCode(), $e->getMessage());
+            if ($this->strictTxException) throw $e;
             return false;
         }
     }
@@ -505,6 +522,7 @@ class PdoDriver
             return $rows;
         } catch (PDOException $e) {
             $this->error($e->getCode(), $e->getMessage());
+            if ($this->strictTxException) throw $e;
             return false;
         }
     }
@@ -523,9 +541,13 @@ class PdoDriver
             $n = $link->exec($sql);
             if ($n === false) return false;
             if (!$isSelect) $this->markWrite();
-            return $isInsert ? (int)$link->lastInsertId() : $n;
+            if ($isInsert) {
+                try { return (int)$link->lastInsertId(); } catch (\Throwable $e) { return 0; }
+            }
+            return $n;
         } catch (PDOException $e) {
             $this->error($e->getCode(), $e->getMessage());
+            if ($this->strictTxException) throw $e;
             return false;
         }
     }
@@ -547,6 +569,7 @@ class PdoDriver
             return $stmt;
         } catch (PDOException $e) {
             $this->error($e->getCode(), $e->getMessage());
+            if ($this->strictTxException) throw $e;
             return false;
         }
     }
@@ -659,7 +682,10 @@ class PdoDriver
      */
     protected function isSafeColumnExpr(string $c): bool
     {
-        return (bool)preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $c) && !preg_match('~(--|/\*|#|;)~', $c);
+        return (bool)preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $c)
+            && !preg_match('~(--|/\*|#|;)~', $c)
+            && substr_count($c, '(') === substr_count($c, ')')
+            && !preg_match('/\b(?:SELECT|FROM|WHERE|UNION|JOIN|INTO|SLEEP|BENCHMARK|INFORMATION_SCHEMA|PG_SLEEP)\b/i', $c);
     }
 
     /**
@@ -676,25 +702,11 @@ class PdoDriver
         return $r ? (int)$r['n'] : 0;
     }
 
-    /**
-     * 清空表：`TRUNCATE TABLE`（$table 全名直拼反引号，调用方如 db_truncate/Repository
-     * 均显式带 tablepre）。
-     * ⚠ 返回值已修：原实现丢弃 exec() 结果恒 return true ⇒ 上层（DbTableRepository::truncate、
-     *   后台「清空全站数据」）无法感知失败，只能事后翻 db_error 日志。
-     *   判据必须用**严格比较**：exec() 只在出错时返回 false，而 TRUNCATE 成功时返回受影响行数 0，
-     *   写成 `return (bool)$r` 会把成功误判为失败。
-     * @param string $table 完整表名（含前缀）
-     * @return bool 语句执行成功为 true（含"本来就空"的 0 行）；连接不可用/SQL 报错为 false
-     */
     public function truncate($table)
     {
         return FALSE !== $this->exec('TRUNCATE TABLE ' . $this->qi((string)$table));
     }
 
-    /**
-     * 数据库服务端版本串：读连接 PDO::ATTR_SERVER_VERSION。
-     * @return string 版本（如 8.0.x / 14.x / SQLite 版本）；无连接或异常时 ''（不抛错）
-     */
     public function version(): string
     {
         $link = $this->getReadLink();
@@ -708,61 +720,90 @@ class PdoDriver
 
     // ========== 辅助方法 ==========
 
-    /**
-     * 取读连接（读写分离的读分流入口，routeLink()/version() 等只读路径经此拿句柄）。
-     * 顺序：已有 $this->rlink 直接复用 ⇒ 一个请求内只会粘在同一个从库上（不会逐条查询换库）。
-     *  - conf['slaves'] 为空（**出厂默认，rw_split 未开**）⇒ 跳过从库逻辑，直接 connect() 回主库；
-     *  - 有从库时先经 healthySlaves() 过滤（任务 5 步骤⑤：连败达阈值的从库在冷却窗口内被摘除），
-     *    再 selectSlave() 做负载均衡选一台；connectSlave() 建连成功就缓存进 $this->rlink
-     *    并 slaveHealthy() 记成功；建连失败 slaveFailed() 记一笔、**不缓存失败句柄**；
-     *  - 从库全不可用时**自动降级主库**（读可用性优先，不抛错、不返回 null）。
-     * 注意：事务、锁定读与写后粘滞窗口由 routeLink()/getWriteLink() 负责，它们**不会**走到这里；
-     * 影子模式（rw_shadow=1）也只记录决策不切流量，见 .skills/读写分离使用说明.md。
-     * @return PDO|null 读连接句柄（从库或降级后的主库）；主库也连不上时为 null（connect() 已留痕）
-     */
     protected function getReadLink(): ?PDO
     {
         // 如果已有读连接，直接使用
         if ($this->rlink) return $this->rlink;
 
-        // 尝试从从库获取（负载均衡）
+        // 尝试从从库获取（负载均衡 + 逐健康候选回退，全部从库不可用时降级主库）
         $slaves = $this->conf['slaves'] ?? [];
-        if (!empty($slaves)) {
-            // 任务 5 步骤⑤：从库健康摘除——连败达阈值的从库在冷却窗口内被跳过
-            $slaves = self::healthySlaves($slaves);
-        }
-        if (!empty($slaves)) {
-            $slave = $this->selectSlave($slaves);
-            if ($slave) {
-                $pdo = $this->connectSlave($slave);
-                if ($pdo) {
-                    $this->rlink = $pdo;
-                    self::slaveHealthy($slave);
-                    return $pdo;
-                }
-                self::slaveFailed($slave);
+        $candidates = !empty($slaves) ? self::healthySlaves($slaves) : [];
+        while (!empty($candidates)) {
+            $slave = $this->selectSlave($candidates);
+            if (!$slave) break;
+            $pdo = $this->connectSlave($slave);
+            if ($pdo) {
+                $this->rlink = $pdo;
+                self::slaveHealthy($slave);
+                return $pdo;
             }
+            self::slaveFailed($slave);
+            $failedKey = self::slaveKey($slave);
+            $candidates = array_values(array_filter($candidates, static function ($s) use ($failedKey) {
+                return self::slaveKey($s) !== $failedKey;
+            }));
         }
         // 无从库或从库不可用，降级到主库
         return $this->connect();
     }
 
-    /**
-     * 取写连接：已有 $wlink 直接复用，否则 connect() 建主库连接。
-     * 事务、锁定读、影子模式、写后粘滞与一切非「读分流」路径都经此取连接（routeLink 的兜底分支）。
-     * @return PDO|null 连接句柄；建连失败为 null（connect 已 error() 留痕）
-     */
     protected function getWriteLink(): ?PDO
     {
         if ($this->wlink) return $this->wlink;
         return $this->connect();
     }
 
-    /**
-     * 从库健康状态表（self::$slaveHealth）的节点键：md5(host|port|name)。
-     * @param array $cfg 从库节点配置（host/port/name 键，缺省按空串参与散列）
-     * @return string 32 位十六进制键
-     */
+    private static function sharedSlaveHealthFile(): string
+    {
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
+        $cachePath = (is_array($conf) && !empty($conf['cache_path']))
+            ? (string)$conf['cache_path']
+            : (defined('APP_PATH') ? APP_PATH . 'runtime/cache/' : sys_get_temp_dir() . '/');
+        return rtrim($cachePath, '/\\') . '/.db_slave_health.json';
+    }
+
+    private static function loadSharedSlaveHealth(): void
+    {
+        if (self::$slaveHealthLoaded) return;
+        self::$slaveHealthLoaded = true;
+        if (function_exists('apcu_fetch')) {
+            $ok = false;
+            $data = @apcu_fetch('nncms_db_slave_health', $ok);
+            if ($ok && is_array($data)) {
+                self::$slaveHealth = $data;
+                return;
+            }
+        }
+        $file = self::sharedSlaveHealthFile();
+        if (is_file($file)) {
+            $raw = @file_get_contents($file);
+            $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if (is_array($decoded)) {
+                self::$slaveHealth = $decoded;
+            }
+        }
+    }
+
+    private static function saveSharedSlaveHealth(): void
+    {
+        if (function_exists('apcu_store')) {
+            if (@apcu_store('nncms_db_slave_health', self::$slaveHealth, max(30, self::SLAVE_COOLDOWN * 3))) {
+                return;
+            }
+        }
+        $file = self::sharedSlaveHealthFile();
+        $dir = dirname($file);
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
+        $json = json_encode(self::$slaveHealth);
+        if ($json === false) return;
+        $tmp = $file . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+        if (@file_put_contents($tmp, $json, LOCK_EX) !== false) {
+            if (!@rename($tmp, $file)) @unlink($tmp);
+        } else {
+            @unlink($tmp);
+        }
+    }
+
     private static function slaveKey(array $cfg): string
     {
         return md5(($cfg['host'] ?? '') . '|' . ($cfg['port'] ?? '') . '|' . ($cfg['name'] ?? ''));
@@ -771,6 +812,7 @@ class PdoDriver
     /** 摘除冷却中的从库（任务 5 步骤⑤） */
     private static function healthySlaves(array $slaves): array
     {
+        self::loadSharedSlaveHealth();
         $out = array();
         foreach ($slaves as $s) {
             $k = self::slaveKey($s);
@@ -781,30 +823,24 @@ class PdoDriver
         return $out;
     }
 
-    /**
-     * 记一次从库连接失败（任务 5 步骤⑤，进程内静态健康表——FPM worker 跨请求有效、不跨进程）：fails 自增，
-     * 达 SLAVE_MAX_FAILS(3) 连败即置 until=now+SLAVE_COOLDOWN(10s) 摘除窗口，
-     * 由 healthySlaves() 在冷却期内跳过该节点。
-     * @param array $cfg 失败节点配置（host/port/name）
-     * @return void
-     */
     private static function slaveFailed(array $cfg): void
     {
+        self::loadSharedSlaveHealth();
         $k = self::slaveKey($cfg);
         $h = self::$slaveHealth[$k] ?? array('fails' => 0, 'until' => 0);
         $h['fails']++;
         if ($h['fails'] >= self::SLAVE_MAX_FAILS) $h['until'] = time() + self::SLAVE_COOLDOWN;
         self::$slaveHealth[$k] = $h;
+        self::saveSharedSlaveHealth();
     }
 
-    /**
-     * 记一次从库连接成功：直接清除该节点的健康记录（连败计数与摘除窗口一并复位）。
-     * @param array $cfg 成功节点配置（host/port/name）
-     * @return void
-     */
     private static function slaveHealthy(array $cfg): void
     {
-        unset(self::$slaveHealth[self::slaveKey($cfg)]);
+        $k = self::slaveKey($cfg);
+        if (isset(self::$slaveHealth[$k])) {
+            unset(self::$slaveHealth[$k]);
+            self::saveSharedSlaveHealth();
+        }
     }
 
     /**

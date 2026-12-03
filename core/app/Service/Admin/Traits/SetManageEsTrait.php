@@ -78,47 +78,28 @@ trait SetManageEsTrait
         return array('code' => 0, 'message' => jump($result['msg'], url('set-es', array(), TRUE), 3));
     }
 
-    /**
-     * 创建 ES 索引（POST）：verifyToken(admin_set_es) → SystemMaintenanceService::esCreate()
-     * → ElasticService::createIndex()（PUT 建索引，1 分片 0 副本，ik 分词）。
-     * 出网失败/索引已存在都不抛错，结果只看 ES 响应体；本层 success 恒 true（错误信息不落 code）。
-     * @param int $uid 当前管理员 uid
-     * @return array {code: 0, message: string}
-     */
     public static function createEs(int $uid): array
     {
         self::verifyToken($uid, 'admin_set_es');
         $result = SystemMaintenanceService::esCreate();
-        return array('code' => 0, 'message' => jump($result['msg'], url('set-es', array(), TRUE), 3));
+        $ok = !empty($result['success']);
+        return array('code' => $ok ? 0 : -1, 'message' => $ok ? jump($result['msg'], url('set-es', array(), TRUE), 2) : (string)$result['msg']);
     }
 
-    /**
-     * 删除 ES 索引数据（POST）：verifyToken(admin_set_es) → SystemMaintenanceService::esDelete()
-     * → ElasticService::clearIndex()（_delete_by_query + match_all：清文档、保留索引与 mapping）。
-     * 不可逆，二次确认在页面/JS 侧，本层无开关；审计只记 es_del 事件本身。
-     * @param int $uid 当前管理员 uid
-     * @return array {code: 0, message: string}
-     */
     public static function deleteEs(int $uid): array
     {
         self::verifyToken($uid, 'admin_set_es');
         $result = SystemMaintenanceService::esDelete();
-        return array('code' => 0, 'message' => jump($result['msg'], url('set-es', array(), TRUE), 3));
+        $ok = !empty($result['success']);
+        return array('code' => $ok ? 0 : -1, 'message' => $ok ? jump($result['msg'], url('set-es', array(), TRUE), 2) : (string)$result['msg']);
     }
 
-    /**
-     * 全量视频名灌入 ES（POST）：verifyToken(admin_set_es) → SystemMaintenanceService::esBulkImport($db)。
-     * 底层是 set_time_limit(0) + LIMIT/OFFSET 分页扫 vod 的 vid/name 两列、逐页 _bulk（深分页技术债 #12），
-     * 失败条目只计数不重试，且 success 恒 true（看 msg 里的 total/success/failed 区分）。
-     * @param int    $uid 当前管理员 uid
-     * @param object $db  数据库连接对象（路由层传 _SERVER('db')，底层仅取 $db->tablepre 拼表名）
-     * @return array {code: 0, message: string} message 为多行统计文本（经 jump() 包装）
-     */
     public static function bulkEs(int $uid, $db): array
     {
         self::verifyToken($uid, 'admin_set_es');
         $result = SystemMaintenanceService::esBulkImport($db);
-        return array('code' => 0, 'message' => jump($result['msg'], url('set-es', array(), TRUE), 3));
+        $ok = !empty($result['success']);
+        return array('code' => $ok ? 0 : -1, 'message' => $ok ? jump($result['msg'], url('set-es', array(), TRUE), 2) : (string)$result['msg']);
     }
 
     /**

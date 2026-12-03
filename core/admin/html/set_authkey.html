@@ -36,22 +36,28 @@
 <script>
 $('#authkeyForm').on('submit', function() {
     var jform = $(this);
-    if (!window.confirm('确定更换 auth_key？所有用户和管理员会立即下线。')) return false;
+    var word = $.trim(String(jform.find('[name="confirm_word"]').val() || ''));
+    if (word !== '更换') {
+        jform.find('[name="confirm_word"]').fieldAlert('请输入「更换」两个字确认').focus();
+        return false;
+    }
     var jsubmit = $('#authkeySubmit');
-    jsubmit.prop('disabled', true);
+    var origText = jsubmit.text();
+    jsubmit.prop('disabled', true).text('正在更换密钥...');
     $.xpost(jform.attr('action'), jform.serialize(), function(code, message) {
         if (code == 0) {
             // 安全 DOM 构造，避免 raw location.href 拼进 .html() 引发 DOM XSS
-            var $res = $('#authkeyResult').empty().append(document.createTextNode(String(message || '')));
+            var $res = $('#authkeyResult').empty().append(document.createTextNode(String(message || 'auth_key 已更换，当前会话即将下线。')));
             $res.append(document.createElement('br'));
             var a = document.createElement('a');
             a.href = location.pathname + location.search;
-            a.textContent = '重新登录';
+            a.className = 'btn btn-sm btn-success mt-2';
+            a.textContent = '重新登录后台';
             $res.append(a).removeClass('d-none');
             jform.remove();
         } else {
             $.alert(message);
-            jsubmit.prop('disabled', false);
+            jsubmit.prop('disabled', false).text(origText);
         }
     });
     return false;

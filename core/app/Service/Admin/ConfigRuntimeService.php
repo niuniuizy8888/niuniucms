@@ -58,14 +58,35 @@ class ConfigRuntimeService
         if (FALSE === config_runtime_set_values(array_merge($replace, $matchSettings))) {
             return array('success' => false, 'msg' => lang('save_failed'));
         }
-        // cdn_on 属于启动期安全边界配置（禁止进入 runtime_conf KV），仅超级管理员变更时写入物理 config.php
-        if (array_key_exists('cdn_on', $payload) && intval($GLOBALS['gid'] ?? 0) === 1) {
-            $cdnOn = intval($payload['cdn_on']) ? 1 : 0;
+        // cdn_on / admin_bind_ip / cdn_trusted_ips 属于启动期安全边界配置（禁止进入 runtime_conf KV），仅超级管理员变更时写入物理 config.php
+        if (intval($GLOBALS['gid'] ?? 0) === 1 && function_exists('nncms_runtime_path_w') && function_exists('file_replace_var')) {
             $curConf = _SERVER('conf');
-            $curCdn = is_array($curConf) ? intval($curConf['cdn_on'] ?? 0) : 0;
-            if ($cdnOn !== $curCdn && function_exists('nncms_runtime_path_w') && function_exists('file_replace_var')) {
-                if (FALSE === file_replace_var(\nncms_runtime_path_w('config.php'), array('cdn_on' => $cdnOn))) {
-                    return array('success' => false, 'msg' => '保存失败：配置文件不可写（CDN 开关未更新）');
+            $curConf = is_array($curConf) ? $curConf : array();
+            $bootDiff = array();
+            if (array_key_exists('cdn_on', $payload)) {
+                $cdnOn = intval($payload['cdn_on']) ? 1 : 0;
+                if ($cdnOn !== intval($curConf['cdn_on'] ?? 0)) {
+                    $bootDiff['cdn_on'] = $cdnOn;
+                }
+            }
+            if (array_key_exists('admin_bind_ip', $payload)) {
+                $bindMode = max(0, min(2, intval($payload['admin_bind_ip'])));
+                if ($bindMode !== intval($curConf['admin_bind_ip'] ?? 0)) {
+                    $bootDiff['admin_bind_ip'] = $bindMode;
+                }
+            }
+            if (array_key_exists('cdn_trusted_ips', $payload) && is_array($payload['cdn_trusted_ips'])) {
+                $curTrusted = $curConf['cdn_trusted_ips'] ?? array();
+                $curTrustedArr = is_array($curTrusted)
+                    ? array_values(array_filter(array_map('trim', $curTrusted)))
+                    : array_values(array_filter(array_map('trim', explode(',', (string)$curTrusted))));
+                if ($payload['cdn_trusted_ips'] !== $curTrustedArr) {
+                    $bootDiff['cdn_trusted_ips'] = $payload['cdn_trusted_ips'];
+                }
+            }
+            if (!empty($bootDiff)) {
+                if (FALSE === file_replace_var(\nncms_runtime_path_w('config.php'), $bootDiff)) {
+                    return array('success' => false, 'msg' => '保存失败：配置文件不可写（CDN / 安全设置未更新）');
                 }
             }
         }

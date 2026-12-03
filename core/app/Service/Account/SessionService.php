@@ -11,6 +11,22 @@ namespace App\Service\Account;
  */
 class SessionService
 {
+    /** 前台只读路由渲染期写入 $_SESSION 的瞬态上下文键；匿名会话落库前统一剔除，防击穿空会话免写守卫 */
+    public const TRANSIENT_ANON_KEYS = array('cid', 'num', 'page', 'pagesize', 'page_url');
+
+    /** 当前站点 auth_key 的短会话指纹（轮换 auth_key 后拦截并发在途旧会话写回复活） */
+    public static function authKeyTag(): string
+    {
+        return substr(hash('sha256', 'sess_ak|' . (string)xn_key()), 0, 16);
+    }
+
+    /** 剔除匿名会话中的瞬态渲染键 */
+    public static function stripTransientAnonKeys(array &$arr): void
+    {
+        foreach (self::TRANSIENT_ANON_KEYS as $k) {
+            unset($arr[$k]);
+        }
+    }
 
     /**
      * SessionHandlerInterface::open 的空实现占位（回调链：sess_open 兼容壳 / 旧 Handler）。
@@ -69,7 +85,15 @@ class SessionService
         }
         $g_session = $arr;
         $raw = $arr ? (string)$arr['data'] : '';
-        self::$initialKeys = $raw !== '' ? array_keys(self::parseSessionData($raw)) : array();
+        $parsed = $raw !== '' ? self::parseSessionData($raw) : array();
+        if (isset($parsed['_ak']) && !hash_equals(self::authKeyTag(), (string)$parsed['_ak'])) {
+            self::destroy($sid);
+            self::$loadedFrom = 'none';
+            self::$initialKeys = array();
+            self::newSession($sid);
+            return '';
+        }
+        self::$initialKeys = array_keys($parsed);
         return $raw;
     }
 
@@ -89,7 +113,7 @@ class SessionService
         // 干掉同 ip 的 sid，仅仅在遭受攻击的时候
         //session_delete(array('ip'=>$longip));
         $cookie_test = _COOKIE('cookie_test');
-        $https = function_exists('http_is_https') ? http_is_https($conf) : (!empty(_SERVER('HTTPS')) && strtolower(_SERVER('HTTPS')) != 'off');
+        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
         $cookie_opt = array(
             'expires' => $time + 86400,
             'path' => $conf['cookie_path'],
@@ -100,11 +124,12 @@ class SessionService
         if (!empty($conf['cookie_domain'])) $cookie_opt['domain'] = $conf['cookie_domain'];
         if ($cookie_test) {
             $cookie_test_decode = xn_decrypt($cookie_test, $conf['auth_key']);
-            $g_session_invalid = !hash_equals(md5($agent . $longip), (string)$cookie_test_decode); // S-2：恒时比较
+            $g_session_invalid = !hash_equals(md5($agent . '|cookie_test'), (string)$cookie_test_decode)
+                && !hash_equals(md5($agent . $longip), (string)$cookie_test_decode); // S-2：恒时比较，兼容双栈/CDN IP 切换
             $cookie_opt['expires'] = $time - 86400;
             setcookie('cookie_test', '', $cookie_opt);
         } else {
-            $cookie_test = xn_encrypt(md5($agent . $longip), $conf['auth_key']);
+            $cookie_test = xn_encrypt(md5($agent . '|cookie_test'), $conf['auth_key']);
             setcookie('cookie_test', $cookie_test, $cookie_opt);
             $g_session_invalid = FALSE;
             return;
@@ -212,9 +237,13 @@ class SessionService
                 }
             }
         }
-        if ($data !== '' || $curData !== '') {
+        if ($data !== '' || $curData !== '' || $uid > 0) {
             $parsedCur = self::parseSessionData($curData);
             $parsedNew = $data !== '' ? self::parseSessionData($data) : array();
+            if ($uid === 0) {
+                self::stripTransientAnonKeys($parsedCur);
+                self::stripTransientAnonKeys($parsedNew);
+            }
             $merged = $parsedCur;
             // 本请求启动时已存在但被本次 unset 的键应显式删除，避免合并时“复活”（如 admin_ok）
             foreach (self::$initialKeys as $initKey) {
@@ -225,8 +254,12 @@ class SessionService
             foreach ($parsedNew as $k => $v) {
                 $merged[$k] = $v; // 本请求为准
             }
+            unset($merged['_ak']);
+            if ($uid > 0 || !empty($merged)) {
+                $merged['_ak'] = self::authKeyTag();
+            }
             // 无实际变化时保留原字节（避免无谓重写/格式化漂移）
-            $data = $merged === $parsedCur ? $curData : self::buildSessionData($merged);
+            $data = empty($merged) ? '' : ($merged === $parsedCur ? $curData : self::buildSessionData($merged));
         }
 
         $arr = array(
@@ -239,14 +272,14 @@ class SessionService
             'useragent' => $agent,
             'bigdata' => 0,
         );
-        // 开启 session 延迟更新，减轻压力，会导致不重要的数据(useragent,url)显示有些延迟，单位为秒。
-        $session_delay_update_on = !empty($conf['session_delay_update']) && $time - (int)($g_session['last_date'] ?? 0) < $conf['session_delay_update'];
+        // 仅当新 sid 库中确有存量行时才启用延迟更新（修复 session_regenerate_id 新行写 last_date=0 或空 diff 丢行）
+        $hasRow = is_array($cur);
+        $lastDate = $hasRow ? (int)($cur['last_date'] ?? 0) : 0;
+        $session_delay_update_on = $hasRow && !empty($conf['session_delay_update']) && ($time - $lastDate) < intval($conf['session_delay_update']);
         if ($session_delay_update_on) unset($arr['cid'], $arr['url'], $arr['last_date'], $arr['useragent']);
-        // diff 基准：写入前重新读取的当前行（无行时退回请求开始快照）
-        $base = is_array($cur) ? $cur : (is_array($g_session) ? $g_session : array());
-        // QPS 防护：匿名 + 行不存在 + 本请求无会话数据（纯浏览/压测/扫描器无 cookie）→ 不建行。
-        // 真实浏览器第二请求起有 cookie_test/既有行，不受影响；在线统计中此类瞬态访客本无留存价值。
-        if ($uid === 0 && !is_array($cur) && '' === $data && empty($_SESSION)) {
+        $base = $hasRow ? $cur : array();
+        // QPS 防护：匿名 + 行不存在 + 本请求无有效会话数据（已剔除 cid/page 等瞬态渲染键）→ 不建行。
+        if ($uid === 0 && !$hasRow && '' === $data) {
             return TRUE;
         }
         $baseBigdata = intval($base['bigdata'] ?? 0);
@@ -256,17 +289,17 @@ class SessionService
         // 不再允许「 REPLACE 报 1406 → 驱动层吞成 false → 会话静默丢失」这条路径存在。
         if ($len > 255 && 0 == $baseBigdata) self::putData($sid, '', $time);
         if ($len <= 255) {
-            $update = array_diff_value($arr, $base);
+            $update = $hasRow ? array_diff_value($arr, $base) : NULL;
             self::putRow($sid, $arr, $update);
-            if (!empty($base) && 1 == $baseBigdata) \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(array('sid' => $sid));
+            if ($hasRow && 1 == $baseBigdata) \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(array('sid' => $sid));
         } else {
             $arr['data'] = '';
             $arr['bigdata'] = 1;
-            $update = array_diff_value($arr, $base);
+            $update = $hasRow ? array_diff_value($arr, $base) : NULL;
             self::putRow($sid, $arr, $update);
             $arr2 = array('data' => $data, 'last_date' => $time);
             if ($session_delay_update_on) unset($arr2['last_date']);
-            $update2 = array_diff_value($arr2, $base);
+            $update2 = $hasRow ? array_diff_value($arr2, $base) : NULL;
             self::putData($sid, $data, $time, $update2);
         }
         return TRUE;
@@ -618,7 +651,7 @@ class SessionService
     public static function start()
     {
         $conf = _SERVER('conf');         global $sid, $g_session;
-        $https = function_exists('http_is_https') ? http_is_https($conf) : (!empty(_SERVER('HTTPS')) && strtolower(_SERVER('HTTPS')) != 'off');
+        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
         ini_set('session.name', $conf['cookie_pre'] . 'sid');
         ini_set('session.use_cookies', TRUE);
         ini_set('session.use_only_cookies', TRUE);
@@ -690,22 +723,22 @@ class SessionService
      * @param int $maxlifetime 存活秒数（PHP 传入，配置源 conf['online_hold_time']）
      * @return bool 恒 TRUE
      */
-    public static function gc($maxlifetime)
+    public static function gc($maxlifetime): int
     {
         $time = _SERVER('time');
         $expiry = $time - $maxlifetime;
         $arrlist = \App\Repository\RepositoryFactory::table('session', 'sid')->find(array('last_date' => array('<' => $expiry)), array(), 1, 10000, '', array('sid', 'bigdata', 'last_date'));
-        if (!$arrlist) return TRUE;
+        if (!$arrlist) return 0;
         $expiry = $time - 21600; // 超6小时未提交丢弃上传图片和附件
         $sidarr = array();
         foreach ($arrlist as $val) {
             if ($val['last_date'] > $expiry && $val['bigdata']) continue;
             $sidarr[] = $val['sid'];
         }
-        if (empty($sidarr)) return TRUE;
+        if (empty($sidarr)) return 0;
         \App\Repository\RepositoryFactory::table('session', 'sid')->delete(array('sid' => $sidarr));
         \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(array('sid' => $sidarr));
-        return TRUE;
+        return count($sidarr);
     }
 
     /**

@@ -43,23 +43,24 @@
                                 <td><?php echo xn_h($remain);?></td>
                                 <td><?php echo xn_h(intval($value['fail'] ?? 0));?></td>
                                 <td>
+                                    <?php $rsyncToken = bull_token_get($uid, 'admin_api_rsync'); ?>
                                     <?php if ('running' === $st) { ?>
-                                    <a class="btn btn-success btn-sm" href="<?php echo url('api-rsync',array('code'=>$code,'type'=>'stop','safe_token'=>bull_token_get($uid, 'admin_api_rsync')));?>">运行中 - 点击停止</a>
+                                    <form action="<?php echo xn_h(url('api-rsync', array(), TRUE));?>" method="post" class="d-inline"><input type="hidden" name="code" value="<?php echo xn_h($code);?>"><input type="hidden" name="type" value="stop"><input type="hidden" name="safe_token" value="<?php echo xn_h($rsyncToken);?>"><button type="submit" class="btn btn-success btn-sm">运行中 - 点击停止</button></form>
                                     <?php } elseif ('pending' === $st) { ?>
                                     <span class="badge bg-warning text-dark">排队中（尚未被消费）</span>
-                                    <a class="btn btn-danger btn-sm" href="<?php echo url('api-rsync',array('code'=>$code,'type'=>'stop','safe_token'=>bull_token_get($uid, 'admin_api_rsync')));?>">取消</a>
+                                    <form action="<?php echo xn_h(url('api-rsync', array(), TRUE));?>" method="post" class="d-inline"><input type="hidden" name="code" value="<?php echo xn_h($code);?>"><input type="hidden" name="type" value="stop"><input type="hidden" name="safe_token" value="<?php echo xn_h($rsyncToken);?>"><button type="submit" class="btn btn-danger btn-sm">取消</button></form>
                                     <div class="small text-muted mt-1">长时间停留在「排队中」说明商店端 <code>rsync-task</code> worker 未运行。</div>
                                     <?php } elseif ('stopped' === $st) { ?>
-                                    <a class="btn btn-danger btn-sm" href="<?php echo url('api-rsync',array('code'=>$code,'type'=>'restart','safe_token'=>bull_token_get($uid, 'admin_api_rsync')));?>">已暂停 - 点击继续</a>
+                                    <form action="<?php echo xn_h(url('api-rsync', array(), TRUE));?>" method="post" class="d-inline"><input type="hidden" name="code" value="<?php echo xn_h($code);?>"><input type="hidden" name="type" value="restart"><input type="hidden" name="safe_token" value="<?php echo xn_h($rsyncToken);?>"><button type="submit" class="btn btn-danger btn-sm">已暂停 - 点击继续</button></form>
                                     <?php } elseif ('done' === $st) { ?>
                                     <?php /* ：已完成的任务**不能**用 start 重采——商店 rsync_submit 对
                                              已存在的 task_code 一律回「任务已存在」（与状态无关），只有
                                              rsync/restart 会清零 done_pages 重跑（API.md §6.3）。 */ ?>
                                     <span class="badge bg-success">已完成</span>
-                                    <a class="btn btn-info btn-sm" href="<?php echo url('api-rsync',array('code'=>$code,'type'=>'restart','safe_token'=>bull_token_get($uid, 'admin_api_rsync')));?>">重新采集</a>
+                                    <form action="<?php echo xn_h(url('api-rsync', array(), TRUE));?>" method="post" class="d-inline"><input type="hidden" name="code" value="<?php echo xn_h($code);?>"><input type="hidden" name="type" value="restart"><input type="hidden" name="safe_token" value="<?php echo xn_h($rsyncToken);?>"><button type="submit" class="btn btn-info btn-sm">重新采集</button></form>
                                     <?php } elseif ('error' === $st || 'timeout' === $st) { ?>
                                     <span class="badge bg-danger">异常（<?php echo xn_h($st);?>）</span>
-                                    <a class="btn btn-danger btn-sm" href="<?php echo url('api-rsync',array('code'=>$code,'type'=>'restart','safe_token'=>bull_token_get($uid, 'admin_api_rsync')));?>">重试</a>
+                                    <form action="<?php echo xn_h(url('api-rsync', array(), TRUE));?>" method="post" class="d-inline"><input type="hidden" name="code" value="<?php echo xn_h($code);?>"><input type="hidden" name="type" value="restart"><input type="hidden" name="safe_token" value="<?php echo xn_h($rsyncToken);?>"><button type="submit" class="btn btn-danger btn-sm">重试</button></form>
                                     <?php } else { ?>
                                     <span class="text-muted"><?php echo xn_h($st);?></span>
                                     <?php } ?>

@@ -31,13 +31,13 @@ class CloudOpsService
         return (string)$host;
     }
 
-    /** 当前请求站点 scheme（优先显式 REQUEST_SCHEME / X-Forwarded-Proto，退回 HTTPS/端口判定）。 */
+    /** 当前请求站点 scheme（统一复用可信代理与 force_https 规则）。 */
     private static function reportScheme(): string
     {
-        $scheme = strtolower(trim((string)_SERVER('REQUEST_SCHEME')));
-        if ('http' === $scheme || 'https' === $scheme) return $scheme;
-        $proto = strtolower(trim((string)_SERVER('HTTP_X_FORWARDED_PROTO')));
-        if ('http' === $proto || 'https' === $proto) return $proto;
+        $conf = _SERVER('conf');
+        if (function_exists('http_is_https')) {
+            return http_is_https(is_array($conf) ? $conf : null) ? 'https' : 'http';
+        }
         $https = strtolower(trim((string)_SERVER('HTTPS')));
         if ('' !== $https && 'off' !== $https && '0' !== $https) return 'https';
         return 443 === intval(_SERVER('SERVER_PORT')) ? 'https' : 'http';
@@ -503,6 +503,34 @@ class CloudOpsService
     }
 
     /**
+     * 商店插件/主题包验签：支持 X-Store-Sig-Exp 过期时间校验与 `type|name|version|sha256|expiry` 清单绑定，
+     * 未带过期头时兼容商店当前裸 sha256 签名。
+     * @return array{ok:bool,msg:string}
+     */
+    public static function verifyStorePackageSignature(string $type, string $name, string $version, string $sha256Hex, string $sigB64, int $expiry = 0): array
+    {
+        $type = strtolower(trim($type));
+        $name = trim($name);
+        $version = trim($version);
+        $sha256Hex = strtolower(trim($sha256Hex));
+        if ($expiry > 0 && $expiry < time()) {
+            return array('ok' => FALSE, 'msg' => '商店包签名已过期，已拒绝安装');
+        }
+        if (!preg_match('/^[a-f0-9]{64}$/', $sha256Hex)) {
+            return array('ok' => FALSE, 'msg' => '商店包摘要格式非法，已拒绝安装');
+        }
+        if ($type !== '' && $name !== '') {
+            $chk = self::verifyStoreSignature($type . '|' . $name . '|' . $version . '|' . $sha256Hex . '|' . $expiry, $sigB64);
+            if ($chk['ok']) return $chk;
+            if ($expiry <= 0) {
+                $chk2 = self::verifyStoreSignature($type . '|' . $name . '|' . $version . '|' . $sha256Hex, $sigB64);
+                if ($chk2['ok']) return $chk2;
+            }
+        }
+        return self::verifyStoreSignature($sha256Hex, $sigB64);
+    }
+
+    /**
      * 下载并应用云端升级包（整站覆盖，高危写路径）。链路与防线：
      * ① $url 非 http(s) 形态先试 core_decrypt 还原（兼容商店旧密文下发），仍不合法拒绝；
      * ② 主机白名单纵深 = 仅 cloud_api 主机及其子域（302 逐跳复查不变）；
@@ -775,9 +803,10 @@ class CloudOpsService
                 self::upgradeLogError('ZipArchive error: illegal path in entry ' . $entry);
                 return false;
             }
-            // 禁止升级包覆盖运行时配置数据目录 data/ 下的敏感配置文件
+            // 禁止升级包覆盖运行时配置数据目录 data/、遗留 core/config/ 及安装锁文件
             $lowerNorm = strtolower($norm);
-            if (preg_match('#^data/(?:config|database|domain|throttle)\.php$#', $lowerNorm)) {
+            if (preg_match('#^(?:data|core/config)/(?:config|database|domain|throttle)\.php$#', $lowerNorm)
+                || preg_match('#^(?:data/|core/)?install\.lock$#', $lowerNorm)) {
                 self::upgradeLogError('ZipArchive error: runtime config overwrite blocked: ' . $entry);
                 return false;
             }

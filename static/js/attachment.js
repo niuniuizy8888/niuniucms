@@ -202,7 +202,7 @@ document.addEventListener('DOMContentLoaded', function () {
   }
   const j=await request(op,{id,item_id:itemId||0});transportStopped=false;authStopped=false;showJob(j);schedule(100);await refresh();
  }
- ['pause','resume','stop','retry'].forEach(op=>$(op+'Job').onclick=()=>busy($(op+'Job'),async()=>{if(op==='stop'&&!confirm('停止后将保留已处理结果；未处理图片保持原样。确定停止？'))return;await controlJob(op);}));
+ ['pause','resume','stop','retry'].forEach(op=>$(op+'Job').onclick=()=>busy($(op+'Job'),async()=>{if(op==='stop'){const ok=window.nnConfirm?await window.nnConfirm({title:'停止附件迁移任务？',message:'停止后将保留已处理结果；未处理图片保持原样。确定停止？',tone:'warning',confirmText:'停止任务'}):window.confirm('停止后将保留已处理结果；未处理图片保持原样。确定停止？');if(!ok)return;}await controlJob(op);}));
  $('progressDetails').onclick=e=>{const b=e.target.closest('[data-retry-item]');if(b)busy(b,()=>controlJob('retry',Number(b.dataset.retryItem)));};
  $('taskList').onclick=e=>{const b=e.target.closest('[data-job]');if(!b)return;requestedJobId=Number(b.dataset.job);busy(b,async()=>{const j=await request('status',{id:b.dataset.job});showJob(j);modal.show();schedule(100);});};
  modalElement.addEventListener('shown.bs.modal',()=>{visible=true;schedule(100);startWatch();clearInterval(elapsedTimer);elapsedTimer=setInterval(renderElapsed,1000);});

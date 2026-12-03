@@ -90,7 +90,7 @@ server {
     # install.php / bootstrap.php 等仅允许经编译管线（_include）或后台入口执行；作者漏写 `<?php exit;` 头的
     # hook 文件此前可被 URL 直接触发。插件静态资源（icon.png 等）不受影响。
     # 必须位于 PHP-FPM location 之前（正则 location 先到先得）。
-    location ~* ^/plugins/.+\.(php\d*|phtml|phar|pht|phps)$ {
+    location ~* ^/(template|plugins)/.+\.(php\d*|phtml|phar|pht|phps)$ {
         deny all;
     }
     # 【复核批次 R29 实测缺口】插件「服务端模板源」保护：plugins/<插件>/template/*.html 只经服务端
@@ -100,14 +100,16 @@ server {
     location ~* ^/plugins/[^/]+/template/ {
         deny all;
     }
-    # 上传目录禁止执行 PHP、禁止点文件与备份下载，并保留 SVG script-src 'none' CSP 防存储型 XSS
+    # 上传目录禁止执行 PHP、禁止点文件与危险归档/页面下载，并启用 SVG 沙箱 CSP 防存储型 XSS
     location ^~ /upload/ {
         autoindex off;
         location ~ /\. { deny all; }
-        location ~* \.(php\d*|phtml|phar|pht|phps|bak|sql|log|env|sh|py|pl|cgi)$ { deny all; }
+        location ~* \.(php\d*|phtml|phar|pht|phps|html?|xhtml|shtml|json|zip|tar|gz|tgz|rar|7z|bak|sql|log|env|sh|py|pl|cgi)$ { deny all; }
         location ~* \.svgz?$ {
             add_header X-Content-Type-Options nosniff always;
-            add_header Content-Security-Policy "script-src 'none'" always;
+            add_header X-Frame-Options SAMEORIGIN always;
+            add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+            add_header Content-Security-Policy "default-src 'none'; sandbox" always;
         }
     }
     # 【2026-08-29】隐藏文件/目录一律 404（.git .svn .ht* .env .user.ini 等）
@@ -166,18 +168,20 @@ server {
     }
 
     # ---------- SVG 直出安全（M4 加固 2026-08-10）----------
-    # SVG 直出可执行内嵌 <script>（存储型 XSS 面）；img 引用不受 CSP 影响
+    # SVG/SVGZ 直出可执行内嵌 <script>（存储型 XSS 面）；img 引用不受 CSP 影响
     # 注意：必须声明在下方静态 location 之前（正则 location 按声明顺序匹配）
-    location ~* \.svg$ {
+    location ~* \.svgz?$ {
         expires 7d;
         access_log off;
         add_header Cache-Control "public, max-age=604800";
         add_header X-Content-Type-Options nosniff always;
-        add_header Content-Security-Policy "script-src 'none'" always;
+        add_header X-Frame-Options SAMEORIGIN always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Content-Security-Policy "default-src 'none'; sandbox" always;
     }
 
     # ---------- 静态资源直接由 Nginx 服务并缓存 ----------
-    location ~* \.(jpg|jpeg|png|gif|webp|ico|svg|css|js|woff|woff2|ttf|eot)$ {
+    location ~* \.(jpg|jpeg|png|gif|webp|ico|css|js|woff|woff2|ttf|eot)$ {
         expires 7d;
         access_log off;
         add_header Cache-Control "public, max-age=604800";
@@ -213,8 +217,9 @@ server {
 #   ⇒ upstream 匿名 GET 仍带 Set-Cookie（会话启动）⇒ nginx 存储判定在 hide 之前 ⇒ 恒拒存
 #   ⇒ L0 从未生效（缓存目录 0 文件、恒 MISS），1357 rps 实际全靠 PHP 层 page_cache+APCu。
 #   ① fastcgi_ignore_headers 必须包含 Set-Cookie（解锁存储）；
-#   ② 必须同步排除内嵌会话令牌的页面（user/member 路由）：登录页的 safe_token 绑定会话，
-#      缓存 30s 内跨会话提交=登录恒「非法操作」。
+#   ② 必须同步排除内嵌会话令牌或动态个性化面（user/member/danmu/search/forum 路由），同时覆盖
+#      动态短查询（/?user-login.html、/index.php?0=user）与伪静态路由（/user-login.html、/user/login）：
+#      登录页的 safe_token 绑定会话，缓存 30s 内跨会话提交=登录恒「非法操作」。
 #   ③ HEAD 必须移出可缓存集（2026-09-05 部署轮实测修正）：本 nginx（宝塔/openresty）上
 #      location 内 fastcgi_cache_methods GET; 拦不住 HEAD 存储——HEAD 以 MISS 存 0 字节条目、
 #      后续同 URI GET 命中空白页 30s（投毒实测复现）。有效修复=isget map 去掉 HEAD 0，
@@ -226,8 +231,12 @@ server {
 # fastcgi_cache_path <nginx 缓存目录>/nncms levels=1:2 keys_zone=nncmsfront:64m max_size=1500m inactive=30m use_temp_path=off;
 # map $http_cookie $nncms_hascookie { default 1; "" 0; }
 # map $request_method $nncms_isget { GET 0; default 1; }   # ③ HEAD 不写 0——HEAD 分流 418 回源（2026-09-05 实测修正）
-# 【成对修复②】令牌页面路由排除：user/member 的 GET 也动态回源
-# map $request_uri $nncms_nocache_uri { default 0; "~*^/index\.php\?.*0=(user|member)" 1; }
+# 【成对修复②】令牌与动态路由排除：覆盖动态查询串与伪静态全档位
+# map $request_uri $nncms_nocache_uri {
+#     default 0;
+#     "~*^/(?:index\.php)?\?(?:[^&]*&)*(?:0=)?(?:user|member|danmu|search|forum)(?:[-&=/_.]|$)" 1;
+#     "~*^/(?:user|member|danmu|search|forum)(?:[-/.]|$)" 1;
+# }
 # map "$nncms_hascookie$nncms_isget$nncms_nocache_uri" $nncms_skipcache { default 1; "000" 0; }
 
 # server 内（替代原 index.php location）：
@@ -296,10 +305,13 @@ server {
 #               勿整份 include 本文件）。php 直访与 pathinfo 封禁属红线 §7 三层防线之一，必须生效。
 # （以下两条规则已内置到上方主 server {} 块中；复制给其它 vhost 时取消注释并放进 server {} 内）
 # location ~* ^/(template|plugins|runtime)/.*\.php(/|$) { deny all; }
+# location ~* ^/(template|plugins)/.+\.(php\d*|phtml|phar|pht|phps)$ { deny all; }
 # location ~* \.php/.+ { deny all; }   # 任何 pathinfo 形态一律拒（本站零 PATH_INFO 用法）
-# location ~* \.svg$ {
+# location ~* \.svgz?$ {
 #     add_header X-Content-Type-Options nosniff always;
-#     add_header Content-Security-Policy "script-src 'none'" always;
+#     add_header X-Frame-Options SAMEORIGIN always;
+#     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+#     add_header Content-Security-Policy "default-src 'none'; sandbox" always;
 # }
 #
 # 二、状态端点（部署项 e）：allow 127.0.0.1; 后必须跟 deny all;（access 模块无匹配默认放行）。

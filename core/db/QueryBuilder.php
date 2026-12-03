@@ -128,9 +128,12 @@ class QueryBuilder
      */
     public function select(array $columns = ['*'])
     {
-        // 宽松安全校验：允许函数/别名（COUNT(*) AS total），拒绝反引号/分号/引号/注释等危险字符
+        // 宽松安全校验：允许函数/别名（COUNT(*) AS total），拒绝反引号/分号/引号/注释及子查询危险关键字
         foreach ($columns as $col) {
-            if (!is_string($col) || !preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $col) || preg_match('~(--|/\*|#|;)~', $col)) {
+            if (!is_string($col) || !preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $col)
+                || preg_match('~(--|/\*|#|;)~', $col)
+                || substr_count($col, '(') !== substr_count($col, ')')
+                || preg_match('/\b(?:SELECT|FROM|WHERE|UNION|JOIN|INTO|SLEEP|BENCHMARK|INFORMATION_SCHEMA|PG_SLEEP)\b/i', $col)) {
                 throw new \InvalidArgumentException("Invalid select column: " . (is_string($col) ? $col : gettype($col)));
             }
         }
@@ -353,41 +356,58 @@ class QueryBuilder
         }
         $updates = $cleanUpdates;
         if (empty($updates)) return 0;
-        $fields = array();        // real => CASE 片段（按首次出现顺序）
-        $fieldParams = array();   // real => 该字段自己的 (WHEN 值, THEN 值) 参数序列
-        foreach ($updates as $_cond => $_arr) {
-            if (!is_array($_arr)) continue;
-            foreach ($_arr as $field => $val) {
-                $op = substr($field, -1);
-                $real = ($op == '+' || $op == '-') ? substr($field, 0, -1) : $field;
-                // 先剥离 +/- 后缀再做列名校验（原 db_big_update 语义）
-                if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $real)) continue;
-                $then = ($op == '+') ? $this->qi($real) . " + ? " : (($op == '-') ? $this->qi($real) . " - ? " : "? "); // '-' 后缀此前误用加法（审计修复）
-                $fields[$real] = isset($fields[$real]) ? $fields[$real] : $this->qi($real) . " = CASE " . $this->qi($condKey) . " ";
-                $fields[$real] .= "WHEN ? THEN $then";
-                $fieldParams[$real][] = intval($_cond);
-                $fieldParams[$real][] = $val;   // +/-/直接赋值三路参数绑定完全相同（C10 死分支已合并）
+
+        // 按占位符预算分块（单块上限 500 行），防超大批次触碰 65535 预编译占位符上限
+        $totalAffected = 0;
+        foreach (array_chunk($updates, 500, true) as $chunk) {
+            $fields = array();        // real => CASE 片段（按首次出现顺序）
+            $fieldParams = array();   // real => 该字段自己的 (WHEN 值, THEN 值) 参数序列
+            foreach ($chunk as $_cond => $_arr) {
+                if (!is_array($_arr)) continue;
+                foreach ($_arr as $field => $val) {
+                    $op = substr($field, -1);
+                    $isDelta = ($op == '+' || $op == '-');
+                    $real = $isDelta ? substr($field, 0, -1) : $field;
+                    // 先剥离 +/- 后缀再做列名校验（原 db_big_update 语义）
+                    if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $real)) continue;
+                    if ($isDelta) {
+                        if (is_int($val) || is_float($val)) {
+                            $bindVal = $val;
+                        } elseif (is_string($val) && is_numeric(trim($val))) {
+                            $trimmedVal = trim($val);
+                            $bindVal = str_contains($trimmedVal, '.') ? (float)$trimmedVal : (int)$trimmedVal;
+                        } else {
+                            xn_log('bulkUpdate: non-numeric delta skipped for ' . $field, 'db_error');
+                            continue;
+                        }
+                    } else {
+                        $bindVal = $val;
+                    }
+                    $then = ($op == '+') ? $this->qi($real) . " + ? " : (($op == '-') ? $this->qi($real) . " - ? " : "? ");
+                    $fields[$real] = isset($fields[$real]) ? $fields[$real] : $this->qi($real) . " = CASE " . $this->qi($condKey) . " ";
+                    $fields[$real] .= "WHEN ? THEN $then";
+                    $fieldParams[$real][] = intval($_cond);
+                    $fieldParams[$real][] = $bindVal;
+                }
+            }
+            if (empty($fields)) continue;
+            $sql = "UPDATE " . $this->qTable($this->table) . " SET ";
+            $sets = array();
+            $params = array();
+            foreach ($fields as $real => $caseSql) {
+                $sets[] = $caseSql . ' ELSE ' . $this->qi($real) . ' END';
+                foreach ($fieldParams[$real] as $p) $params[] = $p;
+            }
+            $sql .= implode(', ', $sets);
+            $ids = array_map('intval', array_keys($chunk));
+            $sql .= " WHERE " . $this->qi($condKey) . " IN (" . implode(',', array_fill(0, count($ids), '?')) . ")";
+            $params = array_merge($params, $ids);
+            $stmt = $this->db->prepare_execute($sql, $params);
+            if ($stmt) {
+                $totalAffected += $stmt->rowCount();
             }
         }
-        if (empty($fields)) return 0;
-        $sql = "UPDATE " . $this->qTable($this->table) . " SET ";
-        $sets = array();
-        $params = array();
-        foreach ($fields as $real => $caseSql) {
-            // ⚠ 必须带 ELSE 保原值（复核修正）：CASE 无 ELSE 时，**未在该字段 WHEN 列表里的主键行
-            //   会落到 NULL**。混字段批量更新（如 id=1 只改 views、id=2 只改 name）会把另一侧的
-            //   列整列写成 NULL（实测复现）。加 `ELSE <本列>` 后：该行没被显式赋值 ⇒ 保持原值，
-            //   语义与「只更新给定的 列/行 组合」一致；WHERE IN 仍限定更新范围。
-            $sets[] = $caseSql . ' ELSE ' . $this->qi($real) . ' END';
-            foreach ($fieldParams[$real] as $p) $params[] = $p;   // 与 SET 的字段分组顺序严格对齐
-        }
-        $sql .= implode(', ', $sets);
-        // 原 db_big_update 语义：以 cond 主键值列表限定更新范围，防止无匹配行被 CASE 置 NULL
-        $ids = array_map('intval', array_keys($updates));
-        $sql .= " WHERE " . $this->qi($condKey) . " IN (" . implode(',', array_fill(0, count($ids), '?')) . ")";
-        $params = array_merge($params, $ids);
-        $stmt = $this->db->prepare_execute($sql, $params);
-        return $stmt ? $stmt->rowCount() : 0;
+        return $totalAffected;
     }
 
     /**
@@ -584,7 +604,12 @@ class QueryBuilder
         $stmt = $this->db->prepare_execute($sql, array_values($data));
         if (!$stmt) return false;
         $pdo = $this->db->wlink;
-        return $pdo ? (int)$pdo->lastInsertId() : 0;
+        if (!$pdo) return 0;
+        try {
+            return (int)$pdo->lastInsertId();
+        } catch (\Throwable $e) {
+            return 0;
+        }
     }
 
     /**
@@ -637,7 +662,12 @@ class QueryBuilder
         $stmt = $this->db->prepare_execute($sql, array_values($data));
         if (!$stmt) return false;
         $pdo = $this->db->wlink;
-        return $pdo ? (int)$pdo->lastInsertId() : 0;
+        if (!$pdo) return 0;
+        try {
+            return (int)$pdo->lastInsertId();
+        } catch (\Throwable $e) {
+            return 0;
+        }
     }
 
     /**
@@ -669,11 +699,12 @@ class QueryBuilder
             }
             if (is_string($col) && (substr($col, -1) === '+' || substr($col, -1) === '-')) {
                 $op = substr($col, -1);
-                // ⚠ 参数化（审查修复）：旧实现 intval($val) 直拼 SQL——无注入面（intval 强转），
-                //   但数组值会静默变成 0/1、非数字串被截断成错误增量，且与同文件 bulkUpdate
-                //   的「? 占位」口径不一致。现同口径绑定：增量 intval 后走参数，语义与旧一致。
                 $sets[] = $this->qi($real) . " = " . $this->qi($real) . " $op ?";
-                $params[] = intval($val);
+                if (is_float($val) || (is_string($val) && is_numeric(trim($val)) && str_contains($val, '.'))) {
+                    $params[] = (float)$val;
+                } else {
+                    $params[] = intval($val);
+                }
                 continue;
             }
             $sets[] = $this->qi($col) . " = ?";
@@ -766,10 +797,7 @@ class QueryBuilder
     }
 
     /**
-     * 执行 COUNT(*) 聚合（临时把 SELECT 列换成 COUNT(*) AS n、取完再还原，不影响后续链式取数据列）。
-     * 带 retryCount+1 次尝试（100µs 递增退避；但 retryCount 无外部写入路径，当前恒为 0 ⇒ 实为单次）；
-     * **查询失败返回 0**（无法区分「空表」与「库错」，
-     * 调用方若需感知失败应另用 get()）。深分页仍是 LIMIT offset 口径（技术债 #12）。
+     * 执行 COUNT(*) 聚合：含 GROUP BY / HAVING 时外包派生子查询统计真实组数。
      * @return int 匹配行数（失败/空均为 0）
      */
     public function count(): int
@@ -778,17 +806,22 @@ class QueryBuilder
         $limit = $this->limit;
         $offset = $this->offset;
         $orderBy = $this->orderBy;
+        $forUpd = $this->forUpdate;
+        $hasGroup = !empty($this->groupBy) || $this->having !== null;
         try {
-            $this->columns = ['COUNT(*) AS n'];
+            $this->columns = $hasGroup ? ['1 AS _g'] : ['COUNT(*) AS n'];
             $this->limit = null;
             $this->offset = null;
             $this->orderBy = [];
-            $sql = $this->toSql();
+            $this->forUpdate = false;
+            $inner = $this->toSql();
+            $sql = $hasGroup ? ("SELECT COUNT(*) AS n FROM ({$inner}) AS _qb_cnt") : $inner;
         } finally {
             $this->columns = $cols;
             $this->limit = $limit;
             $this->offset = $offset;
             $this->orderBy = $orderBy;
+            $this->forUpdate = $forUpd;
         }
         $params = $this->params;
         $attempts = max(1, $this->retryCount + 1);
@@ -801,20 +834,7 @@ class QueryBuilder
     }
 
     /**
-     * 取**最近一次 toSql()/updateSql() 生成**的绑定参数数组（与 SQL 中 ? 一一对应）。
-     * ⚠ 必须先调 toSql()/updateSql() 再取——单独调用本方法拿到的是上次构建的残留或空数组。
-     * @return array 按占位符顺序排列的参数值（供 prepare_execute 使用）
-     */
-    /**
-     * 事务（任务5 补强：改走驱动事务 API 委托）。
-     * 旧实现裸抓 $db->wlink 手动 BEGIN/COMMIT/ROLLBACK——驱动不知情，读写分离开启时
-     * 事务内 SELECT 会被 routeLink 路由到从库（看到事务前快照，读不到自己未提交的写）。
-     * 现经 beginTransaction/commit/rollBack 委托，routeLink 感知 txDepth 恒走写连接。
-     * 重试语义：回调抛异常 → 回滚 → 重试；commit 失败不重试（防回调副作用重复执行）。
-     * ⚠ **回调内禁止执行 DDL**（收尾轮补记）：MySQL 遇 DDL 会隐式提交当前事务，此后再 commit()
-     *   会因 `!inTransaction()` 返回 false ⇒ 本方法把「其实已落库」报成失败（保守方向，宁可误报失败
-     *   也不谎报成功）。PdoDriver::commit() 已按上述两种成因分别写 `db_error` 日志（txRollbackPending /
-     *   inTransaction=false），接线前先确认回调里没有 CREATE/ALTER/DROP/TRUNCATE。
+     * 事务（经驱动事务 API 委托；仅在本方法内临时开启 PdoDriver 严格异常重抛，保持外部 false 契约不变）。
      * @return mixed
      */
     public static function transaction(callable $callback, int $retries = 0)
@@ -823,16 +843,15 @@ class QueryBuilder
         if (!$db) return false;
         if (!method_exists($db, 'beginTransaction')) return false;
 
+        $hasStrictToggle = method_exists($db, 'setStrictTxException');
+        $prevStrict = ($hasStrictToggle && method_exists($db, 'isStrictTxException')) ? (bool)$db->isStrictTxException() : false;
+
         for ($attempt = 0; $attempt <= $retries; $attempt++) {
             if (!$db->beginTransaction()) return false;
+            if ($hasStrictToggle) $db->setStrictTxException(true);
             try {
                 $qb = new QueryBuilder($db, '');
                 $result = $callback($qb);
-                // ⚠ commit 失败必须如实上报（审查修复）：PdoDriver::commit() 返回 false 时事务
-                // 未落库（其内部已按 txRollbackPending 标记/提交异常两条路径回滚）。旧实现
-                // 无视返回值直接 return $result，会把「已回滚的写入」当成功返回，调用方
-                // 据此 bump 页缓存并上报成功。不重试：
-                // 回调副作用可能已发生，重复执行风险大于收益（docblock 口径一致）。
                 if (!$db->commit()) {
                     function_exists('xn_log') && xn_log('Transaction commit failed (rolled back), giving up', 'db_error');
                     return false;
@@ -845,6 +864,8 @@ class QueryBuilder
                     return false;
                 }
                 usleep(100 * ($attempt + 1));
+            } finally {
+                if ($hasStrictToggle) $db->setStrictTxException($prevStrict);
             }
         }
         return false;

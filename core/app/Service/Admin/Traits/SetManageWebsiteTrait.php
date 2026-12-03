@@ -23,6 +23,9 @@ trait SetManageWebsiteTrait
         $setting = array_value($config, 'setting');
         $tplModeArr = array('0' => lang('mode_0'), '1' => lang('mode_1'), '2' => lang('mode_2'));
 
+        $rawTrusted = $conf['cdn_trusted_ips'] ?? array();
+        $trustedText = is_array($rawTrusted) ? implode(', ', $rawTrusted) : (string)$rawTrusted;
+
         return array(
             'header' => array(
                 'title' => lang('set_web'),
@@ -40,6 +43,8 @@ trait SetManageWebsiteTrait
                 'tagsize' => form_text('tagsize', $conf['tagsize']),
                 'tag_num' => form_text('tag_num', $conf['tag_num'] ?? 5),
                 'cdn_on' => form_radio('cdn_on', array('1' => '开', '0' => '关'), array_value($conf, 'cdn_on', 0)),
+                'admin_bind_ip' => form_radio('admin_bind_ip', array('0' => '关闭（推荐）', '1' => '同网段', '2' => '严格单IP'), intval(array_value($conf, 'admin_bind_ip', 0))),
+                'cdn_trusted_ips' => form_text('cdn_trusted_ips', $trustedText, '', '留空默认内置 Cloudflare 官方网段与本机反代；自定义可填 IP 或 CIDR（逗号分隔）'),
                 'api_on' => form_radio('api_on', array('1' => '开', '0' => '关'), array_value($conf, 'api_on', 0)),
                 'search_on' => form_radio('search_on', array('1' => '开', '0' => '关'), array_value($conf, 'search_on', 1)),
                 'sitemap_tag' => form_radio('sitemap_tag', array('1' => '开', '0' => '关'), array_value($conf, 'sitemap_tag', 0)),
@@ -127,6 +132,38 @@ trait SetManageWebsiteTrait
             'tpl_mode' => admin_param_int('tpl_mode', 0, 0, 2),
             'website_mode' => admin_param_int('website_mode', 0, 0, 1),
         );
+        if (isset($_POST['admin_bind_ip'])) {
+            $payload['admin_bind_ip'] = admin_param_int('admin_bind_ip', 0, 0, 2);
+        }
+        if (isset($_POST['cdn_trusted_ips'])) {
+            $rawCdnIps = trim(admin_param_text('cdn_trusted_ips', '', 4000));
+            $parsedIps = array();
+            if ($rawCdnIps !== '') {
+                foreach (preg_split('/[\s,;，；]+/u', $rawCdnIps, -1, PREG_SPLIT_NO_EMPTY) as $item) {
+                    $item = trim($item);
+                    if ($item === '') continue;
+                    $lk = strtolower($item);
+                    if ($lk === 'cloudflare' || $lk === 'loopback') {
+                        $parsedIps[] = $lk;
+                        continue;
+                    }
+                    if (str_contains($item, '/')) {
+                        list($net, $bitsRaw) = explode('/', $item, 2);
+                        $bin = @inet_pton(trim($net));
+                        if ($bin === false || !ctype_digit(trim($bitsRaw)) || intval($bitsRaw) > strlen($bin) * 8) {
+                            return array('code' => -1, 'message' => 'CDN 受信回源网段格式无效：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                        }
+                        $parsedIps[] = trim($net) . '/' . intval($bitsRaw);
+                    } else {
+                        if (false === filter_var($item, FILTER_VALIDATE_IP)) {
+                            return array('code' => -1, 'message' => 'CDN 受信回源 IP 格式无效：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                        }
+                        $parsedIps[] = $item;
+                    }
+                }
+            }
+            $payload['cdn_trusted_ips'] = array_values(array_unique($parsedIps));
+        }
         // 兼容旧表单：未提交规则时保留原值；自定义条件全不选表示只按片名。
         if (isset($_POST['collection_match_mode'])) {
             // 原始类型交给严格白名单校验，防止参数强转把无效数组或字符串变成有效规则。

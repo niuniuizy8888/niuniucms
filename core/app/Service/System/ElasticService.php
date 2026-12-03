@@ -68,7 +68,7 @@ class ElasticService
         if (!function_exists('curl_init') || !function_exists('outbound_url_safe')) return false;
         $pinned = NULL;
         if (!outbound_url_safe($url, TRUE, $pinned)) {
-            xn_log('ES request blocked by outbound gate: ' . $url, 'es_error');
+            xn_log('ES request blocked by outbound gate: ' . LoggerService::redactUrl($url), 'es_error');
             return false;
         }
         $ch = curl_init();

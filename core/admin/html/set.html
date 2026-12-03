@@ -78,7 +78,7 @@
                         <p class="text-muted small mt-3 mb-0">保存后用于后续采集，不自动整理历史重复视频。若已有多条符合自定义条件，更新 ID 最小的一条，其他记录保留。匹配后仍按来源保留和更新播放地址，不会仅因都叫 HD 而相互覆盖。</p>
                     </section>
 
-                    <h6 class="fw-semibold mb-3" style="font-size:11px;color:var(--nn-text-muted);text-transform:uppercase;letter-spacing:.08em;">功能开关</h6>
+                    <h6 class="fw-semibold mb-3" style="font-size:11px;color:var(--nn-text-muted);text-transform:uppercase;letter-spacing:.08em;">功能与安全开关</h6>
                     <div class="row g-3 mb-4">
                         <div class="col-md-2">
                             <label class="form-label">开启CDN</label>
@@ -91,6 +91,16 @@
                         <div class="col-md-2">
                             <label class="form-label">搜索开关</label>
                             <?php echo $input['search_on'];?>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">后台绑定 IP</label>
+                            <?php echo $input['admin_bind_ip'];?>
+                            <small class="text-muted d-block mt-1">使用 Cloudflare / CDN 或移动双栈网络时建议选择「关闭（推荐）」，避免回源节点或 IPv4/IPv6 切换导致管理令牌频繁失效。</small>
+                        </div>
+                        <div class="col-md-12">
+                            <label class="form-label">CDN 受信回源 IP / 网段</label>
+                            <?php echo $input['cdn_trusted_ips'];?>
+                            <small class="text-muted d-block mt-1">系统已默认内置 Cloudflare 官方 IPv4/IPv6 回源网段与本机反代（<code>127.0.0.1</code> / <code>::1</code>）自动识别；接入其他 CDN 时请开启上方「开启CDN」并在此填写回源 IP 或 CIDR 网段（逗号分隔）。</small>
                         </div>
                     </div>
 

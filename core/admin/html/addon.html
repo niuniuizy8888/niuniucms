@@ -49,7 +49,7 @@
                         array_map(function ($f) { return '已变动: ' . $f; }, $owChanged),
                         array_map(function ($f) { return '已消失: ' . $f; }, $owMissing)
                     )), ENT_QUOTES, 'UTF-8');
-                    $owBadge = ' <span class="badge bg-danger" title="' . $owDetail . '" data-toggle="tooltip">覆盖文件已过时(' . count($owChanged) . '/' . count($owMissing) . ')</span>';
+                    $owBadge = ' <span class="badge bg-danger" title="' . $owDetail . '" data-bs-toggle="tooltip">覆盖文件已过时(' . count($owChanged) . '/' . count($owMissing) . ')</span>';
                 } elseif ($owTotal > 0) {
                     $owBadge = ' <span class="badge bg-light text-dark border" title="覆盖 ' . $owTotal . ' 个核心文件，基线一致">覆盖' . $owTotal . '文件</span>';
                 }
@@ -89,37 +89,37 @@
                     <td><?php echo $statusBadge . $owBadge; ?></td>
                     <td>
                         <?php if (!$rinstalled) { ?>
-                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline" onsubmit="return confirm('确认安装该插件？安装会执行其 install.php 并立即使插件代码生效。');">
+                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-reload="1" data-confirm-title="安装插件" data-confirm-tone="primary" data-confirm-btn="确认安装" data-confirm="确认安装该插件？安装会执行其 install.php 并立即使插件代码生效。">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="dir" value="<?php echo $rdir; ?>">
                             <input type="hidden" name="op" value="install">
-                            <button type="submit" class="btn btn-sm btn-outline-primary">安装</button>
+                            <button type="submit" class="btn btn-sm btn-outline-primary" data-loading-text="安装中...">安装</button>
                         </form>
                         <?php } else { ?>
-                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline">
+                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-reload="1">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="dir" value="<?php echo $rdir; ?>">
                             <?php if ($renabled) { ?>
                                 <input type="hidden" name="op" value="disable">
-                                <button type="submit" class="btn btn-sm btn-outline-warning">停用</button>
+                                <button type="submit" class="btn btn-sm btn-outline-warning" data-loading-text="停用中...">停用</button>
                             <?php } else { ?>
                                 <input type="hidden" name="op" value="enable">
-                                <button type="submit" class="btn btn-sm btn-outline-success">启用</button>
+                                <button type="submit" class="btn btn-sm btn-outline-success" data-loading-text="启用中...">启用</button>
                             <?php } ?>
                         </form>
-                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline" onsubmit="return confirm('确认卸载该插件？卸载会执行其 uninstall.php。');">
+                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-reload="1" data-confirm-title="卸载插件" data-confirm-tone="danger" data-confirm-btn="确认卸载" data-confirm="确认卸载该插件？卸载会执行其 uninstall.php。">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="dir" value="<?php echo $rdir; ?>">
                             <input type="hidden" name="op" value="uninstall">
-                            <button type="submit" class="btn btn-sm btn-outline-danger">卸载</button>
+                            <button type="submit" class="btn btn-sm btn-outline-danger" data-loading-text="卸载中...">卸载</button>
                         </form>
                         <?php } ?>
                         <?php if (!empty($row['have_upgrade'])) { ?>
-                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline" onsubmit="return confirm('确认从商店更新该插件？更新会替换文件并执行完整校验（保留启停状态）。');">
+                        <form action="<?php echo url('addon-toggle', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-reload="1" data-confirm-title="更新插件" data-confirm-tone="primary" data-confirm-btn="确认更新" data-confirm="确认从商店更新该插件？更新会替换文件并执行完整校验（保留启停状态）。">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="dir" value="<?php echo $rdir; ?>">
                             <input type="hidden" name="op" value="update">
-                            <button type="submit" class="btn btn-sm btn-primary">更新到 <?php echo htmlspecialchars((string)($row['store_version'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></button>
+                            <button type="submit" class="btn btn-sm btn-primary" data-loading-text="更新中...">更新到 <?php echo htmlspecialchars((string)($row['store_version'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></button>
                         </form>
                         <?php } ?>
                         <?php if (!empty($row['setting_url'])) { ?>
@@ -138,7 +138,7 @@
         <h2 class="card-title">上传安装插件</h2>
     </div>
     <div class="card-body">
-        <form action="<?php echo url('addon-upload', array(), TRUE); ?>" method="post" enctype="multipart/form-data" onsubmit="return confirm('确认上传安装该插件包？安装会执行包内代码的完整性校验，但启用后插件代码即生效。');">
+        <form action="<?php echo url('addon-upload', array(), TRUE); ?>" method="post" enctype="multipart/form-data" class="ajaxform" data-reload="1" data-confirm-title="上传安装插件包" data-confirm-tone="warning" data-confirm-btn="上传并安装" data-confirm="确认上传安装该插件包？安装会执行包内代码的完整性校验，启用后插件代码即生效。">
             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
             <div class="form-group row align-items-center">
                 <div class="col-auto"><input type="file" name="file" accept=".zip" class="form-control-file" required></div>
@@ -146,7 +146,7 @@
                     <input type="checkbox" class="form-check-input" id="addon-replace" name="replace" value="1">
                     <label class="form-check-label" for="addon-replace">目录已存在时强制替换（旧目录备份到 runtime/backup/）</label>
                 </div>
-                <div class="col-auto"><button type="submit" class="btn btn-sm btn-primary">上传安装</button></div>
+                <div class="col-auto"><button type="submit" class="btn btn-sm btn-primary" data-loading-text="上传校验中...">上传安装</button></div>
             </div>
             <p class="text-muted mb-0 small">包结构要求：zip 内为单一插件目录（含 conf.json）。上传成功后插件为"未安装"状态，需在列表中依次"安装→启用"。禁止上传包含软链/点文件/可执行脚本的包。</p>
         </form>

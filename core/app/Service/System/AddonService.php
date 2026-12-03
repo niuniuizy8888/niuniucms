@@ -467,14 +467,9 @@ class AddonService
                 xn_log('html compress read-back empty, using uncompressed ' . $tmpfile, 'addon_compile_error');
                 $s = $orig;
             }
-            if (1 == $conf['compress']) {
-                // 禁止将 \t 删成空串，防止 <\t?php 在压缩阶段重组为 PHP 开标签
-                $s = str_replace("\t", ' ', $s);
-                $compressed = preg_replace(array("#> *([^ ]*) *<#", "#<!--(?!\{hook\b)[\s\S]*?-->#", '#>\s+<#', "#>\s+\r\n#"), array(">\\1<", ' ', '><', '>'), $s);
-                if ($compressed !== null && '' !== trim($compressed)) $s = $compressed;
-            } elseif (2 == $conf['compress']) {
-                $compressed = preg_replace(array("#> *([^ ]*) *<#", "#[\s]+#", "#<!--(?!\{hook\b)[\s\S]*?-->#", '#>\s+<#'), array(">\\1<", ' ', ' ', '><'), $s);
-                if ($compressed !== null && '' !== trim($compressed)) $s = $compressed;
+            $compressed = \App\Service\System\LexicalSafetyService::compressInlineHtml($s, (int)$conf['compress']);
+            if ($compressed !== '' && '' !== trim($compressed)) {
+                $s = $compressed;
             }
         }
         return $s;
@@ -518,6 +513,7 @@ class AddonService
             return ' ';
         }
         $r = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $r);
+        $r = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $r);
         try {
             $incFindings = \App\Service\System\TemplateService::legacyRegexFindings($r);
             if (empty($incFindings)) {
@@ -1727,7 +1723,14 @@ class AddonService
         // 优先用 X-Store-Sig 头（绑定交付字节），回退商店元数据 sig 字段；校验覆盖已下载字节 sha256。
         $sigB64 = (string)($dl['store_sig'] ?? '');
         if ('' === $sigB64 && isset($entry['sig'])) $sigB64 = (string)$entry['sig'];
-        $sigChk = \App\Service\System\CloudOpsService::verifyStoreSignature((string)$dl['sha256'], $sigB64);
+        $sigChk = \App\Service\System\CloudOpsService::verifyStorePackageSignature(
+            'plugin',
+            (string)$dir,
+            (string)($entry['version'] ?? ''),
+            (string)$dl['sha256'],
+            $sigB64,
+            intval($dl['store_sig_exp'] ?? 0)
+        );
         if (!$sigChk['ok']) {
             if (is_file($tmp)) @unlink($tmp);
             return self::fail('插件包验签失败：' . $sigChk['msg']);

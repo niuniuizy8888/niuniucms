@@ -13,10 +13,6 @@ class ApiArtService
      */
     public static function set(string $code, string $api, string $name): array
     {
-        $conf = _SERVER('conf');
-
-        // 上线前审计修复（H-A1）：code 字符集白名单（与 ApiSourceService::set 同口径；
-        // 缓存键前缀 api_cls_ 已在读侧隔离，此为写入侧纵深）。
         if ('' === $code || !preg_match('#^[A-Za-z0-9_.-]{1,32}$#', $code)) {
             return ['success' => false, 'msg' => '采集源编码仅允许字母/数字/下划线/点/短横线（1-32 位）'];
         }
@@ -24,16 +20,21 @@ class ApiArtService
             return ['success' => false, 'msg' => '采集源地址必须为 http/https 协议'];
         }
 
-        $conf['api'][$code] = [
-            'api' => $api,
-            'code' => $code,
-            'model' => 1,
-        ];
-        
-        kv_set('api', $conf['api']);
-        
+        $ok = CollectionCategoryService::updateKvKeys(['api'], static function (array $current) use ($code, $api) {
+            $apiMap = $current['api'] ?? [];
+            $apiMap[$code] = [
+                'api' => $api,
+                'code' => $code,
+                'model' => 1,
+            ];
+            return ['api' => $apiMap];
+        });
+        if (!$ok) {
+            return ['success' => false, 'msg' => '设置采集源失败，请稍后重试'];
+        }
+
         admin_audit_log('api_set_art', ['code' => $code]);
-        
+
         return ['success' => true, 'msg' => '设置采集源成功'];
     }
 
@@ -45,20 +46,18 @@ class ApiArtService
      */
     public static function delete(string $code): array
     {
-        $conf = _SERVER('conf');
-        
-        if (isset($conf['api'][$code])) {
-            unset($conf['api'][$code]);
+        $ok = CollectionCategoryService::updateKvKeys(['api', 'bind'], static function (array $current) use ($code) {
+            $apiMap = $current['api'] ?? [];
+            $bindMap = $current['bind'] ?? [];
+            unset($apiMap[$code], $bindMap[$code]);
+            return ['api' => $apiMap, 'bind' => $bindMap];
+        });
+        if (!$ok) {
+            return ['success' => false, 'msg' => '移除采集源失败，请稍后重试'];
         }
-        if (isset($conf['bind'][$code])) {
-            unset($conf['bind'][$code]);
-        }
-        
-        kv_set('api', $conf['api']);
-        kv_set('bind', $conf['bind']);
-        
+
         admin_audit_log('api_artdel', ['code' => $code]);
-        
+
         return ['success' => true, 'msg' => '移除采集源成功'];
     }
 
@@ -79,8 +78,6 @@ class ApiArtService
         $model = CollectionCategoryService::sourceModel($code, $conf);
         if ($model !== null && $model !== 1) return ['success' => false, 'msg' => '采集源类型不符，请在视频采集中绑定分类'];
         
-        // 新商店对接修复：与 ApiBindService::autoBindAll 同口径（明文直通 + 空结果不缓存），
-        // 并 fail-closed —— 取不到源分类绝不整条替换 kv('bind')（旧实现会静默清空绑定）。
         $apiarr = \App\Service\Collection\ApiExecutionService::sourceClassList($code, $api);
         if (empty($apiarr)) {
             return ['success' => false, 'msg' => '未取到采集源分类（源站不可达或接口无 class 字段），已保留原有绑定'];
@@ -92,7 +89,6 @@ class ApiArtService
         $catelistarr = array();
         foreach ($apiarr as $key => $value) {
             $sitetype = $value['type_name'] ?? '';
-            // 采集自动建类现按转义名入库，查本地分类时原名/转义名双查兼容存量
             $tname = htmlspecialchars((string)$sitetype, ENT_QUOTES, 'UTF-8');
             $match_cid = $arrlista[$sitetype] ?? $arrlista[$tname] ?? '';
             if (!empty($sitetype) && !empty($match_cid)) {
@@ -108,11 +104,14 @@ class ApiArtService
             return ['success' => false, 'msg' => '源站 ' . count($apiarr) . ' 个分类在本地无同名分类，未做任何绑定（请先执行「一键采集」或「创建分类」）'];
         }
 
-        if (isset($conf['bind'][$code])) {
-            unset($conf['bind'][$code]);
+        $ok = CollectionCategoryService::updateKvKeys(['bind'], static function (array $current) use ($code, $catelistarr) {
+            $bindMap = $current['bind'] ?? [];
+            $bindMap[$code] = $catelistarr;
+            return ['bind' => $bindMap];
+        });
+        if (!$ok) {
+            return ['success' => false, 'msg' => '保存分类绑定失败，请稍后重试'];
         }
-        $conf['bind'][$code] = $catelistarr;
-        kv_set('bind', $conf['bind']);
         
         admin_audit_log('api_art_auto', array('code' => $code));
         

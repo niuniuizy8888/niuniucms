@@ -23,8 +23,9 @@ class ApcuDriver implements CacheInterface
     public function get(string $key)
     {
         if (!function_exists('apcu_fetch')) return null;
-        $val = apcu_fetch($this->prefix . $key);
-        return $val === false ? null : $val;
+        $ok = false;
+        $val = apcu_fetch($this->prefix . $key, $ok);
+        return $ok ? $val : null;
     }
 
     /** @return bool */

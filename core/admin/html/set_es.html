@@ -62,29 +62,29 @@
                     <?php $es_token = bull_token_set($uid, 'admin_set_es'); ?>
                     <?php $es_on_token = bull_token_set($uid, 'admin_set_es_on'); ?>
                     <?php if($conf['es_on'] == '1'){ ?>
-                    <form method="post" action="<?php echo url('set-es_on', '', TRUE); ?>" style="display:inline;">
+                    <form method="post" class="ajaxform d-inline" data-reload="1" action="<?php echo url('set-es_on', '', TRUE); ?>">
                         <input type="hidden" name="safe_token" value="<?php echo $es_on_token; ?>">
                         <input type="hidden" name="es_on" value="0">
-                        <button type="submit" class="btn btn-success btn-sm">当前状态：开启</button>
+                        <button type="submit" class="btn btn-success btn-sm" data-loading-text="切换中...">当前状态：开启（点击关闭）</button>
                     </form>
                     <?php } else { ?>
-                    <form method="post" action="<?php echo url('set-es_on', '', TRUE); ?>" style="display:inline;">
+                    <form method="post" class="ajaxform d-inline" data-reload="1" action="<?php echo url('set-es_on', '', TRUE); ?>">
                         <input type="hidden" name="safe_token" value="<?php echo $es_on_token; ?>">
                         <input type="hidden" name="es_on" value="1">
-                        <button type="submit" class="btn btn-danger btn-sm">当前状态：关闭</button>
+                        <button type="submit" class="btn btn-danger btn-sm" data-loading-text="切换中...">当前状态：关闭（点击开启）</button>
                     </form>
                     <?php } ?>
-                    <form method="post" action="<?php echo url('set-escreate', '', TRUE); ?>" style="display:inline;">
+                    <form method="post" class="ajaxform d-inline" data-reload="1" action="<?php echo url('set-escreate', '', TRUE); ?>" data-confirm-title="创建 ES 索引" data-confirm-tone="primary" data-confirm-btn="创建索引" data-confirm="确认在当前 ES 集群创建搜索索引吗？">
                         <input type="hidden" name="safe_token" value="<?php echo $es_token; ?>">
-                        <button type="submit" class="btn btn-primary btn-sm" onclick="return confirm('确认创建ES索引？')">创建索引</button>
+                        <button type="submit" class="btn btn-primary btn-sm" data-loading-text="创建中...">创建索引</button>
                     </form>
-                    <form method="post" action="<?php echo url('set-esdel', '', TRUE); ?>" style="display:inline;">
+                    <form method="post" class="ajaxform d-inline" data-reload="1" action="<?php echo url('set-esdel', '', TRUE); ?>" data-confirm-title="清空 ES 索引文档" data-confirm-tone="danger" data-confirm-btn="确认清空" data-confirm="确认清空 ES 索引中的全部搜索文档？此操作不可逆！">
                         <input type="hidden" name="safe_token" value="<?php echo $es_token; ?>">
-                        <button type="submit" class="btn btn-danger btn-sm" onclick="return confirm('确认删除ES索引？此操作不可逆！')">删除索引</button>
+                        <button type="submit" class="btn btn-danger btn-sm" data-loading-text="清空中...">清空索引数据</button>
                     </form>
-                    <form method="post" action="<?php echo url('set-es_bulk', '', TRUE); ?>" style="display:inline;">
+                    <form method="post" class="ajaxform d-inline" data-reload="1" action="<?php echo url('set-es_bulk', '', TRUE); ?>" data-confirm-title="全量写入 ES 索引" data-confirm-tone="warning" data-confirm-btn="开始写入" data-confirm="确认将全站视频标题批量同步写入 ES 索引？视频量大时可能耗时数秒至数十秒，请勿关闭页面。">
                         <input type="hidden" name="safe_token" value="<?php echo $es_token; ?>">
-                        <button type="submit" class="btn btn-primary btn-sm" onclick="return confirm('确认批量写入？可能耗时较长')">批量写入</button>
+                        <button type="submit" class="btn btn-primary btn-sm" data-loading-text="批量写入中...">批量写入</button>
                     </form>
                 </div>
             </div>

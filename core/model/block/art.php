@@ -53,7 +53,7 @@ function block_art_list($arr)
 
     $n = empty($arr['n']) ? 20 : intval($arr['n']);
     // hook model_block_art_block_art_list_end.php
-    return _block_art_single($_SESSION['cid'], $n, 'art_list', array('\App\Service\Block\ArtBlockService', 'single'));
+    return _block_art_single($_SESSION['cid'] ?? 0, $n, 'art_list', array('\App\Service\Block\ArtBlockService', 'single'));
 }
 
 /**
@@ -69,7 +69,7 @@ function block_art_list_top($arr)
 
     $n = empty($arr['n']) ? 20 : intval($arr['n']);
     // hook model_block_art_block_art_list_top_end.php
-    return _block_art_single($_SESSION['cid'], $n, 'art_list_top', array('\App\Service\Block\ArtBlockService', 'singleTop'));
+    return _block_art_single($_SESSION['cid'] ?? 0, $n, 'art_list_top', array('\App\Service\Block\ArtBlockService', 'singleTop'));
 }
 
 // ──────────────────────────────────────────────
@@ -93,7 +93,7 @@ function block_art_list_rand($arr)
     // hook model_block_art_block_art_list_rand_start.php
 
 
-    $cid = $_SESSION['cid'];
+    $cid = $_SESSION['cid'] ?? 0;
     $n   = empty($arr['n']) ? 20 : intval($arr['n']);
     $key = block_key('art_list_rand', $cid, 'n' . $n);
     // hook model_block_art_block_art_list_rand_end.php
@@ -136,7 +136,7 @@ function block_art_dwm_cid($arr)
     $n    = empty($arr['n']) ? 6 : intval($arr['n']);
     $type = empty($arr['type']) ? 'd' : $arr['type'];
     $cid  = empty($arr['cid']) ? '' : $arr['cid'];
-    if ($cid == '') $cid = $_SESSION['cid'];
+    if ($cid == '') $cid = $_SESSION['cid'] ?? 0;
     $key = block_key('art', $type . '_cid', $n, $cid);
     // hook model_block_art_block_art_dwm_cid_end.php
     return block_cache($key, 3600, function () use ($type, $cid, $n) {

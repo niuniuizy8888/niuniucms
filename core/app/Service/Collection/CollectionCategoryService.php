@@ -136,39 +136,69 @@ class CollectionCategoryService
         return false;
     }
 
-    /** 在主库锁内更新绑定，回调返回 null 表示预览后配置已变更。 */
-    public static function updateBindings(array $conf, callable $change): bool
+    /** 在主库锁内更新指定 KV 键集合，回调返回 array(key=>arrayValue) 提交，返回 null 中止回滚。 */
+    public static function updateKvKeys(array $keys, callable $mutator): bool
     {
+        $keys = array_values(array_unique(array_filter($keys, static fn($k) => is_string($k) && preg_match('/^[a-zA-Z0-9_.-]{1,32}$/', $k))));
+        if (!$keys) return false;
+        sort($keys);
         $db = _SERVER('db');
         $pdo = $db->connect();
         if (!$pdo || $pdo->inTransaction()) return false;
         $table = $db->qi($db->tablepre . 'kv');
+        $conf = _SERVER('conf');
         try {
             $pdo->beginTransaction();
-            $current = ['api'=>$conf['api'] ?? [], 'bind'=>$conf['bind'] ?? []];
-            $query = $pdo->query("SELECT k,v FROM $table WHERE k IN ('api','bind') ORDER BY k FOR UPDATE");
-            foreach ($query as $row) {
-                $value = json_decode($row['v'], true, 512, JSON_THROW_ON_ERROR);
+            $current = [];
+            foreach ($keys as $k) {
+                $current[$k] = is_array($conf[$k] ?? null) ? $conf[$k] : [];
+            }
+            $placeholders = implode(',', array_fill(0, count($keys), '?'));
+            $sel = $pdo->prepare("SELECT k,v FROM $table WHERE k IN ($placeholders) ORDER BY k FOR UPDATE");
+            $sel->execute($keys);
+            foreach ($sel->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $value = json_decode((string)$row['v'], true, 512, JSON_THROW_ON_ERROR);
                 if (!is_array($value)) throw new \RuntimeException('采集配置格式无效');
                 $current[$row['k']] = $value;
             }
-            $bindings = $change($current);
-            if ($bindings === null) {
+            $updates = $mutator($current);
+            if ($updates === null) {
                 $pdo->rollBack();
                 return false;
             }
-            $stmt = $pdo->prepare("REPLACE INTO $table (k,v) VALUES ('bind',?)");
-            $stmt->execute([json_encode($bindings, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]);
+            if (!is_array($updates)) throw new \RuntimeException('采集配置返回结构无效');
+            $stmt = $pdo->prepare("REPLACE INTO $table (k,v,expiry) VALUES (?,?,0)");
+            foreach ($updates as $uk => $uv) {
+                if (!in_array($uk, $keys, true)) continue;
+                $stmt->execute([$uk, json_encode($uv, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]);
+            }
             $pdo->commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
-            xn_log('保存采集分类绑定失败：' . $e->getMessage(), 'error');
+            xn_log('保存采集配置失败：' . $e->getMessage(), 'error');
             return false;
         }
         $memo =& kv_request_cache();
-        unset($memo['bind']);
-        cache_delete('bind');
+        foreach (array_keys($updates) as $uk) {
+            if (!in_array($uk, $keys, true)) continue;
+            $memo[$uk] = $updates[$uk];
+            cache_delete($uk);
+            if (is_array($conf)) $conf[$uk] = $updates[$uk];
+        }
+        if (is_array($conf)) {
+            if (class_exists('\App')) \App::set('conf', $conf);
+            $GLOBALS['conf'] = $conf;
+        }
         return true;
+    }
+
+    /** 在主库锁内更新绑定，回调返回 null 表示预览后配置已变更。 */
+    public static function updateBindings(array $conf, callable $change): bool
+    {
+        return self::updateKvKeys(['api', 'bind'], static function (array $current) use ($change) {
+            $bindings = $change($current);
+            return $bindings === null ? null : ['bind' => $bindings];
+        });
     }
 
     private static function positiveId($value): int

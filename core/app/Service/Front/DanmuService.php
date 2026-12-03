@@ -15,7 +15,7 @@ class DanmuService
         $vid = intval($vid);
         $max = max(1, min(intval($max), 1000));
         $conf = $conf ?? (_SERVER('conf') ?: array());
-        if (isset($conf['danmu']['danmu_toggle']) && 0 === intval($conf['danmu']['danmu_toggle'])) {
+        if (0 !== intval($conf['danmu']['danmu_toggle'] ?? 1)) {
             return array('vid' => $vid, 'danmu_data' => array(), 'total' => 0, 'forbidden' => true, 'status' => 403, 'msg' => '弹幕功能已关闭');
         }
         $video = $vid > 0 ? \App\Service\Content\VideoService::read($vid) : null;
@@ -37,7 +37,7 @@ class DanmuService
 
     public static function send($conf, $uid, $user)
     {
-        if (isset($conf['danmu']['danmu_toggle']) && 0 === intval($conf['danmu']['danmu_toggle'])) {
+        if (0 !== intval($conf['danmu']['danmu_toggle'] ?? 1)) {
             return array('code' => 0, 'msg' => '弹幕功能已关闭');
         }
         // CSRF token（游客 UA 绑定，播放页下发；审计修复）

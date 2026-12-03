@@ -300,8 +300,14 @@ if ($conf['url_rewrite_on'] > 1 && !in_array($route, $alias_reservation, true)) 
             $alias_param = explode('_', $alias_param1);
             if (!$alias_param1 || ('list' == $alias_param[0] && isset($alias_param[1]) && is_numeric($alias_param[1]))) {
                 $route = $_REQUEST[0] = 1 == $alias_cate['category'] ? $route_cate : $route_list;
+                $origParam2 = param(2, '');
                 $_REQUEST[1] = $alias_cid;
-                isset($alias_param[1]) and $_REQUEST[2] = $alias_param[1];
+                if (isset($alias_param[1])) {
+                    if ($origParam2 !== '' && !isset($_REQUEST[3])) {
+                        $_REQUEST[3] = $origParam2;
+                    }
+                    $_REQUEST[2] = $alias_param[1];
+                }
             } else {
                 if ($alias_cate['model'] == 1) {
                     $route = $_REQUEST[0] = $route_art;

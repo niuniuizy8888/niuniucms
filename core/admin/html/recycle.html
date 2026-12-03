@@ -14,7 +14,7 @@
                 </select>
                 <button type="submit" class="btn btn-sm btn-outline-primary">筛选</button>
             </form>
-            <button type="button" class="btn btn-sm btn-danger" id="btn-purge-all" data-url="<?php echo url('recycle-purge', array(), TRUE); ?>" data-token="<?php echo $safe_token??''; ?>">清空回收站</button>
+            <button type="button" class="btn btn-sm <?php echo empty($arrlist) ? 'btn-outline-secondary' : 'btn-danger'; ?>" id="btn-purge-all" data-url="<?php echo url('recycle-purge', array(), TRUE); ?>" data-token="<?php echo $safe_token??''; ?>" <?php echo empty($arrlist) ? 'disabled title="当前回收站为空"' : ''; ?>>清空回收站</button>
         </div>
     </div>
     <div class="card-body p-0 table-responsive">
@@ -29,7 +29,7 @@
                 <th>操作</th>
             </tr>
             </thead>
-            <tbody>
+            <tbody id="recycleTbody">
             <?php if (empty($arrlist)) { ?>
                 <tr><td colspan="6" class="text-center text-muted py-4">回收站为空</td></tr>
             <?php } ?>
@@ -41,13 +41,13 @@
                     <td><?php echo $row['target_id']; ?></td>
                     <td><?php echo $row['create_date_fmt']; ?></td>
                     <td>
-                        <form action="<?php echo url('recycle-restore', array(), TRUE); ?>" method="post" class="d-inline">
+                        <form action="<?php echo url('recycle-restore', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-remove-row="1">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="type" value="1">
                             <input type="hidden" name="id" value="<?php echo $row['id']; ?>">
                             <button type="submit" class="btn btn-sm btn-outline-success" data-loading-text="恢复中...">恢复</button>
                         </form>
-                        <form action="<?php echo url('recycle-purge', array(), TRUE); ?>" method="post" class="d-inline" data-confirm="确认永久删除该记录？">
+                        <form action="<?php echo url('recycle-purge', array(), TRUE); ?>" method="post" class="d-inline ajaxform" data-remove-row="1" data-confirm-title="永久删除记录" data-confirm="确认永久删除该回收记录？删除后将无法恢复。" data-confirm-btn="永久删除">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <input type="hidden" name="type" value="0">
                             <input type="hidden" name="id" value="<?php echo $row['id']; ?>">
@@ -68,13 +68,28 @@
 <?php include _include(ADMIN_PATH . 'html/foot.html'); ?>
 <script>
 $(function(){
-    $('form[data-confirm]').on('submit', function(){
-        return confirm($(this).attr('data-confirm'));
-    });
     $('#btn-purge-all').on('click', function(){
-        if (!confirm('确认清空回收站？所有记录将不可恢复！')) return;
-        $.xpost($(this).attr('data-url'), {safe_token: $(this).attr('data-token'), type: 0, id: 0}, function(code, json){
-            if (code == 0) { location.reload(); }
+        var $btn = $(this);
+        if ($btn.prop('disabled')) return;
+        window.nnConfirm({
+            title: '确认清空回收站？',
+            message: '清空后所有回收记录将被彻底物理删除，无法再恢复。',
+            tone: 'danger',
+            confirmText: '确认清空'
+        }, function () {
+            var origText = $btn.text();
+            $btn.prop('disabled', true).text('清空中...');
+            $.xpost($btn.attr('data-url'), {safe_token: $btn.attr('data-token'), type: 0, id: 0}, function(code, message){
+                if (code == 0) {
+                    $('#recycleTbody').html('<tr><td colspan="6" class="text-center text-muted py-4">回收站为空</td></tr>');
+                    $('.card-footer').remove();
+                    $btn.removeClass('btn-danger').addClass('btn-outline-secondary').text('清空回收站').attr('title', '当前回收站为空');
+                    if (window.showToast) window.showToast('回收站已清空', 'success');
+                } else {
+                    $btn.prop('disabled', false).text(origText);
+                    $.alert(message || '清空回收站失败');
+                }
+            });
         });
     });
 });

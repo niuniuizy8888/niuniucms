@@ -35,7 +35,14 @@ class ApiMiscService
         $total = is_array($rows) ? count($rows) : 0;
         if (0 === $total) {
             admin_audit_log('api_cate_truncate', array('code' => $code, 'result' => 'already_empty'));
-            return array('success' => TRUE, 'msg' => '分类表本来就是空的，无需清空');
+            return array(
+                'success' => TRUE,
+                'msg' => '当前暂无分类数据，无需重复清空',
+                'cleared' => 0,
+                'backup' => '',
+                'vod_ref' => 0,
+                'art_ref' => 0,
+            );
         }
 
         $vodRef = \App\Repository\RepositoryFactory::vod()->count();
@@ -46,9 +53,8 @@ class ApiMiscService
             ));
             return array(
                 'success' => FALSE,
-                'msg' => '已拒绝执行：全站 ' . $total . ' 个栏目上挂着 ' . $vodRef . ' 个视频、' . $artRef
-                    . ' 篇文章，清空后它们的分类归属会同时失效（前台详情页 500、播放/列表页 404）。'
-                    . '如确需清空请在页面上按提示完成二次确认；只想调整个别栏目请改用「栏目管理」。'
+                'msg' => '当前 ' . $total . ' 个分类下关联了 ' . $vodRef . ' 部视频与 ' . $artRef
+                    . ' 篇文章，请先在确认弹窗中输入「清空」完成二次确认后再执行。'
             );
         }
 
@@ -59,20 +65,30 @@ class ApiMiscService
             ));
             return array(
                 'success' => FALSE,
-                'msg' => '已中止执行：栏目备份文件写入失败。TRUNCATE 无法回滚，没有备份就不清空——请检查 runtime/backup/ 目录是否存在且 www 用户可写。'
+                'msg' => '已中止清空：自动备份写入失败，请检查 runtime/backup/ 目录是否存在且具备写权限。'
             );
         }
 
         \App\Repository\RepositoryFactory::cate()->truncate();
+        CollectionCategoryService::updateKvKeys(array('bind'), static function () {
+            return array('bind' => array());
+        });
         cate_list_cache_delete();
+        if (function_exists('page_cache_bump')) {
+            try { \page_cache_bump(); } catch (\Throwable $e) {}
+        }
+        $backupRel = 'runtime/' . ltrim($backup, '/');
         admin_audit_log('api_cate_truncate', array(
-            'code' => $code, 'cate' => $total, 'vod' => $vodRef, 'art' => $artRef, 'force' => $force, 'backup' => $backup,
+            'code' => $code, 'cate' => $total, 'vod' => $vodRef, 'art' => $artRef, 'force' => $force, 'backup' => $backupRel,
         ));
 
         return array(
             'success' => TRUE,
-            'msg' => '已清空 ' . $total . ' 个栏目。回滚文件 ' . $backup
-                . '（服务器上执行：mysql -u用户 -p 数据库名 < ' . $backup . '  即可整表恢复）'
+            'msg' => '已成功清空 ' . $total . ' 个分类，自动备份已保存至 ' . $backupRel,
+            'cleared' => $total,
+            'backup' => $backupRel,
+            'vod_ref' => $vodRef,
+            'art_ref' => $artRef,
         );
     }
 

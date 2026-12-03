@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="zh_cn" dir="ltr">
+<html lang="zh-CN" dir="ltr">
 <head>
     <meta charset="UTF-8">
-    <meta name='viewport' content='width=device-width, initial-scale=1.0, user-scalable=0'>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="color-scheme" content="light dark">
     <script>/* 主题防闪烁：首帧前恢复用户偏好 */try{if(localStorage.getItem('nncms_theme')==='dark')document.documentElement.setAttribute('data-theme','dark')}catch(e){}</script>
@@ -16,8 +16,9 @@
     <?php include _include(ADMIN_PATH.'html/partials/header.html');?>
     <?php include _include(ADMIN_PATH.'html/partials/sidebar.html');?>
     <div class="app-sidebar__overlay" data-toggle="sidebar"></div>
-    <!-- Toast 通知容器 -->
-    <div class="toast-container" id="toastContainer"></div>
+    <!-- Toast 通知容器与屏幕阅读器礼貌播报区 -->
+    <div class="toast-container" id="toastContainer" role="region" aria-label="系统通知"></div>
+    <div id="nnLivePolite" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
     <?php
     // 安全审查第 2 轮 U-7：编译降级常驻告警（插件 hook 未生效 / 沿用旧产物 / 直接 include 源文件）。
     // 数据来自 runtime/cache/.compile_degraded.json，产物重新编译成功后自动消失。

@@ -104,7 +104,7 @@ class UserService
             message(-1, lang('password_incorrect'));
         }
 
-        $update = array('login_ip' => $longip, 'login_date' => time(), 'logins+' => 1);
+        $update = array('login_ip' => $longip, 'login_date' => _SERVER('time'), 'logins+' => 1);
         \App\Service\Account\UserService::update($_user['uid'], $update);
         session_regenerate_id(true);
         $_SESSION['uid'] = $_user['uid'];
@@ -162,11 +162,12 @@ class UserService
         FALSE === bull_token_verify(0, $safe_token, 'user_create') and message(-1, lang('illegal_operation'));
         $email = filter_all_html(param('email'));
         $username = filter_all_html(param('username'));
+        $passwordRaw = (string)param('password', '', FALSE);
         $password = param('password');
         $code = param('code');
         empty($email) and message('email', lang('please_input_email'));
         empty($username) and message('username', lang('please_input_username'));
-        empty($password) and message('password', lang('please_input_password'));
+        $passwordRaw === '' and message('password', lang('please_input_password'));
 
         if ($conf['user_create_email_on']) {
             $sess_email = _SESSION('user_create_email');
@@ -185,7 +186,8 @@ class UserService
         is_username($username, $err) || message('username', $err);
         $_user = \App\Service\Account\UserService::readByUsername($username);
         $_user and message('username', lang('username_is_in_use'));
-        is_password($password, $err) || message('password', $err);
+        is_password($passwordRaw, $err) || message('password', $err);
+        strlen((string)$password) > 4096 and message('password', '密码长度不能超过4096个字符');
 
         $_user = array(
             'username' => $username,
@@ -240,7 +242,7 @@ class UserService
         // 安全修复：前台登出须同时吊销后台 admin_token（保持与 admin_cookie_opt 同口径，含 cookie_domain）
         $conf = _SERVER('conf');
         if (isset($_COOKIE[$conf['cookie_pre'] . 'admin_token'])) {
-            $https = function_exists('http_is_https') ? http_is_https($conf) : (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) != 'off');
+            $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off' && (string)$_SERVER['HTTPS'] !== '0');
             $opt = array(
                 'expires' => time() - 86400,
                 'path' => $conf['cookie_path'],
@@ -253,7 +255,8 @@ class UserService
             unset($_COOKIE[$conf['cookie_pre'] . 'admin_token']);
         }
         session_regenerate_id(true);
-        message(0, jump(lang('logout_successfully'), url('/'), 1));
+        $logoutHome = (is_string($conf['path'] ?? null) && str_starts_with($conf['path'], '/')) ? $conf['path'] : '/';
+        message(0, jump(lang('logout_successfully'), $logoutHome, 1));
     }
 
     /**
@@ -286,12 +289,20 @@ class UserService
         $safe_token = param('safe_token');
         user_bull_token_guard($uid, 'user_passwd', $safe_token);
         $password_old = param('password_old');
+        $passwordNewRaw = (string)param('password_new', '', FALSE);
+        $passwordRepeatRaw = (string)param('password_new_repeat', '', FALSE);
         $password_new = param('password_new');
-        $password_new_repeat = param('password_new_repeat');
-        // 修复：空/弱新密码会导致 password_hash('') 入库后被 password_verify_custom 空值拒绝，账号永久锁死
-        $password_new === '' and message('password_new', lang('please_input_password'));
-        is_password($password_new, $err) or message('password_new', $err);
-        $password_new_repeat != $password_new and message(-1, lang('repeat_password_incorrect'));
+        // 按未转义原文校验长度与确认密码严格恒等，入库仍按 param() 口径兼容全站验密
+        $passwordNewRaw === '' and message('password_new', lang('please_input_password'));
+        if (TRUE === group_access(intval($user['gid'] ?? 0), 'intoadmin')) {
+            $len = strlen($passwordNewRaw);
+            $len < 12 and message('password_new', '可进入后台的用户组密码至少 12 位');
+            ($len > 4096 || strlen((string)$password_new) > 4096) and message('password_new', '密码长度不能超过4096个字符');
+        } else {
+            is_password($passwordNewRaw, $err) or message('password_new', $err);
+            strlen((string)$password_new) > 4096 and message('password_new', '密码长度不能超过4096个字符');
+        }
+        $passwordRepeatRaw !== $passwordNewRaw and message(-1, lang('repeat_password_incorrect'));
         password_verify_custom($password_old, $user['password'], (string)($user['salt'] ?? '')) or message(-1, lang('old_password_incorrect'));
         $password_new_hash = password_hash($password_new, PASSWORD_BCRYPT);
         FALSE === \App\Service\Account\UserService::update($uid, array('password' => $password_new_hash, 'salt' => '')) and message(-1, lang('password_modify_failed'));

@@ -26,6 +26,8 @@ class ConnectionPool
     private static $idleWrite = [];
     /** @var array 节点熔断状态：nodeKey => ['count'=>n,'time'=>t] */
     private static $circuitBreaker = [];
+    /** @var bool 是否已从跨请求共享存储加载熔断状态 */
+    private static $breakerLoaded = false;
     /** @var array 连接 → 节点键（put 归还时定位分桶） */
     private static $pdoNode = [];
 
@@ -45,6 +47,60 @@ class ConnectionPool
         $this->tablepre = $config['master']['tablepre'] ?? '';
         $this->breakSeconds = (int)($config['breaker_seconds'] ?? 30);
         $this->maxSize = (int)($config['pool_max'] ?? 10);
+        $this->loadSharedBreaker();
+    }
+
+    private function sharedBreakerFile(): string
+    {
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
+        $cachePath = (is_array($conf) && !empty($conf['cache_path']))
+            ? (string)$conf['cache_path']
+            : (defined('APP_PATH') ? APP_PATH . 'runtime/cache/' : sys_get_temp_dir() . '/');
+        return rtrim($cachePath, '/\\') . '/.db_pool_breaker.json';
+    }
+
+    private function loadSharedBreaker(): void
+    {
+        if (self::$breakerLoaded) return;
+        self::$breakerLoaded = true;
+        if (empty($this->config['slaves'])) return;
+        if (function_exists('apcu_fetch')) {
+            $ok = false;
+            $data = @apcu_fetch('nncms_db_pool_breaker', $ok);
+            if ($ok && is_array($data)) {
+                self::$circuitBreaker = $data;
+                return;
+            }
+        }
+        $file = $this->sharedBreakerFile();
+        if (is_file($file)) {
+            $raw = @file_get_contents($file);
+            $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if (is_array($decoded)) {
+                self::$circuitBreaker = $decoded;
+            }
+        }
+    }
+
+    private function saveSharedBreaker(): void
+    {
+        if (empty($this->config['slaves'])) return;
+        if (function_exists('apcu_store')) {
+            if (@apcu_store('nncms_db_pool_breaker', self::$circuitBreaker, max(60, $this->breakSeconds * 2))) {
+                return;
+            }
+        }
+        $file = $this->sharedBreakerFile();
+        $dir = dirname($file);
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
+        $json = json_encode(self::$circuitBreaker);
+        if ($json === false) return;
+        $tmp = $file . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+        if (@file_put_contents($tmp, $json, LOCK_EX) !== false) {
+            if (!@rename($tmp, $file)) @unlink($tmp);
+        } else {
+            @unlink($tmp);
+        }
     }
 
     /**
@@ -98,6 +154,7 @@ class ConnectionPool
         if ($data['count'] >= self::BREAK_ERRORS) {
             if (time() - $data['time'] < $this->breakSeconds) return true;
             unset(self::$circuitBreaker[$nodeKey]); // 半开恢复
+            $this->saveSharedBreaker();
         }
         return false;
     }
@@ -112,6 +169,7 @@ class ConnectionPool
         }
         self::$circuitBreaker[$nodeKey]['count']++;
         self::$circuitBreaker[$nodeKey]['time'] = time();
+        $this->saveSharedBreaker();
     }
 
     /** 获取连接：逐候选节点尝试（熔断开路跳过；空闲复用优先；ping 失败重建并上报） */
@@ -119,7 +177,7 @@ class ConnectionPool
     {
         // 缺陷 4：sqlite :memory: 每连接独立库，语义上不可池化——绕过池，每次新建
         if ($this->isMemorySqlite()) {
-            return $this->createConnectionFor($this->config['master'], $isWrite);
+            return $this->createConnectionFor($this->config['master']);
         }
         foreach ($this->nodeCandidates($isWrite) as $node) {
             $nodeKey = $this->nodeKey($node, $isWrite);
@@ -128,14 +186,20 @@ class ConnectionPool
             $pdo = $this->takeIdle($nodeKey);
             if ($pdo !== null) {
                 if ($this->ping($pdo)) {
-                    unset(self::$circuitBreaker[$nodeKey]);
+                    if (isset(self::$circuitBreaker[$nodeKey])) {
+                        unset(self::$circuitBreaker[$nodeKey]);
+                        $this->saveSharedBreaker();
+                    }
                     return $this->track($pdo, $nodeKey);
                 }
                 $this->reportError($nodeKey); // ping 失败视作节点异常
             }
             $pdo = $this->createConnectionFor($node);
             if ($pdo !== null) {
-                unset(self::$circuitBreaker[$nodeKey]);
+                if (isset(self::$circuitBreaker[$nodeKey])) {
+                    unset(self::$circuitBreaker[$nodeKey]);
+                    $this->saveSharedBreaker();
+                }
                 return $this->track($pdo, $nodeKey);
             }
             $this->reportError($nodeKey);

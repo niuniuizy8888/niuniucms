@@ -45,7 +45,7 @@ class ArtService
         $sonlist = $cup != 0 ? ($cate_nav[$cup]['sonlist'] ?? null) : null;
         $like_state = \App\Service\Content\LikeService::check($aid, $uid, 1) ? 'un' : '';
         $favorite_state = \App\Service\Content\FavoriteService::check($aid, $uid, 1) ? 'un' : '';
-        $safe_token = bull_token_set($uid, 'member_action');
+        $safe_token = $uid > 0 ? bull_token_set($uid, 'member_action') : '';
         $adlist = array();
         \App\Service\Content\ArtService::incViews($aid);
         \App\Service\Content\ArtService::recordTopView($aid, $cid);

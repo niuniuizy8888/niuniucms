@@ -263,16 +263,32 @@ class cache_mysql implements CacheInterface
     /** @return int|false */
     public function increment(string $key, int $step = 1, int $ttl = 0)
     {
+        if (!$this->db) return false;
         $time = time();
         $k = $this->prefixed($key);
-        $expiry = $ttl ? $time + $ttl : 0;
-        $sql = 'UPDATE ' . $this->db->tablepre . $this->table . ' SET v = CASE WHEN expiry > 0 AND expiry < ? THEN ? ELSE CAST(v AS SIGNED) + ? END, expiry = ? WHERE k = ?';
+        $expiry = $ttl > 0 ? $time + $ttl : 0;
+        $tbl = $this->db->tablepre . $this->table;
+        $dbType = strtolower((string)($this->db->type ?? 'mysql'));
         try {
-            $st = $this->db->prepare_execute($sql, array($time, $step, $step, $expiry, $k));
-            if (!$st || $st->rowCount() < 1) {
-                $this->set($key, 0);
-                $st = $this->db->prepare_execute($sql, array($time, $step, $step, $expiry, $k));
-                if (!$st || $st->rowCount() < 1) return false;
+            if ($dbType === 'mysql' || $dbType === 'pdo_mysql') {
+                $sql = "INSERT INTO `{$tbl}` (`k`, `v`, `expiry`) VALUES (?, ?, ?) "
+                    . "ON DUPLICATE KEY UPDATE "
+                    . "`v` = CAST(CASE WHEN `expiry` > 0 AND `expiry` < ? THEN ? ELSE CAST(`v` AS SIGNED) + ? END AS CHAR), "
+                    . "`expiry` = CASE WHEN `expiry` > 0 AND `expiry` < ? THEN ? WHEN ? > 0 THEN ? ELSE `expiry` END";
+                $st = $this->db->prepare_execute($sql, array(
+                    $k, (string)$step, $expiry,
+                    $time, $step, $step,
+                    $time, $expiry, $ttl, $expiry,
+                ));
+                if (!$st) return false;
+            } else {
+                $sql = 'UPDATE ' . $tbl . ' SET v = CASE WHEN expiry > 0 AND expiry < ? THEN ? ELSE CAST(v AS SIGNED) + ? END, '
+                    . 'expiry = CASE WHEN expiry > 0 AND expiry < ? THEN ? WHEN ? > 0 THEN ? ELSE expiry END WHERE k = ?';
+                $st = $this->db->prepare_execute($sql, array($time, (string)$step, $step, $time, $expiry, $ttl, $expiry, $k));
+                if (!$st || $st->rowCount() < 1) {
+                    if (!$this->set($key, $step, $ttl)) return false;
+                    return $step;
+                }
             }
         } catch (\Throwable $e) {
             $this->errno = $e->getCode();
@@ -280,7 +296,7 @@ class cache_mysql implements CacheInterface
             return false;
         }
         $row = $this->get($key);
-        return is_numeric($row) ? (int)$row : 0;
+        return is_numeric($row) ? (int)$row : false;
     }
 
     /**

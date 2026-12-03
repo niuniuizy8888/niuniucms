@@ -11,11 +11,19 @@ class RedisDriver implements CacheInterface
     private $connection = null;
     /** @var string */
     private $prefix;
+    /** @var bool 最近一次操作是否因连接不可用或命令异常失败（供 MultiLayerCache 触发熔断与锁降级） */
+    private $lastOpFailed = false;
 
     public function __construct(array $config = [])
     {
         $this->prefix = $config['cachepre'] ?? '';
         $this->pool   = new RedisPool($config, $config['persistent_id'] ?? '');
+    }
+
+    /** 最近一次驱动调用是否发生底层连接/协议故障（区别于正常缓存未命中或锁已被占用） */
+    public function lastOpFailed(): bool
+    {
+        return $this->lastOpFailed;
     }
 
     /**
@@ -30,6 +38,9 @@ class RedisDriver implements CacheInterface
     {
         if ($this->connection && $this->ping()) return $this->connection;
         $this->connection = $this->pool !== null ? $this->pool->get() : null;
+        if (!$this->connection) {
+            $this->lastOpFailed = true;
+        }
         return $this->connection;
     }
 
@@ -37,7 +48,9 @@ class RedisDriver implements CacheInterface
     private function release()
     {
         if ($this->connection) {
-            if ($this->pool !== null) {
+            if ($this->lastOpFailed) {
+                try { $this->connection->close(); } catch (\Throwable $e) {}
+            } elseif ($this->pool !== null) {
                 $this->pool->put($this->connection);
             }
             $this->connection = null;
@@ -58,11 +71,23 @@ class RedisDriver implements CacheInterface
     /** @return mixed */
     public function get(string $key)
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return null;
         try {
+            $redis->clearLastError();
             $k = $this->prefix . $key;
             $val = $redis->get($k);
-            return $val === false ? null : $this->safeUnserialize($val);
+            if ($val === false) {
+                if ($redis->getLastError() !== null) {
+                    $this->lastOpFailed = true;
+                    $redis->clearLastError();
+                }
+                return null;
+            }
+            return $this->safeUnserialize($val);
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return null;
         } finally { $this->release(); }
     }
 
@@ -75,15 +100,18 @@ class RedisDriver implements CacheInterface
      */
     public function set(string $key, $value, int $ttl = 0): bool
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
         try {
             $k = $this->prefix . $key;
             $v = serialize($value);
             // TTL>0 → SETEX (有到期); TTL=0 → SET (永不过期)
-            if ($ttl > 0) {
-                return $redis->setex($k, $ttl, $v);
-            }
-            return $redis->set($k, $v);
+            $ok = $ttl > 0 ? (bool)$redis->setex($k, $ttl, $v) : (bool)$redis->set($k, $v);
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
@@ -100,8 +128,16 @@ class RedisDriver implements CacheInterface
      */
     public function delete(string $key): bool
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
-        try { return $redis->del($this->prefix . $key) !== false; } finally { $this->release(); }
+        try {
+            $ok = $redis->del($this->prefix . $key) !== false;
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
+        } finally { $this->release(); }
     }
 
     /**
@@ -110,6 +146,7 @@ class RedisDriver implements CacheInterface
      */
     public function clear(): bool
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
         try {
             // 前缀为空时无法安全限定范围，拒绝清空
@@ -126,6 +163,9 @@ class RedisDriver implements CacheInterface
                 }
             }
             return true;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
@@ -136,28 +176,38 @@ class RedisDriver implements CacheInterface
      */
     public function has(string $key): bool
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
-        try { return $redis->exists($this->prefix . $key) > 0; } finally { $this->release(); }
+        try { return $redis->exists($this->prefix . $key) > 0; } catch (\Throwable $e) { $this->lastOpFailed = true; return false; } finally { $this->release(); }
     }
 
     /**
      * 批量读（单次 MGET，R7 性能项）。值逐个 unserialize(['allowed_classes'=>false])，与 get() 同口径。
      * @param string[] $keys 键列表（不含前缀）
-     * @return array<string,mixed> key=>value，未命中为 null；连接不可用时全部键返回 null（不是抛异常——
-     *         MultiLayerCache 只把 null 记为 miss，不因批量读失败触发熔断）
+     * @return array<string,mixed> key=>value，未命中为 null；连接不可用时全部键返回 null 并置 lastOpFailed=true
      */
     public function getMultiple(array $keys): array
     {
+        $this->lastOpFailed = false;
+        if (empty($keys)) return [];
         $redis = $this->conn(); if (!$redis) return array_fill_keys($keys, null);
         try {
+            $redis->clearLastError();
             $prefixed = array_map(function($k) { return $this->prefix . $k; }, $keys);
             $vals = $redis->mget($prefixed);
-            if (!is_array($vals)) $vals = array_fill(0, count($keys), false); // MGET 失败守卫，避免下标越界
+            if (!is_array($vals)) {
+                $this->lastOpFailed = true;
+                if ($redis->getLastError() !== null) $redis->clearLastError();
+                return array_fill_keys($keys, null);
+            }
             $result = [];
             foreach ($keys as $i => $k) {
                 $result[$k] = $vals[$i] === false ? null : $this->safeUnserialize($vals[$i]);
             }
             return $result;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return array_fill_keys($keys, null);
         } finally { $this->release(); }
     }
 
@@ -165,11 +215,12 @@ class RedisDriver implements CacheInterface
      * 批量写：PIPELINE 事务一次提交所有 SET/SETEX，避免逐键 RTT。
      * @param array<string,mixed> $items key=>value（键不含前缀）
      * @param int                 $ttl   统一过期秒数（<=0 永不过期）
-     * @return bool 只要连接可用并走完 exec() 即返回 true——pipeline 不逐条校验结果，
-     *              单条命令失败也会报成功；仅连接不可用返回 false
+     * @return bool
      */
     public function setMultiple(array $items, int $ttl = 0): bool
     {
+        $this->lastOpFailed = false;
+        if (empty($items)) return true;
         $redis = $this->conn(); if (!$redis) return false;
         try {
             $pipe = $redis->multi(Redis::PIPELINE);
@@ -182,25 +233,36 @@ class RedisDriver implements CacheInterface
                     $pipe->set($kk, $sv);
                 }
             }
-            $pipe->exec();
+            $res = $pipe->exec();
+            if ($res === false) {
+                $this->lastOpFailed = true;
+                return false;
+            }
             return true;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
     /**
      * 批量删除：加前缀后单条 DEL 多键。
      * @param string[] $keys 键列表（不含前缀）
-     * @return bool 空列表直接 true（无可删项不算故障）；「全部键本就不存在」也返回 true——
-     *         DEL 返回 0 是 miss 不是故障，交回 false 会让 MultiLayerCache::deleteMultiple()
-     *         误判 redis 故障并熔断 30s（与 delete() 同一修正口径）。只有连接不可用或 DEL 出错才 false
+     * @return bool
      */
     public function deleteMultiple(array $keys): bool
     {
+        $this->lastOpFailed = false;
         if (empty($keys)) return true; // 空列表：DEL([]) 会被 phpredis 判参数错误，这里短路成成功
         $redis = $this->conn(); if (!$redis) return false;
         try {
             $prefixed = array_map(function($k) { return $this->prefix . $k; }, $keys);
-            return $redis->del($prefixed) !== false;
+            $ok = $redis->del($prefixed) !== false;
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
@@ -545,12 +607,22 @@ class RedisDriver implements CacheInterface
      */
     public function lock(string $key, int $ttl = 10): bool
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
         try {
+            $redis->clearLastError();
             $token = bin2hex(random_bytes(8));
             $ok = (bool)$redis->set($this->prefix . 'lock:' . $key, $token, ['NX', 'EX' => $ttl]);
-            if ($ok) $this->lockTokens[$key] = $token;
+            if ($ok) {
+                $this->lockTokens[$key] = $token;
+            } elseif ($redis->getLastError() !== null) {
+                $this->lastOpFailed = true;
+                $redis->clearLastError();
+            }
             return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
@@ -562,7 +634,8 @@ class RedisDriver implements CacheInterface
      */
     public function unlock(string $key): bool
     {
-        $redis = $this->conn(); if (!$redis) return false;
+        $this->lastOpFailed = false;
+        $redis = $this->conn(); if (!$redis) { unset($this->lockTokens[$key]); return false; }
         try {
             $token = $this->lockTokens[$key] ?? '';
             if ($token === '') return false;
@@ -572,6 +645,10 @@ class RedisDriver implements CacheInterface
             $r = $redis->del($k);
             unset($this->lockTokens[$key]);
             return $r > 0;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            unset($this->lockTokens[$key]);
+            return false;
         } finally { $this->release(); }
     }
 

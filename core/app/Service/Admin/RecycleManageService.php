@@ -81,7 +81,8 @@ class RecycleManageService
         admin_audit_log('recycle_restore', array('id' => $id, 'result' => $result));
         // 只有 code 严格等于 1 才算成功（勿写成 !$code 之类的反向判断，底层从不返回 0）
         $ok = is_array($result) && 1 === (int)($result['code'] ?? -1);
-        message($ok ? 0 : -1, is_array($result) ? (string)($result['msg'] ?? '') : '');
+        $msg = is_array($result) ? (string)($result['msg'] ?? '') : '';
+        message($ok ? 0 : -1, $ok ? jump($msg ?: '已恢复', url('recycle-list', array(), TRUE), 2) : ($msg ?: '恢复失败'));
     }
 
     /**
@@ -104,6 +105,6 @@ class RecycleManageService
         if ($id > 0 && !$done) {
             message(-1, '回收记录不存在或删除失败');
         }
-        message(0, lang('delete_successfully'));
+        message(0, jump(lang('delete_successfully'), url('recycle-list', array(), TRUE), 2));
     }
 }

@@ -17,6 +17,7 @@
  */
 function page_array($url_tpl, $totalnum, $page, $pagesize = 20)
 {
+    $pagesize = max(1, (int)$pagesize);
     $totalpage = max(1, ceil($totalnum / $pagesize));
     $page = max(1, min((int)$page, $totalpage));
     $shownum = 3;
@@ -98,6 +99,7 @@ function pagination_tpl($url, $text, $active = '')
  */
 function index_page($url_tpl, $totalnum, $page, $pagesize = 20)
 {
+    $pagesize = max(1, (int)$pagesize);
     $totalpage = max(1, ceil($totalnum / $pagesize));
     $page = max(1, min((int)$page, $totalpage));
     $shownum = 3;

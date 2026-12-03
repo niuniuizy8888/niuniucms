@@ -117,6 +117,7 @@ class UserService
         $result = user__delete($uid);
         cache_delete('user-' . $uid);
         if (isset(self::$g_static_users[$uid])) unset(self::$g_static_users[$uid]);
+        \App\Service\Account\SessionService::destroyByUid((int)$uid, '');
         runtime_set('users-', 1);
         return $result;
     }

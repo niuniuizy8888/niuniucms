@@ -18,15 +18,15 @@
                          <span class="side-menu__label">会员中心</span>
                      </a>
                  </li>
-                 <li class="slide {if:($action == 'vod_like')} active{/if}">
-                     <a class="side-menu__item has-link {if:($action == 'vod_like')} active{/if}"
+                 <li class="slide {if:($action == 'like' || $action == 'vod_like' || $action == 'art_like')} active{/if}">
+                     <a class="side-menu__item has-link {if:($action == 'like' || $action == 'vod_like' || $action == 'art_like')} active{/if}"
                          href="{$user_like}">
                          <i class="side-menu__icon fe fe-thumbs-up"></i>
                          <span class="side-menu__label">我的点赞</span>
                      </a>
                  </li>
-                 <li class="slide {if:($action == 'vod_favorites')} active{/if}">
-                     <a class="side-menu__item has-link {if:($action == 'vod_favorites')} active{/if}"
+                 <li class="slide {if:($action == 'favorite' || $action == 'vod_favorites' || $action == 'art_favorites')} active{/if}">
+                     <a class="side-menu__item has-link {if:($action == 'favorite' || $action == 'vod_favorites' || $action == 'art_favorites')} active{/if}"
                          href="{$user_favorite}">
                          <i class="side-menu__icon fe fe-heart"></i>
                          <span class="side-menu__label">我的收藏</span>

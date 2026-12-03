@@ -9,17 +9,34 @@
  * @param int $num 遗留形参：实现未使用，改它无效
  * @return string 逗号分隔的关键词串（可空串）
  */
-function get_tag($content = "",$num = 3) {
-        global $conf;
-        if (empty ( $content )) {
-            return '';
-        }
-        \PhpAnalysis::$loadInit = false;
-        $pa = new \PhpAnalysis ( 'utf-8', 'utf-8', false );
-        $pa->LoadDict ();
-        $pa->SetSource ($content);
-        $pa->StartAnalysis ( true );
-        $tags = $pa->GetFinallyKeywords ($conf['tag_num']??5); // 获取文章中的n个关键字
-        return $tags;//返回关键字
+function get_tag($content = "", $num = 3)
+{
+    global $conf;
+    $content = (string)$content;
+    if ('' === trim($content)) {
+        return '';
     }
+    if (!mb_check_encoding($content, 'UTF-8')) {
+        $content = function_exists('mb_scrub')
+            ? mb_scrub($content, 'UTF-8')
+            : (string)@iconv('UTF-8', 'UTF-8//IGNORE', $content);
+    }
+    // UCS-2 仅覆盖 BMP（U+0000..U+FFFF），预先剥离 4 字节 Emoji 等增补平面字符防止 iconv 截断标题
+    $cleaned = preg_replace('/[\x{10000}-\x{10FFFF}]/u', ' ', $content);
+    if (is_string($cleaned)) {
+        $content = $cleaned;
+    }
+    if ('' === trim($content)) {
+        return '';
+    }
+    static $pa = null;
+    if ($pa === null) {
+        \PhpAnalysis::$loadInit = false;
+        $pa = new \PhpAnalysis('utf-8', 'utf-8', false);
+        $pa->LoadDict();
+    }
+    $pa->SetSource($content);
+    $pa->StartAnalysis(true);
+    return $pa->GetFinallyKeywords($conf['tag_num'] ?? 5);
+}
     

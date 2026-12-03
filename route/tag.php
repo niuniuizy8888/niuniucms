@@ -17,11 +17,12 @@ switch ($action) {
         $_SESSION['page'] = $page;
         $_SESSION['pagesize'] = $pagesize;
         $_SESSION['page_url'] = $page_url;
+        $tagListCanon = str_replace('{page}', (string)intval($page), (string)$page_url);
         \App\Service\Front\SeoService::apply($conf['seo']['tag_list'], [
             'page' => $page,
             'sitename' => $conf['sitename'],
         ], [
-            'url' => \App\Service\Front\SeoService::currentUrl(),
+            'url' => \App\Service\Front\SeoService::canonicalUrl($tagListCanon),
             'robots' => intval($page) > 1 ? 'noindex,follow' : '',
         ]);
         if ($json) {
@@ -48,12 +49,13 @@ switch ($action) {
         extract($data);
         $index_page = index_page($page_url, $num, $page, $pagesize);
         $_SESSION['cid'] = 0;
+        $tagDetailCanon = str_replace('{page}', (string)intval($page), (string)$page_url);
         \App\Service\Front\SeoService::apply($conf['seo']['tag'], [
             'name' => $tags['name'],
             'page' => $page,
             'sitename' => $conf['sitename'],
         ], [
-            'url' => \App\Service\Front\SeoService::currentUrl(),
+            'url' => \App\Service\Front\SeoService::canonicalUrl($tagDetailCanon),
             'robots' => intval($page) > 1 ? 'noindex,follow' : '',
         ]);
         if ($json) {

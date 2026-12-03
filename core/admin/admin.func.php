@@ -1,5 +1,5 @@
 <?php 
-define('XN_ADMIN_BIND_IP', array_value($conf, 'admin_bind_ip'));
+define('XN_ADMIN_BIND_IP', intval(array_value($conf, 'admin_bind_ip', 0)));
 /**
  * 生成后台Cookie安全选项（httponly/samesite/secure）
  * @param int $expires 过期时间戳
@@ -8,7 +8,9 @@ define('XN_ADMIN_BIND_IP', array_value($conf, 'admin_bind_ip'));
 function admin_cookie_opt(int $expires): array
 {
     global $conf;
-    $https = (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) != 'off') || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+    $https = function_exists('http_is_https')
+        ? http_is_https(is_array($conf) ? $conf : null, false)
+        : (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off' && (string)$_SERVER['HTTPS'] !== '0');
     $opt = [
         'expires' => $expires,
         'path' => $conf['cookie_path'],
@@ -20,11 +22,17 @@ function admin_cookie_opt(int $expires): array
     return $opt;
 }
 /**
- * 归一化后台 IP 绑定键（同时支持 IPv4 与 IPv6，避免 IPv6 下 $longip 恒为 0 导致绑定失效）
+ * 归一化后台 IP 绑定键：
+ * - admin_bind_ip=1：按网段前缀（IPv4 /24、IPv6 /64）绑定，兼容运营商 CGNAT 漂移与 IPv6 临时隐私地址后缀轮换；
+ * - admin_bind_ip=2：严格单 IP 绑定；
+ * - admin_bind_ip=0：调用方不使用本返回值参与签名（兼容 Cloudflare / 多线 CDN / IPv4↔IPv6 双栈切换）。
  */
 function admin_bind_ip_key(): string
 {
     $raw = (string)(_SERVER('ip') ?: (function_exists('ip') ? ip() : ''));
+    if (function_exists('ip_bind_subnet')) {
+        return ip_bind_subnet($raw, intval(XN_ADMIN_BIND_IP) >= 2);
+    }
     if ($raw !== '' && filter_var($raw, FILTER_VALIDATE_IP)) {
         $bin = @inet_pton($raw);
         if ($bin !== false) {
@@ -35,8 +43,31 @@ function admin_bind_ip_key(): string
     return $raw;
 }
 /**
+ * 校验后台登录Token失败时的统一清理与分流：
+ * - 普通浏览器整页 GET 访问：自动清除残留失效 Cookie 并直接展示登录页（顶部温和提示原因），避免重装/换密钥或过期后卡死在空白报错页；
+ * - POST / AJAX 请求：清除失效 Cookie 并返回明确的 JSON / 消息提示。
+ */
+function admin_token_fail(string $msgKey = 'admin_token_expiry'): void
+{
+    global $conf;
+    $cookieKey = ($conf['cookie_pre'] ?? '') . 'admin_token';
+    admin_token_clean();
+    unset($_COOKIE[$cookieKey]);
+    $msg = lang($msgKey);
+    $isAjax = !empty($_SERVER['json'])
+        || (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && 'xmlhttprequest' === strtolower(trim((string)$_SERVER['HTTP_X_REQUESTED_WITH'])));
+    $reqMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if (!$isAjax && 'GET' === $reqMethod) {
+        $GLOBALS['_admin_login_notice'] = $msg;
+        $_REQUEST[0] = 'index';
+        $_REQUEST[1] = 'login';
+        return;
+    }
+    message(-1, $msg);
+}
+/**
  * 校验后台登录Token
- * 超时3600秒自动退出，1800秒自动续期
+ * 超时7200秒自动退出，每活跃满600秒自动滑动续期
  */
 function admin_token_check(): void
 {
@@ -56,23 +87,27 @@ function admin_token_check(): void
     } else {
         $s = xn_decrypt($admin_token, $key);
         if (empty($s)) {
-            setcookie($conf['cookie_pre'] . 'admin_token', '', admin_cookie_opt($time - 86400));
-            message(-1, lang('admin_token_expiry'));
+            admin_token_fail(XN_ADMIN_BIND_IP ? 'admin_token_error' : 'admin_token_expiry');
+            return;
         }
         // S-7（2026-10-10 审计修复）：令牌绑定 uid + 管理员密码哈希。旧版 2 字段令牌（ip/time）
         // 视为失效（fail-closed），管理员需重新登录一次；改密码/换账号后旧令牌立即失效。
         list($_ip, $_time, $_uid, $_pwd) = array_pad(explode("\t", $s), 4, '');
-        // 后台超过 3600 自动退出；若绑定 IP 则 IP 变化立即退出
-        if ($time - intval($_time) > 3600 || (XN_ADMIN_BIND_IP && $_ip !== $bindIp)) {
-            setcookie($conf['cookie_pre'] . 'admin_token', '', admin_cookie_opt($time - 86400));
-            message(-1, lang('admin_token_expiry'));
+        // 后台闲置超过 7200 秒自动退出；若启用绑定 IP 则网段/IP 变化立即退出
+        if ($time - intval($_time) > 7200) {
+            admin_token_fail('admin_token_expiry');
+            return;
+        }
+        if (XN_ADMIN_BIND_IP && $_ip !== $bindIp) {
+            admin_token_fail('admin_token_error');
+            return;
         }
         // S-7：令牌 uid 必须等于当前会话 uid，且管理员仍存在、密码哈希未变（改密即吊销全部旧令牌）
         $admin_user = intval($_uid) > 0 ? user_read(intval($_uid)) : array();
         if (intval($_uid) < 1 || empty($admin_user) || intval($_uid) !== intval(_SESSION('uid'))
             || !hash_equals(md5((string)$admin_user['password']), (string)$_pwd)) {
-            setcookie($conf['cookie_pre'] . 'admin_token', '', admin_cookie_opt($time - 86400));
-            message(-1, lang('admin_token_expiry'));
+            admin_token_fail('admin_token_expiry');
+            return;
         }
         // 路由层仍会复核权限；在续签前清掉已撤权的后台登录状态，保留前台会员登录。
         if (FALSE === group_access(intval($admin_user['gid']), 'intoadmin')) {
@@ -84,14 +119,14 @@ function admin_token_check(): void
         }
         // R3-6：必须同时持有服务端会话 admin_ok（登录成功写入）；仅伪造 Cookie 不够
         if (1 !== intval(_SESSION('admin_ok'))) {
-            setcookie($conf['cookie_pre'] . 'admin_token', '', admin_cookie_opt($time - 86400));
-            message(-1, lang('admin_token_expiry'));
+            admin_token_fail('admin_token_expiry');
+            return;
         }
-        $time - intval($_time) > 1800 AND admin_token_set(intval($_uid));
+        $time - intval($_time) > 600 AND admin_token_set(intval($_uid));
     }
 }
 /**
- * 设置后台登录Token（有效期3600秒）
+ * 设置后台登录Token（有效期7200秒）
  */
 function admin_token_set(int $uid = 0): void
 {
@@ -105,15 +140,22 @@ function admin_token_set(int $uid = 0): void
     $key = md5((XN_ADMIN_BIND_IP ? $bindIp : '') . $useragent_md5 . xn_key());
     $s = "$bindIp\t$time\t$uid\t" . md5($user['password']);
     $admin_token = xn_encrypt($s, $key);
-    setcookie($conf['cookie_pre'] . 'admin_token', $admin_token, admin_cookie_opt($time + 3600));
+    setcookie($conf['cookie_pre'] . 'admin_token', $admin_token, admin_cookie_opt($time + 7200));
 }
 /**
- * 清除后台登录Token
+ * 清除后台登录Token（同时覆盖默认空路径与根路径，杜绝旧站点残留 Cookie 删不掉的死循环）
  */
 function admin_token_clean(): void
 {
     global $time, $conf;
-    setcookie($conf['cookie_pre'] . 'admin_token', '', admin_cookie_opt($time - 86400));
+    $name = ($conf['cookie_pre'] ?? '') . 'admin_token';
+    $opt = admin_cookie_opt($time - 86400);
+    setcookie($name, '', $opt);
+    if (($opt['path'] ?? '') !== '/') {
+        $rootOpt = $opt;
+        $rootOpt['path'] = '/';
+        setcookie($name, '', $rootOpt);
+    }
 }
 /**
  * 安全获取整数参数（支持范围限制）

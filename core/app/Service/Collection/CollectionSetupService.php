@@ -300,10 +300,14 @@ class CollectionSetupService
         $next = '';
         if ($kind === 'source' && $run !== 'save') {
             $async = $run === 'async_all';
-            if ($async) $_SESSION['collection_cloud_start'] = ['code'=>$key, 'model'=>$plan['model'], 'expires'=>time()+120];
-            $next = $async
-                ? url($plan['model'] === 1 ? 'api-art_list' : 'api-list', ['cloud_start'=>$key], true)
-                : url($plan['model'] === 1 ? 'api-art_api' : 'api-api', ['code'=>$key, 'type'=>$run, 'safe_token'=>bull_token_set((int)_SESSION('uid'), 'admin_api_exec')], true);
+            if ($async) {
+                $_SESSION['collection_cloud_start'] = ['code'=>$key, 'model'=>$plan['model'], 'expires'=>time()+120];
+                $next = url($plan['model'] === 1 ? 'api-art_list' : 'api-list', ['cloud_start'=>$key], true);
+            } else {
+                $collectRoute = $plan['model'] === 1 ? 'api-art_api' : 'api-api';
+                $jobId = ApiExecutionService::issueCollectJob((int)_SESSION('uid'), $collectRoute, (string)$key, (string)$run);
+                $next = url($collectRoute, ['code'=>$key, 'type'=>$run, 'job'=>$jobId], true);
+            }
         }
         return ['created'=>$created,'parents_created'=>$implicitCreated,'bound'=>$bound,'skipped'=>count($rows)-count($selected), 'next'=>$next];
     }

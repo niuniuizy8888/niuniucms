@@ -11,21 +11,24 @@
             <div class="card-body">
                 <form action="<?php echo url('set-rm', '', TRUE);?>" method="post" id="form">
                     <?php echo $input['safe_token'];?>
-                    <div class="row g-3" style="max-width:400px;">
+                    <div class="row g-3" style="max-width:520px;">
+                        <div class="col-12">
+                            <div class="nn-callout warn mb-0">
+                                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                                <div><strong>高危不可逆操作：</strong>将清空全站视频、文章、分类、标签、友链、排行及采集/播放器绑定配置（管理员与用户组账号保留）。</div>
+                            </div>
+                        </div>
                         <div class="col-12 d-flex align-items-center gap-3">
-                            <label class="form-label mb-0">清空所有数据：</label>
+                            <label class="form-label mb-0">勾选确认清空：</label>
                             <?php echo $input['clear_data'];?>
                         </div>
                         <div class="col-12">
-                            <p class="text-danger fw-semibold">谨慎操作 — 数据无价。仅超级管理员可执行；请在下方输入「清空」确认。</p>
-                        </div>
-                        <div class="col-12">
-                            <label class="form-label">确认词</label>
+                            <label class="form-label">输入确认词</label>
                             <?php echo $input['confirm_word'];?>
-                            <div class="form-text">请输入「清空」两个字</div>
+                            <div class="form-text">请在上方输入框填写「清空」两个字（仅超级管理员可执行）</div>
                         </div>
                         <div class="col-12">
-                            <button type="submit" class="btn btn-danger" id="submit" data-loading-text="<?php echo lang('submiting');?>..."><?php echo lang('confirm');?></button>
+                            <button type="submit" class="btn btn-danger" id="submit" data-loading-text="正在清空数据...">确认清空全站数据</button>
                         </div>
                     </div>
                 </form>
@@ -37,15 +40,32 @@
 <script>
 var jform = $('#form');
 jform.on('submit', function() {
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    var postdata = jform.serialize();
-    $.xpost(jform.attr('action'), postdata, function(code, message) {
-        if(code == 0) { $.alert(message); jsubmit.text(message).delay(1000).location(); }
-        else if(xn.is_number(code)) { $.alert(message); jsubmit.button('reset'); }
-        else { jform.find('[name="'+code+'"]').fieldAlert(message).focus(); jsubmit.button('reset'); }
+    var word = $.trim(String(jform.find('[name="confirm_word"]').val() || ''));
+    var checked = jform.find('input[name="clear_data"]').is(':checked');
+    if (!checked) { window.showToast('请先勾选“确认清空”复选框', 'warning'); return false; }
+    if (word !== '清空') { jform.find('[name="confirm_word"]').fieldAlert('请输入「清空」两个字确认').focus(); return false; }
+    window.nnConfirm({
+        title: '最后确认：清空全站数据？',
+        message: '此操作将立即清空视频、文章、分类、标签及采集绑定且无法撤销。确定继续吗？',
+        tone: 'danger',
+        confirmText: '立即清空'
+    }, function () {
+        jform.reset();
+        var jsubmit = jform.find('#submit');
+        jsubmit.button('loading');
+        $.xpost(jform.attr('action'), jform.serialize(), function(code, message) {
+            if (code == 0) {
+                jsubmit.text('已清空');
+                if (window.showToast) window.showToast(message || '全站数据清理完成', 'success');
+                setTimeout(function(){ window.location.reload(); }, 900);
+            } else if (xn.is_number(code)) {
+                $.alert(message);
+                jsubmit.button('reset');
+            } else {
+                jform.find('[name="'+code+'"]').fieldAlert(message).focus();
+                jsubmit.button('reset');
+            }
+        });
     });
     return false;
 });

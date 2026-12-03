@@ -58,9 +58,9 @@
                 <div class="ms-auto d-flex gap-2 align-items-center">
                     <a href="<?php echo xn_h(url('vod-category_review', '', TRUE)); ?>" class="btn btn-secondary btn-sm">分类核对</a>
                     <div class="card-actions">
-                        <form method="post" action="<?php echo url('vod-poster', '', TRUE); ?>" style="display:inline;">
+                        <form method="post" action="<?php echo url('vod-poster', '', TRUE); ?>" class="ajaxform d-inline" data-confirm-title="同步更新轮播海报" data-confirm-tone="primary" data-confirm-btn="开始同步" data-confirm="确认扫描并同步视频轮播海报数据吗？完成后将自动打开海报列表。">
                             <input type="hidden" name="safe_token" value="<?php echo htmlspecialchars($poster_token ?? '', ENT_QUOTES, 'UTF-8'); ?>">
-                            <button type="submit" class="btn btn-primary btn-sm"><svg style="margin:-2px 4px 0 0" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>海报更新</button>
+                            <button type="submit" class="btn btn-primary btn-sm"><svg aria-hidden="true" style="margin:-2px 4px 0 0" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>海报更新</button>
                         </form>
                     </div>
                     
@@ -214,18 +214,31 @@ function vodRowCheckboxes() {
 function selectedVodIds() {
     return vodRowCheckboxes().filter(function(){ return this.checked; }).map(function(){ return $(this).val(); }).get();
 }
-function executeVodBatch(action) {
-    var ids = selectedVodIds();
-    if(ids.length < 1) { window.showToast("<?php echo lang('please_check_delete_vod');?>", 'warning'); return; }
-    if(action == 'delete' && !window.confirm("<?php echo lang('vod_delete_confirm');?>")) return false;
+function sendVodBatchRequest(ids, action) {
     $.xpost(xn.url('vod-batch', '', true), {ids: ids.join(','), batch_action: action, safe_token: '<?php echo $safe_token; ?>'}, function (code, message) {
         if (code == 0) {
-            $.alert(message, 1);
-            window.setTimeout(function(){ window.location.reload(); }, 800);
+            if (window.showToast) window.showToast(message || '批量操作成功', 'success');
+            window.setTimeout(function(){ window.location.reload(); }, 650);
         } else {
             $.alert(message);
         }
     });
+}
+function executeVodBatch(action) {
+    var ids = selectedVodIds();
+    if(ids.length < 1) { window.showToast("<?php echo lang('please_check_delete_vod');?>", 'warning'); return; }
+    if(action == 'delete') {
+        window.nnConfirm({
+            title: '确认批量删除视频？',
+            message: '已勾选 ' + ids.length + ' 部视频，' + <?php echo json_encode((string)lang('vod_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>,
+            tone: 'danger',
+            confirmText: '删除所选 (' + ids.length + ')'
+        }, function () {
+            sendVodBatchRequest(ids, action);
+        });
+        return;
+    }
+    sendVodBatchRequest(ids, action);
 }
 jconfirm.on('click', function(){ executeVodBatch('delete'); });
 jbatch.on('click', function () {
@@ -234,10 +247,23 @@ jbatch.on('click', function () {
     executeVodBatch(action);
 });
 $('body').on('click', 'a.del-one', function(){
-    if(!window.confirm("<?php echo lang('vod_delete_confirm');?>")) return false;
     var vid = $(this).data('vid'), jtr = $(this).parents('tr');
-    $.xpost(xn.url('vod-del', '', true), {vid: vid, safe_token: '<?php echo $safe_token??''; ?>'}, function(code, message){
-        if(code == 0){ jtr.remove(); syncBatchBar(); } else { $.alert(message); }
+    window.nnConfirm({
+        title: '确认删除视频？',
+        message: <?php echo json_encode((string)lang('vod_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>,
+        tone: 'danger',
+        confirmText: '确认删除'
+    }, function () {
+        $.xpost(xn.url('vod-del', '', true), {vid: vid, safe_token: '<?php echo $safe_token??''; ?>'}, function(code, message){
+            if(code == 0){
+                if (window.showToast) window.showToast('已移入回收站', 'success');
+                jtr.fadeOut(160, function(){
+                    jtr.remove();
+                    syncBatchBar();
+                    if (jvodlist.find('tr').length === 0) window.location.reload();
+                });
+            } else { $.alert(message); }
+        });
     });
     return false;
 });

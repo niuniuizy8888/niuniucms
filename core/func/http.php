@@ -6,6 +6,25 @@
  * 注：https_request() 仍在 core/func/misc.php（经 _curl_setup 过同一道闸），save_image()/http_post()/
  * https_get()/http_multi_get() 本仓不存在，勿再按旧清单去找。
  */
+if (!function_exists('outbound_default_ua')) {
+    /**
+     * 出站统一 User-Agent：默认采用固定的桌面浏览器标准 UA（兼容第三方资源站 WAF），
+     * 可通过 conf['outbound_ua'] 覆盖，禁止透传当前访客的真实 HTTP_USER_AGENT。
+     */
+    function outbound_default_ua(): string
+    {
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
+        if (!is_array($conf)) {
+            $conf = (isset($GLOBALS['conf']) && is_array($GLOBALS['conf'])) ? $GLOBALS['conf'] : array();
+        }
+        if (!empty($conf['outbound_ua']) && is_string($conf['outbound_ua'])) {
+            $custom = trim((string)preg_replace('/[\r\n\x00-\x1F\x7F]+/', ' ', $conf['outbound_ua']));
+            if ($custom !== '') return $custom;
+        }
+        return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    }
+}
+
 function http_get($url, $cookie = '', $timeout = 30, $times = 3, $context = '')
 {
     // Streams resolve the hostname again after validation; require IP-pinned cURL.
@@ -70,7 +89,7 @@ function https_post($url, $post = '', $cookie = '', $timeout = 30, $method = 'PO
     is_array($post) and $post = http_build_query($post);
     is_array($cookie) and $cookie = http_build_query($cookie);
     curl_setopt($ch, CURLOPT_HEADER, false);
-    curl_setopt($ch, CURLOPT_USERAGENT, (string)_SERVER('HTTP_USER_AGENT'));
+    curl_setopt($ch, CURLOPT_USERAGENT, outbound_default_ua());
     if ('POST' === $method) {
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $post);
@@ -385,10 +404,15 @@ function outbound_curl_exec(&$ch, &$url, $timeout, $max_redirects = 5, $msMode =
             curl_setopt($ch, CURLOPT_HTTPGET, true);
             curl_setopt($ch, CURLOPT_POSTFIELDS, '');
         }
-        // 跨源跳转剥离 Cookie / Authorization 头
+        // 跨源跳转剥离 Cookie / Authorization 头；跨源 307/308 同步清空 POST 载荷转为 GET，防敏感表单体跨域泄露
         if (outbound_origin($next) !== outbound_origin($url)) {
             curl_setopt($ch, CURLOPT_COOKIE, '');
             curl_setopt($ch, CURLOPT_HTTPHEADER, array('Cookie:', 'Authorization:'));
+            if (in_array($code, array(307, 308), TRUE)) {
+                curl_setopt($ch, CURLOPT_POST, false);
+                curl_setopt($ch, CURLOPT_HTTPGET, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, '');
+            }
         }
         $url = $next;
     }
@@ -467,7 +491,7 @@ function https_request_multi(array $urls, $timeout = 10, $max_redirects = 5, $ma
         curl_setopt($ch, CURLOPT_MAXREDIRS, 0);
         curl_setopt($ch, CURLOPT_TIMEOUT, max(1, min($timeout, (int)ceil($deadline - microtime(true)))));
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, min(5, $timeout));
-        curl_setopt($ch, CURLOPT_USERAGENT, _SERVER('HTTP_USER_AGENT'));
+        curl_setopt($ch, CURLOPT_USERAGENT, outbound_default_ua());
         curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch2, $chunk) use (&$meta, $keyOf, $max_bytes, $max_total_bytes, &$received_total, &$budget_exhausted) {
             $k2 = $keyOf($ch2);
             if (!isset($meta[$k2])) return 0;

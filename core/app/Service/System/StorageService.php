@@ -65,6 +65,9 @@ class StorageService
         if ($size <= 0 || $size > $maxBytes) {
             return false;
         }
+        if ($subdir !== '' && !preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $subdir)) {
+            return false;
+        }
         $ext = strtolower(pathinfo($file['name'] ?? '', PATHINFO_EXTENSION));
         if ($ext === '' && $extOverride !== '') {
             $ext = strtolower($extOverride);
@@ -135,6 +138,9 @@ class StorageService
     public static function saveBinary(string $binary, string $ext, string $subdir = '')
     {
         if (empty($binary) || strlen($binary) > 5242880) {
+            return false;
+        }
+        if ($subdir !== '' && !preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $subdir)) {
             return false;
         }
         $ext = strtolower($ext);

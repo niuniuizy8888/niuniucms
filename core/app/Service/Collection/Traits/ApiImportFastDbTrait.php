@@ -6,13 +6,16 @@ namespace App\Service\Collection\Traits;
  */
 trait ApiImportFastDbTrait
 {
+    private const FASTDB_MAX_BYTES = 67108864;
+    private const FASTDB_SNAPSHOT_TTL = 3600;
+
     /** Read-only preview uses the same matching and play-update planner as normal collection. */
-    public static function fastDbPreview(string $code, int $sample_limit = 12, string $update_scope = 'all'): array
+    public static function fastDbPreview(string $code, int $sample_limit = 12, string $update_scope = 'all', bool $force_refresh = false): array
     {
         $sample_limit = max(1, $sample_limit);
         $preview = ['total'=>0,'importable'=>0,'updatable'=>0,'unchanged'=>0,'unbound'=>0,
             'samples'=>['importable'=>[],'updatable'=>[],'unchanged'=>[],'unbound'=>[]], 'unbound_types'=>[]];
-        $items = self::fastDbLoadList($code);
+        $items = self::fastDbLoadList($code, true, $force_refresh);
         foreach (\App\Service\Collection\ApiExecutionService::previewFastVideoData($items, $code, $update_scope) as $row) {
             $status = $row['status']; $preview['total']++; $preview[$status]++;
             if ($status === 'unbound' && $row['type_name'] !== '') $preview['unbound_types'][$row['type_name']] = $row['type_name'];
@@ -20,6 +23,27 @@ trait ApiImportFastDbTrait
         }
         $preview['unbound_types'] = array_values($preview['unbound_types']);
         return $preview;
+    }
+
+    public static function fastDbSnapshotFile(string $code): string
+    {
+        if (!preg_match('#^[a-zA-Z0-9_\-]+$#', $code)) {
+            message(-1, '非法的采集源标识');
+        }
+        return APP_PATH . 'runtime/' . $code . '.json';
+    }
+
+    public static function fastDbSnapshotDigest(string $code): string
+    {
+        $conffile = self::fastDbSnapshotFile($code);
+        if (!is_file($conffile)) {
+            self::fastDbLoadList($code, true, false);
+        }
+        $digest = @hash_file('sha256', $conffile);
+        if (!is_string($digest) || $digest === '') {
+            throw new \RuntimeException('无法计算快速采集数据摘要，请重试');
+        }
+        return $digest;
     }
 
     /** The batch's saved policy is authoritative; client policy fields are compatibility-only. */
@@ -30,9 +54,17 @@ trait ApiImportFastDbTrait
             $state = \App\Service\Collection\CollectionBatchStateService::read($batch_id);
             $replay = \App\Service\Collection\CollectionBatchStateService::validate($batch, $state, $code, $page);
             if ($replay !== null) return $replay;
-            $items = self::fastDbLoadList($state['code']);
-            $digest = hash('sha256', json_encode($items, JSON_THROW_ON_ERROR));
-            if (isset($state['digest']) && !hash_equals($state['digest'], $digest)) throw new \RuntimeException('快速采集数据已变化，已导入内容保留；请重新创建批次');
+            // import 执行期严禁自动 TTL 刷新，防止中途快照变更导致 digest 不一致中断批次
+            $items = self::fastDbLoadList($state['code'], false, false);
+            $digest = self::fastDbSnapshotDigest($state['code']);
+            if (isset($state['digest']) && !hash_equals($state['digest'], $digest)) {
+                // 兼容升级前存量批次（旧批次摘要基于 json_encode($items)）
+                $legacyDigest = hash('sha256', json_encode($items, JSON_THROW_ON_ERROR));
+                if (!hash_equals($state['digest'], $legacyDigest)) {
+                    throw new \RuntimeException('快速采集数据已变化，已导入内容保留；请重新创建批次');
+                }
+                $digest = $state['digest'];
+            }
             $state['digest'] = $digest;
             $limit = (int)$state['limit']; $total = count($items); $maxPage = max(1, (int)ceil($total / $limit));
             if ($page > $maxPage) throw new \RuntimeException('采集页码超出数据范围');
@@ -72,46 +104,79 @@ trait ApiImportFastDbTrait
     }
 
     /**
-     * 读取采集源的快速入库数据列表：优先本地缓存 runtime/<code>.json；缺失时经商店通道
-     * （fast_down 或 {cloud_api}fast/<code>.json）http_get 下载，**仅解析出 list 才落盘**
-     * （防 404 HTML 被永久缓存的自锁，注释在案）。cloud_api 未配置 = fail-closed 直接报错。
-     * @param string $code 采集源编码；限定 [a-zA-Z0-9_-]+（防路径穿越），非法即 message(-1) 中断
-     * @return array<int, array> 采集源行列表（vod_id/vod_name/type_name/vod_time 等接口字段）
-     *         失败路径均经 message(-1, ...) 中断请求，正常返回必为非空 list
+     * 读取采集源的快速入库数据列表：流式下载到独立临时文件、校验非空 list 后原子 rename 落盘；
+     * 仅在 preview/prepare 阶段允许 TTL 刷新或手动强制刷新，import 阶段固定读取既有快照。
      */
-    public static function fastDbLoadList(string $code): array
+    public static function fastDbLoadList(string $code, bool $allowRefresh = false, bool $forceRefresh = false): array
     {
-        // code 仅允许安全字符，防止路径穿越 runtime/{code}.json
-        if (!preg_match('#^[a-zA-Z0-9_\-]+$#', $code)) {
-            message(-1, '非法的采集源标识');
-        }
-        $conffile = APP_PATH . 'runtime/' . $code . '.json';
-        // 修复：统一走 cloudPayload()——商店返回**不加密**（原先的 core_decrypt 在此恒返空）。
-        // 缺省地址为**商店主机** `{cloud_api}fast/<code>.json`（域名来自配置项 cloud_host）。
-        $cb = \App\Service\System\CloudOpsService::storeBase();
-        $arrlist = \App\Service\System\CloudOpsService::cloudPayload()['api'] ?? array();
-        if (!empty($arrlist[$code]['fast_down'])) {
-            $fast_url = \App\Service\System\CloudOpsService::storeUrl($arrlist[$code]['fast_down']);
-        } else {
-            $fast_url = ('' !== $cb) ? $cb . 'fast/' . $code . '.json' : '';
-        }
-        if ('' === $fast_url) {
-            message(-1, '未配置云端地址（cloud_api），无法获取快速入库数据');
-        }
-        if (!is_file($conffile)) {
-            $res_json = http_get($fast_url, '', 30, 3, 'cloud');
-            // 修复（自锁面）：原实现把**任何**响应体直接落盘 runtime/<code>.json，
-            // 且该文件无 TTL、只在 !is_file 时重取 ⇒ 商店缺 /fast/<code>.json 时（实测 404）会把
-            // 404 HTML 永久缓存下来，之后永远解析失败、必须手工删文件才能恢复。
-            // 现只落盘**可解析出 list 的 JSON**，否则直接报错且不写盘（下一次请求仍会重试）。
-            $probe = xn_json_decode((string)$res_json);
-            if (!is_array($probe) || empty($probe['list'])) {
-                message(-1, "该采集源未提供快速入库数据（{$fast_url} 无有效 list）——请改用「采集」，或联系商店侧上架 fast 数据");
+        $conffile = self::fastDbSnapshotFile($code);
+        $hasLocal = is_file($conffile);
+        $needDownload = !$hasLocal;
+        if ($hasLocal && $allowRefresh) {
+            $mtime = @filemtime($conffile);
+            if ($forceRefresh || ($mtime !== false && (time() - (int)$mtime) > self::FASTDB_SNAPSHOT_TTL)) {
+                $needDownload = true;
             }
-            file_put_contents($conffile, $res_json);
         }
-        $arr = xn_json_decode(file_get_contents($conffile));
-        if (empty($arr['list'])) {
+        if ($needDownload) {
+            $cb = \App\Service\System\CloudOpsService::storeBase();
+            $arrlist = \App\Service\System\CloudOpsService::cloudPayload()['api'] ?? array();
+            if (!empty($arrlist[$code]['fast_down'])) {
+                $fast_url = \App\Service\System\CloudOpsService::storeUrl($arrlist[$code]['fast_down']);
+            } else {
+                $fast_url = ('' !== $cb) ? $cb . 'fast/' . $code . '.json' : '';
+            }
+            if ('' === $fast_url) {
+                if ($hasLocal && !$forceRefresh) {
+                    $needDownload = false;
+                } else {
+                    message(-1, '未配置云端地址（cloud_api），无法获取快速入库数据');
+                }
+            }
+        }
+        if ($needDownload) {
+            $dir = dirname($conffile);
+            if (!is_dir($dir)) @mkdir($dir, 0755, true);
+            $stageFile = $conffile . '.dl.' . getmypid() . '.' . bin2hex(random_bytes(4)) . '.tmp';
+            $dl = function_exists('http_download_to_file')
+                ? http_download_to_file($fast_url, $stageFile, self::FASTDB_MAX_BYTES, 60, 3, '', 90, 'cloud')
+                : array('ok' => false, 'error' => 'no_downloader');
+            $validList = null;
+            if (!empty($dl['ok']) && is_file($stageFile)) {
+                $sz = @filesize($stageFile);
+                if ($sz !== false && $sz > 0 && $sz <= self::FASTDB_MAX_BYTES) {
+                    $rawStage = @file_get_contents($stageFile);
+                    $probe = is_string($rawStage) ? xn_json_decode($rawStage) : null;
+                    if (is_array($probe) && !empty($probe['list']) && is_array($probe['list'])) {
+                        $validList = $probe['list'];
+                    }
+                }
+            }
+            if ($validList !== null) {
+                $renamed = @rename($stageFile, $conffile);
+                if (!$renamed) {
+                    $renamed = @copy($stageFile, $conffile);
+                    @unlink($stageFile);
+                }
+                clearstatcache(true, $conffile);
+                if ($renamed) {
+                    return $validList;
+                }
+            } else {
+                @unlink($stageFile);
+            }
+            if (!$hasLocal || $forceRefresh) {
+                $errReason = ($dl['error'] ?? '') === 'too_big' ? '快速数据包体积超过 64MB 安全上限' : "{$fast_url} 无有效 list";
+                message(-1, "该采集源未提供快速入库数据（{$errReason}）——请改用「采集」，或联系商店侧上架 fast 数据");
+            }
+        }
+        clearstatcache(true, $conffile);
+        $fsize = @filesize($conffile);
+        if ($fsize === false || $fsize <= 0 || $fsize > self::FASTDB_MAX_BYTES) {
+            message(-1, "快速入库快照文件不可读或超出 64MB 限制（{$code}）");
+        }
+        $arr = xn_json_decode((string)file_get_contents($conffile));
+        if (empty($arr['list']) || !is_array($arr['list'])) {
             message(-1, "请联系客服处理无法获取 {$code} json数据");
         }
         return $arr['list'];

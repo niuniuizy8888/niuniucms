@@ -2,33 +2,33 @@
 <div class="main-content app-content">
     <div class="side-app">
 
-        <div class="modal fade" id="cate-post">
-            <div class="modal-dialog" role="document">
+        <div class="modal fade" id="cate-post" tabindex="-1" aria-labelledby="catePostTitle">
+            <div class="modal-dialog modal-dialog-centered" role="document">
                 <div class="modal-content">
                     <div class="modal-header">
-                        <h6 class="modal-title">添加分类</h6>
-                        <button class="btn-close" data-bs-dismiss="modal" aria-label="Close">×</button>
+                        <h6 class="modal-title" id="catePostTitle">添加分类</h6>
+                        <button class="btn-close" data-bs-dismiss="modal" aria-label="关闭">×</button>
                     </div>
-                    <div class="modal-body">
-                        <form action="<?php echo url('cate-create');?>" method="post" id="formp">
+                    <form action="<?php echo url('cate-create', '', TRUE);?>" method="post" id="formp">
+                        <div class="modal-body">
                             <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                             <div class="row g-3">
                                 <div class="col-md-6">
                                     <div class="form-group">
-                                        <label class="form-label">分类名称 <span class="required">*</span></label>
-                                        <input type="text" name="name" class="form-control" placeholder="分类名称">
+                                        <label class="form-label" for="cateCreateName">分类名称 <span class="required">*</span></label>
+                                        <input type="text" id="cateCreateName" name="name" class="form-control" placeholder="例如：动作片" required>
                                     </div>
                                 </div>
                                 <div class="col-md-6">
                                     <div class="form-group">
-                                        <label class="form-label">URL别名 <span class="required">*</span></label>
-                                        <input type="text" name="alias" class="form-control" placeholder="URL别名">
+                                        <label class="form-label" for="cateCreateAlias">URL 别名 <span class="required">*</span></label>
+                                        <input type="text" id="cateCreateAlias" name="alias" class="form-control" placeholder="字母/数字/下划线，如 action" required>
                                     </div>
                                 </div>
                                 <div class="col-md-6">
                                     <div class="form-group">
-                                        <label class="form-label">类型</label>
-                                        <select name="model" class="form-control">
+                                        <label class="form-label" for="cateCreateModel">内容模型</label>
+                                        <select id="cateCreateModel" name="model" class="form-control">
                                             <option value="0" selected>视频</option>
                                             <option value="1">文章</option>
                                         </select>
@@ -36,8 +36,8 @@
                                 </div>
                                 <div class="col-md-6">
                                     <div class="form-group">
-                                        <label class="form-label">上级分类</label>
-                                        <select name="category" class="form-control">
+                                        <label class="form-label" for="cateCreateParent">上级分类</label>
+                                        <select id="cateCreateParent" name="category" class="form-control">
                                             <option value="0" selected>顶级分类</option>
                                             <?php if ($arrlist) { foreach($arrlist as $_cid=>$_cate) { ?>
                                             <option value="<?php echo $_cid;?>"><?php echo xn_h(htmlspecialchars_decode((string)$_cate['name'], ENT_QUOTES));?></option>
@@ -45,62 +45,49 @@
                                         </select>
                                     </div>
                                 </div>
-                                <div class="col-md-6">
-                                    <label class="form-label">导航显示</label>
+                                <div class="col-md-12">
+                                    <label class="form-label">导航栏显示</label>
                                     <div class="d-flex gap-3 mt-1">
-                                        <label><input type="radio" name="nav_display" value="1" checked> 是</label>
-                                        <label><input type="radio" name="nav_display" value="0"> 否</label>
+                                        <label><input type="radio" name="nav_display" value="1" checked> 显示</label>
+                                        <label><input type="radio" name="nav_display" value="0"> 隐藏</label>
                                     </div>
                                 </div>
                             </div>
-                            <button type="submit" class="btn btn-success mt-3 w-100" id="submitp">提交</button>
-                        </form>
-                    </div>
-                    <div class="modal-footer">
-                        <button class="btn btn-secondary" data-bs-dismiss="modal" type="button">关闭</button>
-                    </div>
+                        </div>
+                        <div class="modal-footer">
+                            <button class="btn btn-secondary" data-bs-dismiss="modal" type="button">取消</button>
+                            <button type="submit" class="btn btn-primary" id="submitp" data-loading-text="创建中...">确认添加</button>
+                        </div>
+                    </form>
                 </div>
             </div>
         </div>
 
         <div class="card">
             <div class="card-header">
-                <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></div>
+                <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></div>
                 <h3 class="card-title">分类列表</h3>
+                <span class="badge bg-secondary" id="cateTotalBadge">共 <?php echo intval($cate_total ?? 0); ?> 项</span>
                 <div class="card-actions">
-                    <button type="button" class="btn btn-success" data-bs-toggle="modal" data-bs-target="#cate-post">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#cate-post">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                         添加分类
                     </button>
                     <div class="dropdown d-inline">
-                        <button class="btn btn-secondary" data-bs-toggle="dropdown">选择导入分类 ▾</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-bs-toggle="dropdown">选择导入分类 ▾</button>
                         <div class="dropdown-menu dropdown-menu-end">
-                            <button class="dropdown-item" data-setup-kind="template" data-setup-key="v">影视分类</button>
-                            <button class="dropdown-item" data-setup-kind="template" data-setup-key="x">X 分类</button>
-                            <button class="dropdown-item" data-setup-kind="template" data-setup-key="art">文章分类</button>
+                            <button type="button" class="dropdown-item" data-setup-kind="template" data-setup-key="v">影视分类</button>
+                            <button type="button" class="dropdown-item" data-setup-kind="template" data-setup-key="x">X 分类</button>
+                            <button type="button" class="dropdown-item" data-setup-kind="template" data-setup-key="art">文章分类</button>
                         </div>
                     </div>
-                    <form action="<?php echo url('api-del', '', TRUE); ?>" method="post" class="d-inline" onsubmit="return cateClearGuard(this);">
-                        <input type="hidden" name="safe_token" value="<?php echo $del_token; ?>">
-                        <input type="hidden" name="force" value="0">
-                        <button type="submit" class="btn btn-outline-danger">清空分类</button>
-                    </form>
-                    <script>
-                    // 与「采集接口」页同一套防误删确认：本按钮打的是同一个后端动作（清空整张栏目表）
-                    var XN_CATE_TOTAL = <?php echo intval($cate_total ?? 0); ?>;
-                    var XN_VOD_TOTAL = <?php echo intval($vod_total ?? 0); ?>;
-                    var XN_ART_TOTAL = <?php echo intval($art_total ?? 0); ?>;
-                    function cateClearGuard(form) {
-                        if (!window.confirm('「清空分类」是全站级操作，不是删除当前这一条：\n\n・栏目 ' + XN_CATE_TOTAL + ' 个 → 全部删除\n・视频 ' + XN_VOD_TOTAL + ' 个、文章 ' + XN_ART_TOTAL + ' 篇的分类归属会同时失效\n・前台表现为：详情页 500、播放/列表页 404\n\n系统会先在 runtime/backup/ 生成一份可回灌的备份（写不进备份就不会执行）。\n只想调整个别栏目请改用下面的「删除」，不要点这个按钮。')) return false;
-                        var typed = window.prompt('最后一道确认：请输入两个字「' + '清空' + '」');
-                        if (String(typed).replace(/\s/g, '') !== '清空') {
-                            window.alert('已取消：未输入「清空」。');
-                            return false;
-                        }
-                        form.force.value = '1';
-                        return true;
-                    }
-                    </script>
+                    <button type="button" class="btn btn-outline-danger btn-sm" id="btnOpenCateClear"
+                        data-clear-url="<?php echo xn_h(url('api-del', '', TRUE)); ?>"
+                        data-clear-token="<?php echo xn_h($del_token ?? ''); ?>"
+                        <?php echo empty($cate_total) ? 'disabled title="当前暂无分类可清空"' : ''; ?>>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        清空分类
+                    </button>
                 </div>
             </div>
             <div class="card-body p-0">
@@ -110,39 +97,73 @@
                         <table class="table table-striped">
                             <thead>
                                 <tr>
-                                    <th class="text-center" style="width:80px;">排序</th>
+                                    <th class="text-center" style="width:86px;">排序</th>
+                                    <th class="text-center" style="width:72px;">ID</th>
                                     <th>分类名称</th>
-                                    <th class="text-center" style="width:80px;">导航</th>
-                                    <th class="text-center" style="width:80px;">编辑</th>
-                                    <th class="text-center" style="width:80px;">删除</th>
+                                    <th class="text-center" style="width:96px;">类型</th>
+                                    <th style="width:160px;">URL 别名</th>
+                                    <th class="text-center" style="width:86px;">导航</th>
+                                    <th class="text-end" style="width:108px;">操作</th>
                                 </tr>
                             </thead>
-                            <tbody>
-                                <?php if ($categoryRows) { foreach ($categoryRows as $_cid => $_cate) { ?>
-                                <tr cid="<?php echo $_cid; ?>">
+                            <tbody id="cateTableBody">
+                                <?php if ($categoryRows) { foreach ($categoryRows as $_cid => $_cate) {
+                                    $_isSinglePage = ((int)($_cate['category'] ?? 0) === 2);
+                                    $_isChannel = ((int)($_cate['category'] ?? 0) === 1);
+                                    $_isArtModel = ((int)($_cate['model'] ?? 0) === 1);
+                                    $_cleanName = xn_h(htmlspecialchars_decode((string)$_cate['name'], ENT_QUOTES));
+                                ?>
+                                <tr cid="<?php echo $_cid; ?>" data-cate-name="<?php echo $_cleanName; ?>">
                                     <td class="text-center">
                                         <input type="hidden" name="cid[<?php echo $_cid; ?>]" value="<?php echo $_cid; ?>">
-                                        <input type="text" class="form-control form-control-sm" name="rank[<?php echo $_cid; ?>]" value="<?php echo $_cate['rank']; ?>" style="width:60px;display:inline-block;">
+                                        <input type="text" class="form-control form-control-sm text-center" name="rank[<?php echo $_cid; ?>]" value="<?php echo intval($_cate['rank']); ?>" style="width:60px;display:inline-block;" aria-label="排序 <?php echo $_cleanName; ?>">
                                     </td>
-                                    <td style="padding-inline-start:<?php echo 12 + 16 * min(8, $_cate['depth']); ?>px">
-                                        <?php if ($_cate['depth']) { ?><span class="text-muted me-1">├</span><?php } ?>
-                                        <span class="<?php echo $_cate['depth'] ? '' : 'fw-bold'; ?>"><?php echo xn_h(htmlspecialchars_decode($_cate['name'], ENT_QUOTES)); ?></span>
-                                        <?php if ((int)$_cate['category'] === 1) { ?><span class="badge bg-primary text-xs">频道</span><?php } ?>
+                                    <td class="text-center text-muted font-monospace text-xs">#<?php echo intval($_cid); ?></td>
+                                    <td style="padding-inline-start:<?php echo 16 + 18 * min(8, intval($_cate['depth'])); ?>px;white-space:nowrap;">
+                                        <span class="d-inline-flex align-items-center gap-1">
+                                            <?php if ($_cate['depth']) { ?><span class="text-muted">├─</span><?php } ?>
+                                            <span class="<?php echo $_cate['depth'] ? '' : 'fw-bold'; ?>"><?php echo $_cleanName; ?></span>
+                                            <?php if ($_isChannel) { ?><span class="badge bg-primary text-xs">频道</span><?php } ?>
+                                        </span>
                                     </td>
-                                    <td class="text-center"><?php if ($_cate['nav_display']) echo '<span class="badge bg-success">是</span>'; else echo '<span class="badge bg-secondary">否</span>'; ?></td>
                                     <td class="text-center">
-                                        <?php if ((int)$_cate['category'] !== 1 || empty($_cate['son'])) { ?>
-                                        <a href="<?php echo url('cate-update', array('cid' => $_cate['cid']), TRUE);?>" class="icon-btn" title="编辑"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></a>
+                                        <?php if ($_isSinglePage) { ?>
+                                            <span class="badge bg-secondary">单页</span>
+                                        <?php } elseif ($_isArtModel) { ?>
+                                            <span class="badge bg-success">文章</span>
+                                        <?php } else { ?>
+                                            <span class="badge bg-primary">视频</span>
                                         <?php } ?>
                                     </td>
-                                    <td class="text-center"><a data-href="<?php echo url('cate-del', array('cid' => $_cate['cid']), TRUE);?>" href="javascript:void(0);" class="icon-btn danger delete" title="删除"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></a></td>
+                                    <td>
+                                        <?php if ($_isSinglePage && !empty($_cate['seo_des'])) { ?>
+                                            <code class="text-xs text-muted">page-<?php echo xn_h((string)$_cate['seo_des']); ?></code>
+                                        <?php } elseif (!empty($_cate['alias'])) { ?>
+                                            <code class="text-xs text-muted"><?php echo xn_h((string)$_cate['alias']); ?></code>
+                                        <?php } else { ?>
+                                            <span class="text-muted text-xs">—</span>
+                                        <?php } ?>
+                                    </td>
+                                    <td class="text-center"><?php if ($_cate['nav_display']) echo '<span class="badge bg-success">显示</span>'; else echo '<span class="badge bg-secondary">隐藏</span>'; ?></td>
+                                    <td class="text-end">
+                                        <div class="row-actions">
+                                            <?php if (!$_isChannel || empty($_cate['son'])) { ?>
+                                            <a href="<?php echo url('cate-update', array('cid' => $_cate['cid']), TRUE);?>" class="icon-btn" title="编辑分类" aria-label="编辑 <?php echo $_cleanName; ?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></a>
+                                            <?php } ?>
+                                            <a data-href="<?php echo url('cate-del', array('cid' => $_cate['cid']), TRUE);?>" href="javascript:void(0);" class="icon-btn danger delete" title="删除分类" aria-label="删除 <?php echo $_cleanName; ?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></a>
+                                        </div>
+                                    </td>
                                 </tr>
                                 <?php } } else { ?>
-                                <tr><td colspan="5">
+                                <tr id="cateEmptyRow"><td colspan="7">
                                     <div class="empty-state">
-                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                                        <h4>暂无分类</h4>
-                                        <p>点击上方"添加分类"按钮创建第一个分类</p>
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                                        <h4>暂无栏目分类</h4>
+                                        <p class="text-muted mb-3">您可以手动添加分类，或一键导入标准影视/文章栏目结构</p>
+                                        <div class="d-flex justify-content-center gap-2">
+                                            <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#cate-post">+ 添加分类</button>
+                                            <button type="button" class="btn btn-secondary btn-sm" data-setup-kind="template" data-setup-key="v">导入影视分类</button>
+                                        </div>
                                     </div>
                                 </td></tr>
                                 <?php } ?>
@@ -150,8 +171,8 @@
                         </table>
                     </div>
                     <?php if ($arrlist) { ?>
-                    <div class="text-center py-3 border-top">
-                        <button type="submit" class="btn btn-primary" id="submit" data-loading-text="提交中...">保存排序</button>
+                    <div class="card-footer text-end" id="cateRankFooter">
+                        <button type="submit" class="btn btn-primary" id="submit" data-loading-text="保存中...">保存排序</button>
                     </div>
                     <?php } ?>
                 </form>
@@ -160,30 +181,306 @@
 
     </div>
 </div>
+
+<!-- 清空分类：原生 <dialog> 安全确认弹窗 -->
+<dialog id="cateClearDialog" class="nn-dialog" aria-labelledby="cateClearTitle">
+    <form id="cateClearForm" method="dialog">
+        <div class="nn-dialog-head">
+            <div class="nn-dialog-icon danger">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            </div>
+            <div>
+                <h1 id="cateClearTitle" class="nn-dialog-title">清空全部栏目分类</h1>
+                <p class="nn-dialog-sub">此操作将清空全站所有分类及采集绑定关系（非删除单条分类）</p>
+            </div>
+            <button type="button" class="nn-dialog-close" data-dialog-close="cateClearDialog" aria-label="关闭对话框">✕</button>
+        </div>
+        <div class="nn-dialog-body">
+            <div class="nn-impact-grid">
+                <div class="nn-impact-item">
+                    <span class="nn-impact-num is-danger" id="ccImpactCate"><?php echo intval($cate_total ?? 0); ?></span>
+                    <span class="nn-impact-label">待清空分类</span>
+                </div>
+                <div class="nn-impact-item">
+                    <span class="nn-impact-num" id="ccImpactVod"><?php echo intval($vod_total ?? 0); ?></span>
+                    <span class="nn-impact-label">已入库视频</span>
+                </div>
+                <div class="nn-impact-item">
+                    <span class="nn-impact-num" id="ccImpactArt"><?php echo intval($art_total ?? 0); ?></span>
+                    <span class="nn-impact-label">已入库文章</span>
+                </div>
+            </div>
+
+            <div class="nn-callout warn" id="ccContentWarn" <?php echo (empty($vod_total) && empty($art_total)) ? 'hidden' : ''; ?>>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                <div>清空后，现有视频与文章数据本身<strong>不会被删除</strong>，但会暂时失去所属栏目归属，需重新建立或导入分类后恢复展示。若只需删除单个分类，请使用表格右侧的删除图标。</div>
+            </div>
+
+            <div class="nn-callout safe">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <div>执行前系统会自动将当前分类表完整导出至 <code>runtime/backup/</code> 目录；若备份写入失败将自动中止操作。</div>
+            </div>
+
+            <div class="mt-3">
+                <label class="form-label" for="cateClearInput">请在下方输入 <strong>清空</strong> 以解锁确认按钮：</label>
+                <input type="text" id="cateClearInput" class="form-control" placeholder="输入「清空」两个字" autocomplete="off" aria-describedby="cateClearHint">
+                <div id="cateClearHint" class="form-text text-danger" role="status" aria-live="polite" style="min-height:18px;"></div>
+            </div>
+        </div>
+        <div class="nn-dialog-foot">
+            <button type="button" class="btn btn-secondary" data-dialog-close="cateClearDialog" autofocus>取消</button>
+            <button type="submit" class="btn btn-danger" id="btnConfirmCateClear" data-loading-text="正在备份并清空..." disabled>确认清空</button>
+        </div>
+    </form>
+</dialog>
+
+<!-- 清空完成回执弹窗 -->
+<dialog id="cateClearDoneDialog" class="nn-dialog" aria-labelledby="cateClearDoneTitle">
+    <div class="nn-dialog-head">
+        <div class="nn-dialog-icon success">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        </div>
+        <div>
+            <h1 id="cateClearDoneTitle" class="nn-dialog-title">分类已清空</h1>
+            <p class="nn-dialog-sub" id="ccDoneSummary">已清空全部栏目分类，采集绑定与页面缓存已同步更新。</p>
+        </div>
+        <button type="button" class="nn-dialog-close" data-dialog-close="cateClearDoneDialog" aria-label="关闭对话框">✕</button>
+    </div>
+    <div class="nn-dialog-body">
+        <div id="ccBackupSection">
+            <div class="form-label mb-1">自动备份文件（可用于随时恢复原分类表）：</div>
+            <div class="nn-backup-box">
+                <span id="ccBackupPath">runtime/backup/</span>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnCopyBackupPath">复制路径</button>
+            </div>
+            <div class="form-text mt-2">接下来您可以直接手动添加新分类，或使用「选择导入分类」快速导入标准栏目。</div>
+        </div>
+    </div>
+    <div class="nn-dialog-foot">
+        <button type="button" class="btn btn-outline-primary btn-sm me-auto" id="btnDoneImportCate">导入影视分类</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnDoneAddCate">+ 添加分类</button>
+        <button type="button" class="btn btn-primary btn-sm" data-dialog-close="cateClearDoneDialog" autofocus>完成</button>
+    </div>
+</dialog>
+
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 <script>
-var jform = $("#form");
-jform.on('submit', function(){
-    jform.reset();
-    var postdata = jform.serialize();
-    var jsubmit = $(this).find('#submit');
-    jsubmit.button('loading');
-    $.xpost(jform.attr('action'), postdata, function(code, message) {
-        if(code == 0) { $.alert(message); jsubmit.text(message).delay(1000).location(); }
-        else { $.alert(message); jsubmit.button('reset'); }
+(function () {
+    var cateCount = <?php echo intval($cate_total ?? 0); ?>;
+    var vodCount  = <?php echo intval($vod_total ?? 0); ?>;
+    var artCount  = <?php echo intval($art_total ?? 0); ?>;
+    var safeToken = <?php echo json_encode((string)($safe_token ?? ''), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT); ?>;
+
+    function emptyTableHtml() {
+        return '<tr id="cateEmptyRow"><td colspan="7"><div class="empty-state">' +
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>' +
+            '<h4>暂无栏目分类</h4>' +
+            '<p class="text-muted mb-3">您可以手动添加分类，或一键导入标准影视/文章栏目结构</p>' +
+            '<div class="d-flex justify-content-center gap-2">' +
+            '<button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#cate-post">+ 添加分类</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-setup-kind="template" data-setup-key="v">导入影视分类</button>' +
+            '</div></div></td></tr>';
+    }
+
+    function updateCateCountUI(nextCount) {
+        cateCount = Math.max(0, nextCount);
+        $('#cateTotalBadge').text('共 ' + cateCount + ' 项');
+        $('#ccImpactCate').text(cateCount);
+        var btnClear = document.getElementById('btnOpenCateClear');
+        if (btnClear) {
+            btnClear.disabled = (cateCount === 0);
+            btnClear.title = cateCount === 0 ? '当前暂无分类可清空' : '';
+        }
+        if (cateCount === 0) {
+            $('#cateTableBody').html(emptyTableHtml());
+            $('#cateRankFooter').hide();
+            $('#cateCreateParent').html('<option value="0" selected>顶级分类</option>');
+        }
+    }
+
+    /* 1. 添加分类（AJAX 无刷新提交） */
+    var jformCreate = $('#formp');
+    jformCreate.on('submit', function () {
+        var jbtn = $('#submitp');
+        jformCreate.find('.is-invalid').removeClass('is-invalid');
+        jbtn.button('loading');
+        $.xpost(jformCreate.attr('action'), jformCreate.serialize(), function (code, message) {
+            if (code == 0) {
+                var modalEl = document.getElementById('cate-post');
+                if (modalEl && window.bootstrap && bootstrap.Modal) {
+                    var inst = bootstrap.Modal.getInstance(modalEl);
+                    if (inst) inst.hide();
+                }
+                if (window.showToast) window.showToast('分类创建成功', 'success', 1800);
+                setTimeout(function () { window.location.reload(); }, 450);
+            } else {
+                jbtn.button('reset');
+                if (typeof code === 'string' && jformCreate.find('[name="' + code + '"]').length) {
+                    jformCreate.find('[name="' + code + '"]').fieldAlert(message);
+                } else {
+                    $.alert(message);
+                }
+            }
+        });
+        return false;
     });
-    return false;
-});
-$('table').on('click', 'a.delete', function() {
-    var jthis = $(this);
-    var href = $(this).data('href');
-    var jtr = jthis.parents('tr');
-    $.xpost(href, {safe_token: '<?php echo $safe_token??''; ?>'}, function (code, message) {
-        if (code == 0) { jtr.remove(); }
-        else { $.alert(message); }
+
+    /* 2. 保存排序 */
+    var jform = $('#form');
+    jform.on('submit', function () {
+        var jsubmit = $('#submit');
+        jsubmit.button('loading');
+        $.xpost(jform.attr('action'), jform.serialize(), function (code, message) {
+            if (code == 0) {
+                if (window.showToast) window.showToast(message || '排序已保存', 'success', 1800);
+                setTimeout(function () { window.location.reload(); }, 500);
+            } else {
+                jsubmit.button('reset');
+                $.alert(message);
+            }
+        });
+        return false;
     });
-    return false;
-});
+
+    /* 3. 单条删除（带轻量确认模态框 + Toast 提示） */
+    $('#cateTableBody').on('click', 'a.delete', function () {
+        var jthis = $(this);
+        var href = jthis.data('href');
+        var jtr = jthis.closest('tr');
+        var cateName = jtr.attr('data-cate-name') || '该分类';
+        $.modal('warning', '删除分类确认', '确定要删除分类「' + cateName + '」吗？若该分类下仍有视频或子分类将无法直接删除。', {
+            confirmText: '确认删除',
+            onConfirm: function () {
+                $.xpost(href, { safe_token: safeToken }, function (code, message) {
+                    if (code == 0) {
+                        jtr.fadeOut(160, function () {
+                            jtr.remove();
+                            updateCateCountUI(cateCount - 1);
+                        });
+                        if (window.showToast) window.showToast('已删除分类「' + cateName + '」', 'success', 2200);
+                    } else {
+                        $.alert(message);
+                    }
+                });
+            }
+        });
+        return false;
+    });
+
+    /* 4. 清空全部分类（原生 <dialog> 二次确认 + 原地回执，不跳离当前页面） */
+    var clearDlg = document.getElementById('cateClearDialog');
+    var doneDlg  = document.getElementById('cateClearDoneDialog');
+    var clearInput = document.getElementById('cateClearInput');
+    var clearHint  = document.getElementById('cateClearHint');
+    var btnConfirmClear = document.getElementById('btnConfirmCateClear');
+    var btnOpenClear = document.getElementById('btnOpenCateClear');
+
+    $(document).on('click', '[data-dialog-close]', function () {
+        var targetId = $(this).attr('data-dialog-close');
+        var dlg = document.getElementById(targetId);
+        if (dlg && typeof dlg.close === 'function') dlg.close();
+    });
+
+    [clearDlg, doneDlg].forEach(function (dlg) {
+        if (!dlg) return;
+        dlg.addEventListener('close', function () { dlg.returnValue = ''; });
+    });
+
+    if (clearInput && btnConfirmClear) {
+        clearInput.addEventListener('input', function () {
+            var matched = clearInput.value.replace(/\s+/g, '') === '清空';
+            btnConfirmClear.disabled = !matched;
+            if (matched) clearHint.textContent = '';
+        });
+    }
+
+    if (btnOpenClear && clearDlg) {
+        btnOpenClear.addEventListener('click', function () {
+            if (cateCount <= 0) {
+                if (window.showToast) window.showToast('当前暂无分类，无需清空', 'info');
+                return;
+            }
+            clearInput.value = '';
+            clearHint.textContent = '';
+            btnConfirmClear.disabled = true;
+            $(btnConfirmClear).button('reset');
+            $('#ccImpactCate').text(cateCount);
+            $('#ccImpactVod').text(vodCount);
+            $('#ccImpactArt').text(artCount);
+            if (typeof clearDlg.showModal === 'function') {
+                clearDlg.showModal();
+            }
+        });
+    }
+
+    $('#cateClearForm').on('submit', function (e) {
+        e.preventDefault();
+        if (!clearInput || clearInput.value.replace(/\s+/g, '') !== '清空') {
+            if (clearHint) clearHint.textContent = '请准确输入「清空」两个字后再执行';
+            if (clearInput) clearInput.focus();
+            return false;
+        }
+        var postUrl = btnOpenClear ? btnOpenClear.getAttribute('data-clear-url') : '';
+        var delTok  = btnOpenClear ? btnOpenClear.getAttribute('data-clear-token') : '';
+        var jbtn = $(btnConfirmClear);
+        jbtn.button('loading');
+
+        $.xpost(postUrl, { safe_token: delTok, force: 1 }, function (code, message, res) {
+            jbtn.button('reset');
+            if (code == 0) {
+                if (clearDlg && clearDlg.open) clearDlg.close();
+                var clearedNum = (res && typeof res.cleared === 'number') ? res.cleared : cateCount;
+                var backupFile = (res && res.backup) ? String(res.backup) : '';
+                updateCateCountUI(0);
+                $('#ccDoneSummary').text(
+                    clearedNum > 0
+                        ? ('已成功清空 ' + clearedNum + ' 个分类，采集绑定与前台页面缓存已同步刷新。')
+                        : (message || '当前分类表已为空。')
+                );
+                var backupSec = document.getElementById('ccBackupSection');
+                if (backupFile) {
+                    if (backupSec) backupSec.hidden = false;
+                    $('#ccBackupPath').text(backupFile);
+                } else if (backupSec) {
+                    backupSec.hidden = true;
+                }
+                if (doneDlg && typeof doneDlg.showModal === 'function') {
+                    doneDlg.showModal();
+                } else if (window.showToast) {
+                    window.showToast(message || '分类已清空', 'success', 3500);
+                }
+            } else {
+                clearHint.textContent = String(message || '清空失败，请刷新页面后重试');
+            }
+        });
+        return false;
+    });
+
+    $('#btnCopyBackupPath').on('click', function () {
+        var btn = this;
+        var text = $('#ccBackupPath').text();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+                btn.textContent = '已复制';
+                setTimeout(function () { btn.textContent = '复制路径'; }, 1600);
+            }).catch(function () {});
+        }
+    });
+
+    $('#btnDoneAddCate').on('click', function () {
+        if (doneDlg && doneDlg.open) doneDlg.close();
+        var modalEl = document.getElementById('cate-post');
+        if (modalEl && window.bootstrap && bootstrap.Modal) {
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        }
+    });
+
+    $('#btnDoneImportCate').on('click', function () {
+        if (doneDlg && doneDlg.open) doneDlg.close();
+        var trigger = document.querySelector('[data-setup-kind="template"][data-setup-key="v"]');
+        if (trigger) trigger.click();
+    });
+})();
 </script>
 
 <?php include _include(ADMIN_PATH.'html/collection_setup.html'); ?>

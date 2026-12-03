@@ -356,14 +356,21 @@ function serveStaticFile(string $reqPath): bool
     $seg = explode('/', ltrim($reqPath, '/'));
     $first = isset($seg[0]) ? $seg[0] : '';
     if (count($seg) > 1) {
-        if (!in_array($first, array('static', 'upload', 'template', 'plugins', 'addons'), TRUE) || '' === $first) {
+        // 内部敏感目录与隐藏目录直接 404 阻断，其余普通业务路由（如 /search/node.js）交还前台路由器处理
+        if ('' === $first || '.' === $first[0] || in_array(strtolower($first), array('core', 'runtime', 'data', 'tools', 'docker', 'vendor', 'route'), TRUE)) {
             header('HTTP/1.1 404 Not Found');
             exit;
         }
+        if (!in_array($first, array('static', 'upload', 'template', 'plugins', 'addons'), TRUE)) {
+            return false;
+        }
     } else {
-        if (!in_array($first, array('favicon.ico', 'robots.txt'), TRUE)) {
+        if ('' === $first || '.' === $first[0]) {
             header('HTTP/1.1 404 Not Found');
             exit;
+        }
+        if (!in_array($first, array('favicon.ico', 'robots.txt'), TRUE)) {
+            return false;
         }
     }
     $file = APP_PATH . ltrim($reqPath, '/');

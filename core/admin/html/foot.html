@@ -4,23 +4,55 @@
     <script src="/static/js/bootstrap.bundle.min.js?v=<?php echo filemtime(APP_PATH.'static/js/bootstrap.bundle.min.js');?>"></script>
     <script src="/static/js/app.js?v=<?php echo filemtime(APP_PATH.'static/js/app.js');?>"></script>
     <script>
-        /* Toast 通知辅助 */
+        /* Toast 通知辅助（遵循无障碍规范：模态对话框打开期间暂存队列，焦点停留在通知内时暂停自动关闭） */
         (function(){
             var container = document.getElementById('toastContainer');
+            var liveRegion = document.getElementById('nnLivePolite');
             if (!container) return;
-            window.showToast = function(message, type, duration) {
+            var pendingQueue = [];
+            function hasOpenModal() {
+                try { return !!document.querySelector('dialog:modal'); } catch (e) { return !!document.querySelector('dialog[open]'); }
+            }
+            function flushPending() {
+                if (hasOpenModal() || pendingQueue.length === 0) return;
+                var items = pendingQueue.splice(0, pendingQueue.length);
+                items.forEach(function(item){ renderToast(item.message, item.type, item.duration); });
+            }
+            document.addEventListener('close', function(){ setTimeout(flushPending, 30); }, true);
+            function renderToast(message, type, duration) {
                 type = type || 'info'; duration = duration || 3500;
                 var icons = {success:'✓',error:'✕',warning:'!',info:'i'};
                 var colors = {success:'var(--nn-success)',error:'var(--nn-danger)',warning:'var(--nn-warning)',info:'var(--nn-info)'};
+                var text = String(message == null ? '' : message);
                 var toast = document.createElement('div');
                 toast.className = 'toast toast-' + type;
-                toast.innerHTML = '<span class="toast-icon" style="color:'+colors[type]+';font-weight:700;font-size:14px;">'+icons[type]+'</span><span class="toast-body"></span><button class="toast-close">×</button>';
-                /* 文案走 textContent，防消息含 HTML 注入 */
-                toast.querySelector('.toast-body').textContent = String(message == null ? '' : message);
+                toast.innerHTML = '<span class="toast-icon" aria-hidden="true" style="color:'+colors[type]+';font-weight:700;font-size:14px;">'+icons[type]+'</span><span class="toast-body"></span><button type="button" class="toast-close" aria-label="关闭通知">×</button>';
+                toast.querySelector('.toast-body').textContent = text;
                 container.appendChild(toast);
+                if (liveRegion && text) {
+                    liveRegion.textContent = '';
+                    setTimeout(function(){ liveRegion.textContent = text; }, 20);
+                }
                 var close = toast.querySelector('.toast-close');
-                var timer = setTimeout(function(){ removeToast(toast); }, duration);
+                var timer = null;
+                function startTimer() {
+                    clearTimeout(timer);
+                    timer = setTimeout(function(){
+                        if (toast.contains(document.activeElement)) return;
+                        removeToast(toast);
+                    }, duration);
+                }
+                toast.addEventListener('focusin', function(){ clearTimeout(timer); });
+                toast.addEventListener('focusout', function(){ startTimer(); });
                 close.addEventListener('click', function(){ clearTimeout(timer); removeToast(toast); });
+                startTimer();
+            }
+            window.showToast = function(message, type, duration) {
+                if (hasOpenModal()) {
+                    pendingQueue.push({ message: message, type: type, duration: duration });
+                    return;
+                }
+                renderToast(message, type, duration);
             };
             function removeToast(el) {
                 el.classList.add('toast-leaving');
@@ -72,26 +104,97 @@
         function isFileForm(jf){
             return jf.find('input[type=file]').length > 0 || (jf.attr('enctype') || '').indexOf('multipart') !== -1;
         }
-        $(document).on('submit', 'form.ajaxform', function(){
-            var jf = $(this);
-            if (isFileForm(jf)) return true;
-            var act = jf.attr('action') || location.href;
-            var jbtn = jf.find('[type=submit]').first();
-            var orig = jbtn.text();
-            jbtn.prop('disabled', true);
-            jf.data('loading') && jbtn.text(jf.data('loading'));
-            $.xpost(act, jf.serialize(), function(code, message){
-                jbtn.prop('disabled', false); jbtn.text(orig);
-                var pm = parseMsg(message);
-                var type  = (code === 0 || code === '0') ? 'success' : ((typeof code === 'number' && code < 0) ? 'danger' : 'warning');
-                var title = type === 'success' ? '操作成功' : (type === 'danger' ? '操作失败' : '提示');
-                var modal = $.modal(type, title, pm.text || (type === 'success' ? '操作成功' : '操作失败'), { confirmText: '关闭' });
-                if (type === 'success') {
-                    var nav = safeNav(pm.url);
-                    if (nav) { setTimeout(function(){ location.href = nav; }, 1000); }
-                    else if (jf.data('reload')) { setTimeout(function(){ location.reload(); }, 1000); }
-                    else if (modal && modal.close) { setTimeout(function(){ modal.close(); }, 1500); }
+        function handleAjaxResponse(jf, jbtn, orig, code, message, res) {
+            jbtn.prop('disabled', false);
+            if (orig !== null) jbtn.text(orig);
+            var pm = parseMsg(message);
+            var type  = (code === 0 || code === '0') ? 'success' : ((typeof code === 'number' && code < 0) ? 'danger' : 'warning');
+            var title = type === 'success' ? '操作成功' : (type === 'danger' ? '操作失败' : '操作提示');
+            var rawUrl = (type === 'success') ? ((res && res.jump_url) ? String(res.jump_url) : pm.url) : '';
+            if (type === 'success' && (rawUrl || jf.data('reload') || jf.data('remove-row')) && window.showToast) {
+                window.showToast(pm.text || '操作成功', 'success', 2200);
+            } else {
+                var modal = $.modal(type, title, pm.text || (type === 'success' ? '操作成功' : '操作失败'), { confirmText: '我知道了', showCancel: false });
+                if (type === 'success' && modal && modal.close) {
+                    setTimeout(function(){ modal.close(); }, 2000);
                 }
+            }
+            if (type === 'success') {
+                if (jf.data('remove-row')) {
+                    var jtr = jf.closest('tr');
+                    var jtbody = jtr.closest('tbody');
+                    jtr.fadeOut(180, function(){
+                        jtr.remove();
+                        if (jtbody.length && jtbody.find('tr').length === 0) {
+                            location.reload();
+                        }
+                    });
+                    return;
+                }
+                if (rawUrl === 'javascript:history.back()') {
+                    setTimeout(function(){ history.back(); }, 800);
+                } else {
+                    var nav = safeNav(rawUrl);
+                    if (nav) { setTimeout(function(){ location.href = nav; }, 800); }
+                    else if (jf.data('reload')) { setTimeout(function(){ location.reload(); }, 800); }
+                }
+            }
+        }
+        $(document).on('submit', 'form.ajaxform', function(e){
+            var jf = $(this);
+            var submitter = (e.originalEvent && e.originalEvent.submitter)
+                ? $(e.originalEvent.submitter)
+                : (jf.data('nnSubmitter') ? $(jf.data('nnSubmitter')) : jf.find('[type=submit], button:not([type=button])').first());
+            jf.removeData('nnSubmitter');
+            var confirmMsg = (submitter.length && submitter.attr('data-confirm')) || jf.attr('data-confirm');
+            if (confirmMsg && !jf.data('nnConfirmed')) {
+                e.preventDefault();
+                var confirmTitle = (submitter.length && submitter.attr('data-confirm-title')) || jf.attr('data-confirm-title') || '确认执行此操作？';
+                var confirmTone = (submitter.length && submitter.attr('data-confirm-tone')) || jf.attr('data-confirm-tone') || 'danger';
+                var confirmBtn = (submitter.length && submitter.attr('data-confirm-btn')) || jf.attr('data-confirm-btn') || (confirmTone === 'danger' ? '确认执行' : '确定');
+                window.nnConfirm({
+                    title: confirmTitle,
+                    message: confirmMsg,
+                    tone: confirmTone,
+                    confirmText: confirmBtn
+                }, function () {
+                    jf.data('nnConfirmed', true);
+                    if (submitter.length) jf.data('nnSubmitter', submitter[0]);
+                    jf.trigger('submit');
+                });
+                return false;
+            }
+            jf.removeData('nnConfirmed');
+
+            var act = jf.attr('action') || location.href;
+            var jbtn = submitter.length ? submitter : jf.find('[type=submit]').first();
+            var hasOnlyText = jbtn.length && jbtn.children().length === 0;
+            var orig = hasOnlyText ? jbtn.text() : null;
+            var loadingText = (jbtn.length && jbtn.data('loading-text')) || jf.data('loading');
+            jbtn.prop('disabled', true);
+            if (loadingText && hasOnlyText) jbtn.text(loadingText);
+
+            if (isFileForm(jf) && typeof FormData !== 'undefined' && typeof fetch === 'function') {
+                fetch(act, {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: new FormData(jf[0])
+                }).then(function(r){ return r.text(); }).then(function(txt){
+                    var s = xn.json_decode(txt);
+                    if (!s || s.code === undefined) {
+                        handleAjaxResponse(jf, jbtn, orig, -1, '响应格式异常，请刷新页面后重试', null);
+                    } else {
+                        handleAjaxResponse(jf, jbtn, orig, s.code, s.message, s);
+                    }
+                }).catch(function(err){
+                    handleAjaxResponse(jf, jbtn, orig, -1, (err && err.message) ? err.message : '网络请求失败，请重试', null);
+                });
+                return false;
+            }
+            if (isFileForm(jf)) return true;
+
+            $.xpost(act, jf.serialize(), function(code, message, res){
+                handleAjaxResponse(jf, jbtn, orig, code, message, res);
             });
             return false;
         });

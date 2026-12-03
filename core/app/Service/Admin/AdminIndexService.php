@@ -34,6 +34,7 @@ class AdminIndexService
             ),
             'safe_token' => bull_token_set($uid ?: 0, 'admin_login'),
             'entry_mismatch' => self::entryMismatch(),
+            'login_notice' => (string)($GLOBALS['_admin_login_notice'] ?? ''),
         );
     }
 
@@ -179,7 +180,6 @@ class AdminIndexService
             'info' => array(
                 'disable_functions' => self::disableFunctions(),
                 'allow_url_fopen' => ini_get('allow_url_fopen') ? lang('yes') : lang('no'),
-                'safe_mode' => ini_get('safe_mode') ? lang('yes') : lang('no'),
                 'upload_max_filesize' => ini_get('upload_max_filesize'),
                 'post_max_size' => ini_get('post_max_size'),
                 'memory_limit' => ini_get('memory_limit'),

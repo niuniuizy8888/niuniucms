@@ -17,6 +17,8 @@ namespace {
     define('CORE_PATH', APP_PATH . 'core/');
     require APP_PATH . 'core/cache/CacheInterface.php';
     require APP_PATH . 'core/cache/StaticCache.php';
+    require APP_PATH . 'core/cache/pool/RedisPool.php';
+    require APP_PATH . 'core/cache/RedisDriver.php';
     require APP_PATH . 'core/cache/MultiLayerCache.php';
     require APP_PATH . 'core/func/misc.php';
     require APP_PATH . 'core/model/kv.php';
@@ -126,9 +128,51 @@ namespace {
         $writes = $lower->writes; runtime_save(); check('unchanged runtime deduplicated', $writes === $lower->writes);
         cache_delete('runtime'); runtime_save(); check('read does not resurrect invalidated runtime', cache_get('runtime') === null);
         $state =& runtime_cache_state(); $state['expires'] = time() - 1; runtime_set('users+', 1); runtime_save(); check('expired snapshot not republished', cache_get('runtime') === null);
+        class FailingRedisStub extends \RedisDriver {
+            public $failOp = true;
+            public function __construct() {}
+            public function lastOpFailed(): bool { return $this->failOp; }
+            public function get(string $key) { return null; }
+            public function set(string $key, $value, int $ttl = 0): bool { return !$this->failOp; }
+            public function delete(string $key): bool { return !$this->failOp; }
+            public function deleteMultiple(array $keys): bool { return !$this->failOp; }
+            public function clear(): bool { return !$this->failOp; }
+            public function lock(string $key, int $ttl = 10): bool { return false; }
+            public function unlock(string $key): bool { return false; }
+        }
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerOpen'))->setValue(null, array());
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerPending'))->setValue(null, array());
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerClearPending'))->setValue(null, array());
+        $badRedis = new FailingRedisStub();
+        $fallbackMysql = new TestLayer('mysql');
+        $fallbackMysql->set('hot_k', 'from_mysql', 60);
+        $mlc = layers(array($badRedis, $fallbackMysql));
+        check('read lastOpFailed trips redis breaker and reads fallback', $mlc->get('hot_k') === 'from_mysql');
+        $openMap = (new \ReflectionProperty(MultiLayerCache::class, 'breakerOpen'))->getValue();
+        check('redis breaker opened on failed get', isset($openMap['redis']));
+
+        // lock fallback: reset breaker, verify lock() failure with lastOpFailed falls back to local flock fast
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerOpen'))->setValue(null, array());
+        @unlink($conf['cache_path'] . '.breaker_state.json');
+        $t0 = microtime(true);
+        $srcVal = $mlc->getWithSource('anti_bd_k', function () { return 'computed_fast'; }, 30);
+        $elapsedMs = (microtime(true) - $t0) * 1000;
+        check('lock outage falls back to flock without 8s backoff', $srcVal === 'computed_fast' && $elapsedMs < 500);
+
+        // pending_clear recorded when clear() runs while breaker is open
+        $mlc->clear();
+        $pendingClear = (new \ReflectionProperty(MultiLayerCache::class, 'breakerClearPending'))->getValue();
+        check('clear records pending_clear for tripped redis', isset($pendingClear['redis']));
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerOpen'))->setValue(null, array());
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerPending'))->setValue(null, array());
+        (new \ReflectionProperty(MultiLayerCache::class, 'breakerClearPending'))->setValue(null, array());
     } finally {
         $runtime = array();
+        foreach (glob($conf['cache_path'] . 'locks/*') ?: array() as $lf) @unlink($lf);
+        @rmdir($conf['cache_path'] . 'locks');
         @unlink($conf['cache_path'] . '.breaker_state.php');
+        @unlink($conf['cache_path'] . '.breaker_state.json');
+        @unlink($conf['cache_path'] . '.breaker_state.json.lock');
         @rmdir($conf['cache_path']);
     }
     echo 'RESULT: pass=' . $pass . ' fail=' . $fail . PHP_EOL;

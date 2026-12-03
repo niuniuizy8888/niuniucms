@@ -24,7 +24,43 @@ class TaskQueueService
      * TTL 60s 自愈任何旁路写入（如后台直接改库重置任务）造成的漏失效。
      */
     const EMPTY_FLAG = 'task_queue_empty_flag';
+    const EMPTY_VER_KEY = 'task_queue_ver';
     const EMPTY_FLAG_TTL = 60;
+
+    private static function readQueueVer(): string
+    {
+        $v = function_exists('cache_shared_get') ? cache_shared_get(self::EMPTY_VER_KEY) : cache_get(self::EMPTY_VER_KEY);
+        return (is_string($v) && $v !== '') ? $v : '0';
+    }
+
+    private static function bumpQueueVer(): void
+    {
+        $ver = bin2hex(random_bytes(8));
+        if (function_exists('cache_shared_set')) {
+            cache_shared_set(self::EMPTY_VER_KEY, $ver, 0);
+        } else {
+            cache_set(self::EMPTY_VER_KEY, $ver, 0);
+        }
+        cache_delete(self::EMPTY_FLAG);
+    }
+
+    private static function currentDbTag($db, \PDO $pdo): string
+    {
+        $name = '';
+        try {
+            $col = $pdo->query('SELECT DATABASE()');
+            if ($col) {
+                $raw = $col->fetchColumn();
+                if (is_string($raw)) $name = $raw;
+            }
+        } catch (\Throwable $e) {
+            $name = '';
+        }
+        if ($name === '') {
+            $name = (string)($db->conf['master']['name'] ?? 'default');
+        }
+        return $name;
+    }
 
     /**
      * 活跃任务计数（status ∈ pending/running 且 type+param 完全匹配；用于入队去重，审计修复）
@@ -55,7 +91,7 @@ class TaskQueueService
         $pdo = $db->connect();
         if (!$pdo) throw new \RuntimeException('任务入队失败：数据库不可用');
         $json = xn_json_encode($param);
-        $lock = 'nnq_' . hash('sha224', (string)$pdo->query('SELECT DATABASE()')->fetchColumn()
+        $lock = 'nnq_' . hash('sha224', self::currentDbTag($db, $pdo)
             . '|' . $db->tablepre . '|' . $type . '|' . $json);
         $stmt = $pdo->prepare('SELECT GET_LOCK(?, 5)');
         $stmt->execute(array($lock));
@@ -66,13 +102,13 @@ class TaskQueueService
                 . ' WHERE type = ? AND BINARY param = BINARY ? AND status IN (0, 1) LIMIT 1');
             $stmt->execute(array($type, $json));
             $existing = $stmt->fetch(\PDO::FETCH_ASSOC);
-            cache_delete(self::EMPTY_FLAG);
+            self::bumpQueueVer();
             if ($existing) return array('id' => (int)$existing['id'], 'status' => (int)$existing['status'], 'reused' => true);
             $stmt = $pdo->prepare('INSERT INTO ' . $table
                 . ' (type, param, status, retry, error, create_date, run_date, finish_date) VALUES (?, ?, 0, 0, ?, ?, 0, 0)');
             $stmt->execute(array($type, $json, '', time()));
             $id = (int)$pdo->lastInsertId();
-            cache_delete(self::EMPTY_FLAG);
+            self::bumpQueueVer();
             return array('id' => $id, 'status' => self::STATUS_PENDING, 'reused' => false);
         } finally {
             try {
@@ -94,7 +130,9 @@ class TaskQueueService
     /** 每条任务每轮只尝试一次；返回真实结果，失败不能按执行条数误报成功。 */
     public static function processDetailed(int $limit = 1): array
     {
-        if (cache_get(self::EMPTY_FLAG)) return array();
+        $verBefore = self::readQueueVer();
+        $flagVal = function_exists('cache_shared_get') ? cache_shared_get(self::EMPTY_FLAG) : cache_get(self::EMPTY_FLAG);
+        if (is_string($flagVal) && $flagVal === $verBefore) return array();
         $limit = max(1, min(20, $limit));
         $results = array();
         // 强制走主库读取队列状态，避免读写分离下从库延迟导致漏消费/误判空队列
@@ -122,7 +160,13 @@ class TaskQueueService
             $result = self::processTask((int)$row['id']);
             if ($result['attempted']) $results[] = $result;
         }
-        if (!$results && !$running && !$pending) cache_set(self::EMPTY_FLAG, 1, self::EMPTY_FLAG_TTL);
+        if (!$results && !$running && !$pending && self::readQueueVer() === $verBefore) {
+            if (function_exists('cache_shared_set')) {
+                cache_shared_set(self::EMPTY_FLAG, $verBefore, self::EMPTY_FLAG_TTL);
+            } else {
+                cache_set(self::EMPTY_FLAG, $verBefore, self::EMPTY_FLAG_TTL);
+            }
+        }
         return $results;
     }
 
@@ -154,9 +198,16 @@ class TaskQueueService
         $stmt->execute($keys);
         $result = array();
         foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-            $value = json_decode($row['v'], true, 512, JSON_THROW_ON_ERROR);
-            if (!is_array($value)) throw new \RuntimeException('采集进度数据无效');
-            $result[(int)substr($row['k'], strlen('task_progress_'))] = $value;
+            try {
+                $value = json_decode((string)$row['v'], true, 512, JSON_THROW_ON_ERROR);
+                if (!is_array($value)) {
+                    xn_log('corrupt task_progress kv skipped: ' . ($row['k'] ?? ''), 'task_error');
+                    continue;
+                }
+                $result[(int)substr($row['k'], strlen('task_progress_'))] = $value;
+            } catch (\Throwable $e) {
+                xn_log('corrupt task_progress kv skipped: ' . ($row['k'] ?? '') . ' (' . $e->getMessage() . ')', 'task_error');
+            }
         }
         return $result;
     }
@@ -172,7 +223,7 @@ class TaskQueueService
         $db = _SERVER('db');
         $pdo = $db->connect();
         if (!$pdo) throw new \RuntimeException('任务执行失败：数据库不可用');
-        $lock = 'nnrun_' . hash('sha224', $pdo->query('SELECT DATABASE()')->fetchColumn() . '|' . $db->tablepre . '|' . $id);
+        $lock = 'nnrun_' . hash('sha224', self::currentDbTag($db, $pdo) . '|' . $db->tablepre . '|' . $id);
         $stmt = $pdo->prepare('SELECT GET_LOCK(?, 0)');
         $stmt->execute(array($lock));
         $acquired = (int)$stmt->fetchColumn() === 1;
@@ -203,7 +254,8 @@ class TaskQueueService
                 $error = mb_substr(str_replace(array("\r", "\n"), ' ', $e->getMessage()), 0, 480, 'UTF-8');
                 if (trim($error) === '') $error = '任务执行异常：' . get_class($e);
             }
-            $retry = $row['retry'] + ($error !== '' ? 1 : 0);
+            // 每页成功后将 retry 清零（按当前页连续失败计数），防止长分页任务因偶发抖动累计 3 次中途报废
+            $retry = $error === '' ? 0 : ($row['retry'] + 1);
             $status = $error === '' ? ($complete ? self::STATUS_FINISHED : self::STATUS_PENDING)
                 : ($retry >= self::MAX_RETRY ? self::STATUS_FAILED : self::STATUS_PENDING);
             $changes = array('status' => $status, 'retry' => $retry, 'error' => $error, 'run_date' => $status === self::STATUS_PENDING ? 0 : $started,

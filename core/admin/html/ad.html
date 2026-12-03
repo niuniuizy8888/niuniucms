@@ -240,16 +240,25 @@ body.on('change', '#ad_upload', function() {
     reader.readAsDataURL(f);
 });
 body.on('click', 'a.delete', function() {
-    if (window.confirm('确定删除吗？')) {
-        var href = $(this).data('href');
+    var $el = $(this), href = $el.data('href'), $tr = $el.closest('tr');
+    window.nnConfirm({
+        title: '确认删除该广告位？',
+        message: '删除后前台对应位置的广告内容将停止展示。',
+        tone: 'danger',
+        confirmText: '确认删除'
+    }, function () {
         $.xpost(href, {type:0,safe_token:safeToken}, function(code, message) {
             if(code == 0) {
-                window.location.reload();
+                if (window.showToast) window.showToast('广告已删除', 'success');
+                $tr.fadeOut(160, function(){
+                    $tr.remove();
+                    if ($('table.table tbody tr').length === 0) window.location.reload();
+                });
             } else {
                 $.alert(message);
             }
         });
-    }
+    });
     return false;
 });
 

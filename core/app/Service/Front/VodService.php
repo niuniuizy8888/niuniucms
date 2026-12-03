@@ -54,7 +54,6 @@ class VodService
             $favorite_state = \App\Service\Content\FavoriteService::check($vid, $uid, 0) ? 'un' : '';
             \App\Service\Content\VideoService::incViews($vid);
             \App\Service\Content\VideoService::recordTopView($vid, $cid);
-            !empty($conf['es_on']) and \App\Service\System\ElasticService::insertOne($vid, $video['name']);
             $likelist = \App\Service\Content\RelationService::ensureVideoTagsAndRelated($video, $vid, $cid);
             $play_urls = $video['play_data'][0]['url'] ?? '';
         }

@@ -130,12 +130,12 @@ return array(
   'attach_dir_save_rule' => 'Ymd', // 附件存放规则，附件多用：Ymd，附件少：Ym 
   'user_create_on' => 1,
   'user_resetpw_on' => 0,
-  'admin_bind_ip' => 1, // 后台是否绑定 IP 0关闭 1启用
+  'admin_bind_ip' => 0, // 后台登录令牌 IP 绑定：0=关闭（默认，兼容 Cloudflare/CDN 与 IPv4/IPv6 双栈切换），1=同网段绑定（/24·/64），2=严格单 IP
   'login_only' => 0,
   'login_ip' => 0,
   'login_ua' => 0,
   'cdn_on' => 0,
-  'cdn_trusted_ips' => array(), // CDN 受信代理/回源 IP 白名单（数组或逗号分隔）；cdn_on=1 时仅这些直连 IP 的转发头被采信，其余回退 REMOTE_ADDR
+  'cdn_trusted_ips' => array(), // CDN 受信代理/回源 IP 或 CIDR 网段（数组或逗号分隔；留空且 cdn_on=1 时默认内置本机反代 + Cloudflare 官方网段）
   'attach_on' => 0, // 附件/云存储分离开关（file_path/admin_access_file/admin_attach_path 读取；1=启用）
   'cloud_url' => '', // 云存储基础 URL（attach_on=1 时生效）
   'user_create_email_on' => 0, // 注册邮箱验证开关（UserService::handleCreate 读取；1=启用）

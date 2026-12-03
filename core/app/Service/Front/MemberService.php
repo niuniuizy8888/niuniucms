@@ -200,12 +200,20 @@ class MemberService
         $safe_token = param('safe_token');
         user_bull_token_guard($uid, 'member_passwd', $safe_token);
         $password_old = param('password_old');
+        $passwordNewRaw = (string)param('password_new', '', FALSE);
+        $passwordRepeatRaw = (string)param('password_new_repeat', '', FALSE);
         $password_new = param('password_new');
-        $password_new_repeat = param('password_new_repeat');
-        // 修复：空/弱新密码会 password_hash('') 入库后被 password_verify_custom 空值拒绝，账号永久锁死
-        $password_new === '' and message('password_new', lang('please_input_password'));
-        is_password($password_new, $err) or message('password_new', $err);
-        $password_new_repeat != $password_new and message(-1, lang('repeat_password_incorrect'));
+        // 按未转义原文校验长度与确认密码严格恒等，入库仍保持 param() 口径兼容全站验密
+        $passwordNewRaw === '' and message('password_new', lang('please_input_password'));
+        if (TRUE === group_access(intval($user['gid'] ?? 0), 'intoadmin')) {
+            $len = strlen($passwordNewRaw);
+            $len < 12 and message('password_new', '可进入后台的用户组密码至少 12 位');
+            ($len > 4096 || strlen((string)$password_new) > 4096) and message('password_new', '密码长度不能超过4096个字符');
+        } else {
+            is_password($passwordNewRaw, $err) or message('password_new', $err);
+            strlen((string)$password_new) > 4096 and message('password_new', '密码长度不能超过4096个字符');
+        }
+        $passwordRepeatRaw !== $passwordNewRaw and message(-1, lang('repeat_password_incorrect'));
         password_verify_custom($password_old, $user['password'], (string)($user['salt'] ?? '')) or message(-1, lang('old_password_incorrect'));
         $password_new_hash = password_hash($password_new, PASSWORD_BCRYPT);
         FALSE === \App\Service\Account\UserService::update($uid, array('password' => $password_new_hash, 'salt' => '')) and message(-1, lang('password_modify_failed'));

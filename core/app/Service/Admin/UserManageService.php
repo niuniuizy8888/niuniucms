@@ -213,23 +213,14 @@ class UserManageService
     {
         self::verifyToken($uid, 'admin_save_groups');
         FALSE === group_access($gid, 'managegroup') and message(1, lang('user_group_insufficient_privilege'));
+        // 批量增删改全量用户组仅限超级管理员（gid===1）；子管理员仅可通过单组编辑页修改本组
+        1 !== intval($gid) and message(1, lang('user_group_insufficient_privilege'));
 
         $rows = self::groupBatchPayload($grouplist);
         if (empty($rows)) {
             message(1, lang('parameter_error'));
         }
         $deletearr = array_diff_key($grouplist, $rows);
-        // 所有鉴权检查前置在任何写库操作之前，防止部分落库与越权/空数组删光自定义组
-        if (1 != $gid) {
-            if (!empty($deletearr)) {
-                message(1, lang('user_group_insufficient_privilege'));
-            }
-            foreach ($rows as $row) {
-                if (intval($row['gid']) != intval($gid) || empty($row['exists'])) {
-                    message(1, lang('user_group_insufficient_privilege'));
-                }
-            }
-        }
         foreach ($rows as $row) {
             $perm = array();
             foreach (self::GROUP_PERM_KEYS as $p) {
@@ -406,6 +397,7 @@ class UserManageService
     {
         $email = admin_param_text('email', '', 100);
         $username = admin_param_text('username', '', 32);
+        $passwordRaw = (string)param('password', '', FALSE);
         $password = param('password');
         $_gid = admin_param_int('_gid', 2, 0);
         // 组存在性校验（复核修正）：目标组在 grouplist 里不存在时（外部删组/老库只有 0/1），
@@ -421,7 +413,7 @@ class UserManageService
         empty($email) and message('email', lang('please_input_email'));
         $email && !is_email($email, $err) and message('email', $err);
         $username && !is_username($username, $err) and message('username', $err);
-        $password === '' && $isCreate and message('password', lang('please_input_password'));
+        $passwordRaw === '' && $isCreate and message('password', lang('please_input_password'));
 
         $_user = user_read_by_email($email);
         $_user && intval($_user['uid']) !== $excludeUid and message('email', $isCreate ? lang('email_is_in_use') : lang('email_already_exists'));
@@ -433,16 +425,15 @@ class UserManageService
             'username' => $username,
             'gid' => $_gid,
         );
-        if ($password !== '') {
-            // 安全审查 L-5：能进后台的组（gid=1 或自定义组 intoadmin=1）密码至少 12 位（与安装向导一致）；
-            // 其余组走前台同款 is_password（6-64 位）。此前非 gid=1 完全不校验，`123` 也能建成。
-            // 后台组不套 is_password：避免给既有长口令/32 位 hex 口令新增上限与格式限制（4096 上限同登录口）。
+        if ($passwordRaw !== '') {
+            // 按未转义原文校验长度（防 HTML 实体膨胀绕过 6/12 位下限），入库哈希仍保持 param() 转义口径兼容全站验密
             if (TRUE === group_access($_gid, 'intoadmin')) {
-                $len = strlen((string)$password);
+                $len = strlen($passwordRaw);
                 $len < 12 and message('password', '可进入后台的用户组密码至少 12 位');
-                $len > 4096 and message('password', '密码长度不能超过4096个字符');
+                ($len > 4096 || strlen((string)$password) > 4096) and message('password', '密码长度不能超过4096个字符');
             } else {
-                !is_password((string)$password, $err) and message('password', $err);
+                !is_password($passwordRaw, $err) and message('password', $err);
+                strlen((string)$password) > 4096 and message('password', '密码长度不能超过4096个字符');
             }
             $arr['password'] = password_hash_custom($password);
             $arr['salt'] = '';

@@ -23,18 +23,17 @@ function block_vod_index_new($arr)
 
 
     global $videolist;
-    $pagesize = empty($arr['n']) ? '' : $arr['n'];
-    $key = block_key('vod_index_new', $pagesize);
+    $pagesize = empty($arr['n']) ? null : intval($arr['n']);
+    $key = block_key('vod_index_new', $pagesize ?? '');
     // hook model_block_vod_block_vod_index_new_end.php
     return block_cache($key, 3600, function () use ($videolist, $pagesize) {
-        return array_slice($videolist, 0, $pagesize);
+        return is_array($videolist) ? array_slice($videolist, 0, $pagesize) : array();
     });
 }
 
 /**
  * 模板区块 {block:vod_list_new}：当前列表页主列表的前 N 条（不再查库，直接切 global $videolist 前段）。
  * cid 取自 $_SESSION['cid']（当前栏目上下文）参与键生成；结果走 block_cache（进程内 + MultiLayerCache 防击穿回源，TTL 3600s）。
- * ⚠ $arr['n'] 未给时 $pagesize 为空串，array_slice 长度参数在 PHP8 下非合法 int——模板调用方必须传 n。
  * @param array $arr 模板块参数：n=条数
  * @return mixed 视频行数组（$videolist 的 vid 键切片）；缓存层异常时可能为 null（block_cache 的 $empty 缺省）
  */
@@ -44,12 +43,12 @@ function block_vod_list_new($arr)
 
 
     global $videolist;
-    $cid = $_SESSION['cid'];
-    $pagesize = empty($arr['n']) ? '' : $arr['n'];
-    $key = block_key('vod_list_new', $cid, $pagesize);
+    $cid = $_SESSION['cid'] ?? 0;
+    $pagesize = empty($arr['n']) ? null : intval($arr['n']);
+    $key = block_key('vod_list_new', $cid, $pagesize ?? '');
     // hook model_block_vod_block_vod_list_new_end.php
     return block_cache($key, 3600, function () use ($videolist, $pagesize) {
-        return array_slice($videolist, 0, $pagesize);
+        return is_array($videolist) ? array_slice($videolist, 0, $pagesize) : array();
     });
 }
 
@@ -125,7 +124,7 @@ function block_vod_list_rand($arr)
     // hook model_block_vod_block_vod_list_rand_start.php
 
 
-    $cid = $_SESSION['cid'];
+    $cid = $_SESSION['cid'] ?? 0;
     $n   = empty($arr['n']) ? 20 : intval($arr['n']);
     $key = block_key('vod_list_rand', $cid, 'n' . $n);
     // hook model_block_vod_block_vod_list_rand_end.php
@@ -180,7 +179,7 @@ function block_vod_list($arr)
 
     $n = empty($arr['n']) ? 20 : intval($arr['n']);
     // hook model_block_vod_block_vod_list_end.php
-    return _block_vod_single($_SESSION['cid'], $n, 'vod_list');
+    return _block_vod_single($_SESSION['cid'] ?? 0, $n, 'vod_list');
 }
 
 /**
@@ -246,7 +245,7 @@ function block_list_type($arr)
 
     $n = empty($arr['n']) ? 20 : intval($arr['n']);
     // hook model_block_vod_block_list_type_end.php
-    return _block_vod_single($_SESSION['cid'], $n, 'list_type');
+    return _block_vod_single($_SESSION['cid'] ?? 0, $n, 'list_type');
 }
 
 // ──────────────────────────────────────────────
@@ -269,7 +268,7 @@ function block_vod_list_top($arr)
     // hook model_block_vod_block_vod_list_top_start.php
 
 
-    $cid = $_SESSION['cid'];
+    $cid = $_SESSION['cid'] ?? 0;
     $n   = empty($arr['n']) ? 20 : intval($arr['n']);
     $key = block_key('vod_list_top', $cid, 'n' . $n);
     // hook model_block_vod_block_vod_list_top_end.php
@@ -444,7 +443,7 @@ function block_vod_dwm_cid($arr)
     $n    = empty($arr['n']) ? 8 : intval($arr['n']);
     $type = empty($arr['type']) ? 'd' : $arr['type'];
     $cid  = empty($arr['cid']) ? '' : $arr['cid'];
-    if ($cid == '') $cid = $_SESSION['cid'];
+    if ($cid == '') $cid = $_SESSION['cid'] ?? 0;
     $key = block_key('vod', $type . '_cid', $n, $cid);
     // hook model_block_vod_block_vod_dwm_cid_end.php
     return block_cache($key, 3600, function () use ($type, $cid, $n) {

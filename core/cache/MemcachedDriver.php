@@ -13,6 +13,12 @@ class MemcachedDriver implements CacheInterface
     private $prefix;
     /** @var bool 清缓存时是否 flush 整个 memcached 实例（默认关：共享实例上会误伤他人，见 clear()） */
     private $flushOnClear = false;
+    /** @var bool 最近一次操作是否因连接不可达或命令异常失败 */
+    private $lastOpFailed = false;
+    /** @var array<string,int>|null 本地共享代际前缀缓存（按秒/按请求复用，零 Memcached 额外 RTT） */
+    private static $genMap = null;
+    /** @var int */
+    private static $genLoadedAt = 0;
 
     public function __construct(array $config = [])
     {
@@ -21,29 +27,102 @@ class MemcachedDriver implements CacheInterface
         $this->pool   = new MemcachedPool($config, $config['persistent_id'] ?? '');
     }
 
+    /** 最近一次驱动调用是否发生底层连接/协议故障（区别于正常 RES_NOTFOUND miss） */
+    public function lastOpFailed(): bool
+    {
+        return $this->lastOpFailed;
+    }
+
     /** @return string 驱动名标识（'memcached'，工厂/熔断层按此键选路与记日志） */
     public function getName(): string { return 'memcached'; }
 
-    /**
-     * 物理键归一：memcached 协议键上限 **250 字节**，超长键的所有操作都会以结果码
-     * `RES_BAD_KEY_PROVIDED`(33) 失败——而 33 既不是 SUCCESS 也不是 NOTFOUND ⇒ 被上层判成
-     * 「驱动故障」：set 触发熔断、delete 触发熔断并**入 pending 补删**，冷却后半开补删同一坏键
-     * 又失败 ⇒ 重新熔断+重新入队，退化成**永久自锁环**（复核真机实测：251 字节键三种操作全 false/码 33）。
-     * 可达键：`KeywordService` 的键内嵌 `$_SERVER['HTTP_HOST']`（客户端可控，Host 超 ~204 字节即越限）。
-     * 归一策略：`prefix + key` 超 250 时保留 prefix 与 key 前缀，尾部换成 md5(key)（确定性、无状态、
-     * 跨进程一致；碰撞概率可忽略）。这样超长键照常读写，不再产生「坏键」。
-     * @param string $key 逻辑键
-     * @return string 物理键（长度 ≤ 250 字节）
-     */
     private const PAYLOAD_PREFIX = 'NNS1:';
+
+    private function genStateFile(): string
+    {
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
+        $cachePath = (is_array($conf) && !empty($conf['cache_path']))
+            ? (string)$conf['cache_path']
+            : (defined('APP_PATH') ? APP_PATH . 'runtime/cache/' : './runtime/cache/');
+        return rtrim($cachePath, '/\\') . '/.memcached_gen.json';
+    }
+
+    private function genNamespace(): string
+    {
+        return $this->prefix !== '' ? $this->prefix : '_default_';
+    }
+
+    private function currentGen(): int
+    {
+        $now = time();
+        if (self::$genMap === null || (PHP_SAPI === 'cli' && $now !== self::$genLoadedAt)) {
+            self::$genLoadedAt = $now;
+            $file = $this->genStateFile();
+            if (is_file($file)) {
+                $raw = @file_get_contents($file);
+                $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+                self::$genMap = is_array($decoded) ? $decoded : [];
+            } else {
+                self::$genMap = [];
+            }
+        }
+        return max(0, (int)(self::$genMap[$this->genNamespace()] ?? 0));
+    }
+
+    private function bumpGen(): bool
+    {
+        $file = $this->genStateFile();
+        $dir = dirname($file);
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            return false;
+        }
+        $lockFp = @fopen($file . '.lock', 'c');
+        if ($lockFp) {
+            @flock($lockFp, LOCK_EX);
+        }
+        try {
+            $map = [];
+            if (is_file($file)) {
+                $raw = @file_get_contents($file);
+                $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+                if (is_array($decoded)) $map = $decoded;
+            }
+            $ns = $this->genNamespace();
+            $map[$ns] = max(0, (int)($map[$ns] ?? 0)) + 1;
+            $json = json_encode($map);
+            $tmp = $file . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+            $ok = false;
+            if ($json !== false && @file_put_contents($tmp, $json, LOCK_EX) !== false) {
+                $ok = @rename($tmp, $file);
+                if (!$ok) {
+                    $ok = @copy($tmp, $file);
+                    @unlink($tmp);
+                }
+            } else {
+                @unlink($tmp);
+            }
+            if ($ok) {
+                self::$genMap = $map;
+                self::$genLoadedAt = time();
+            }
+            return $ok;
+        } finally {
+            if ($lockFp) {
+                @flock($lockFp, LOCK_UN);
+                @fclose($lockFp);
+            }
+        }
+    }
 
     private function physicalKey(string $key): string
     {
-        $k = $this->prefix . $key;
+        $gen = $this->currentGen();
+        $effPre = $gen > 0 ? ($this->prefix . 'g' . $gen . ':') : $this->prefix;
+        $k = $effPre . $key;
         if (strlen($k) <= 250 && !preg_match('/[\x00-\x20\x7F]/', $k)) return $k;
         // 超过 250 字节或含空白/控制字符的键统一哈希，防止 RES_BAD_KEY_PROVIDED 触发自锁熔断
-        $suffix = '_' . md5($key);
-        $cleanPre = (string)preg_replace('/[\x00-\x20\x7F]/', '_', $this->prefix);
+        $suffix = '_' . md5(($gen > 0 ? ('g' . $gen . ':') : '') . $key);
+        $cleanPre = (string)preg_replace('/[\x00-\x20\x7F]/', '_', $effPre);
         $head = substr($cleanPre, 0, max(0, 250 - strlen($suffix)));
         return $head . $suffix;
     }
@@ -104,11 +183,18 @@ class MemcachedDriver implements CacheInterface
      */
     public function get(string $key)
     {
-        $mem = $this->conn(); if (!$mem) return null;
+        $this->lastOpFailed = false;
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return null; }
         try {
             $k = $this->physicalKey($key);
             $val = $mem->get($k);
-            return $mem->getResultCode() === \Memcached::RES_SUCCESS ? $this->unpackValue($val) : null;
+            $code = $mem->getResultCode();
+            if ($code === \Memcached::RES_SUCCESS) return $this->unpackValue($val);
+            if ($code !== \Memcached::RES_NOTFOUND) $this->lastOpFailed = true;
+            return null;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return null;
         } finally { $this->release(); }
     }
 
@@ -121,45 +207,62 @@ class MemcachedDriver implements CacheInterface
      */
     public function set(string $key, $value, int $ttl = 0): bool
     {
-        $mem = $this->conn(); if (!$mem) return false;
+        $this->lastOpFailed = false;
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return false; }
         try {
             $exp = $this->normalizeExpiry($ttl);
-            return $mem->set($this->physicalKey($key), $this->packValue($value), $exp);
+            $ok = $mem->set($this->physicalKey($key), $this->packValue($value), $exp);
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
     /**
      * 删除单键（带 prefix）。
-     * ⚠ 语义修正：扩展层 delete() 在「键不存在」时也返回 false，原实现直接透传会让
-     *   MultiLayerCache::delete() 把 miss 判成驱动故障并熔断 30s（与 RedisDriver::delete 同一问题）。
-     *   现用**本地结果码**区分（不额外发请求）：RES_NOTFOUND 属「没有可删」= 成功，
-     *   其余非 SUCCESS 结果才是真故障。miss ≠ failure 也与 StaticCache::delete 的既有约定一致。
      * @param string $key 逻辑键
      * @return bool 连接不可用或服务端报错为 false；键不存在仍为 true
      */
     public function delete(string $key): bool
     {
-        $mem = $this->conn(); if (!$mem) return false;
+        $this->lastOpFailed = false;
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return false; }
         try {
             if ($mem->delete($this->physicalKey($key))) return true;
             $code = $mem->getResultCode();
-            return $code === \Memcached::RES_NOTFOUND || $code === \Memcached::RES_SUCCESS;
+            $ok = ($code === \Memcached::RES_NOTFOUND || $code === \Memcached::RES_SUCCESS);
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
     /**
-     * 清空缓存。**默认不 flush 整个实例**（复核修正）：`flush()` 不受 cachepre 约束，A3 把 memcached
-     * 纳入默认层级后，「设置→缓存」会连带清掉同机其它应用在该实例里的全部键（真机 memcached
-     * 通常被多站点/多应用共用，属默认行为不可接受）。本站键靠 TTL 自然过期与显式 delete 失效，
-     * 不清也不会读到脏值；确需整实例清空时用配置显式开启：
-     *   `cache.multi.layers[memcached].config.flush_on_clear = true`（须确认实例为本站独占）。
-     * @return bool TRUE=操作成功（跳过 flush 也视为成功）；无连接或 flush 失败 FALSE
+     * 清空缓存。默认不 flush 整个实例（避免误清同实例其它应用），改为递增本地共享代际前缀版本号，
+     * 使本前缀下的旧键立即整体失效且无需逐次读写向 Memcached 额外发 get；
+     * 显式开启 flush_on_clear 时同步执行实例级 flush。
+     * @return bool
      */
     public function clear(): bool
     {
-        if (empty($this->flushOnClear)) return true;
-        $mem = $this->conn(); if (!$mem) return false;
-        try { return $mem->flush(); } finally { $this->release(); }
+        $this->lastOpFailed = false;
+        if (empty($this->flushOnClear)) {
+            return $this->bumpGen();
+        }
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return false; }
+        try {
+            $ok = $mem->flush();
+            if (!$ok) $this->lastOpFailed = true;
+            $this->bumpGen();
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
+        } finally { $this->release(); }
     }
 
     /**
@@ -174,26 +277,34 @@ class MemcachedDriver implements CacheInterface
 
     /**
      * 批量读（getMulti 一次往返，键经 physicalKey 归一、结果映射回原键名）。
-     * ⚠ 项目审查修复：读回映射原来用 `$this->prefix . $k` 拼键，而请求用的是 `physicalKey($k)` ——
-     *   键长 >250 字节时 physicalKey 会换成 `prefix+'_'+md5` 的短键，两者**不是同一个物理键**，
-     *   于是批量读恒 miss（且 setMultiple 那侧更会被服务端按 RES_BAD_KEY_PROVIDED 拒掉）。
      * @param array $keys 逻辑键列表
      * @return array 原键 => 值；未命中的键值为 null；无连接时全部 null（array_fill_keys）
      */
     public function getMultiple(array $keys): array
     {
-        $mem = $this->conn(); if (!$mem) return array_fill_keys($keys, null);
+        $this->lastOpFailed = false;
+        if (empty($keys)) return [];
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return array_fill_keys($keys, null); }
         try {
             $map = array();
             foreach ($keys as $k) {
                 $map[$k] = $this->physicalKey($k);
             }
             $vals = $mem->getMulti(array_values($map));
+            $code = $mem->getResultCode();
+            $endCode = defined('Memcached::RES_END') ? \Memcached::RES_END : \Memcached::RES_SUCCESS;
+            if ($vals === false || !in_array($code, [\Memcached::RES_SUCCESS, \Memcached::RES_NOTFOUND, $endCode], true)) {
+                $this->lastOpFailed = true;
+                return array_fill_keys($keys, null);
+            }
             $result = [];
             foreach ($map as $k => $pk) {
                 $result[$k] = (is_array($vals) && array_key_exists($pk, $vals)) ? $this->unpackValue($vals[$pk]) : null;
             }
             return $result;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return array_fill_keys($keys, null);
         } finally { $this->release(); }
     }
 
@@ -205,39 +316,51 @@ class MemcachedDriver implements CacheInterface
      */
     public function setMultiple(array $items, int $ttl = 0): bool
     {
-        $mem = $this->conn(); if (!$mem) return false;
+        $this->lastOpFailed = false;
+        if (empty($items)) return true;
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return false; }
         try {
             $prefixed = [];
             foreach ($items as $k => $v) {
                 $prefixed[$this->physicalKey($k)] = $this->packValue($v);   // 同 get()/set()/delete() 的键口径
             }
-            return $mem->setMulti($prefixed, $this->normalizeExpiry($ttl));
+            $ok = $mem->setMulti($prefixed, $this->normalizeExpiry($ttl));
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
     /**
      * 批量删（deleteMulti，键加 prefix）。
-     * ⚠ 返回值形态修复（审查）：php-memcached ≥3.0 的 deleteMulti 返回「键 => true|RES_*」**数组**
-     *   （本机 3.4.0 实测），旧实现 `!== false` 对数组恒真 ⇒ 真实故障（连接失败等）被吞、
-     *   不熔断、该删的键残留；2.x 返回 bool 无法区分 miss 与故障。
-     *   现按逐键结果码判定：true=已删、RES_NOTFOUND=本就不存在，二者都是成功，其余为故障。
      * @param array $keys 逻辑键列表
      * @return bool 全部成功（含键不存在）为 true；无连接或任一结果码为故障 false；空列表短路 true
      */
     public function deleteMultiple(array $keys): bool
     {
+        $this->lastOpFailed = false;
         if (empty($keys)) return true; // 空列表短路（与 RedisDriver 同口径，省一次往返）
-        $mem = $this->conn(); if (!$mem) return false;
+        $mem = $this->conn(); if (!$mem) { $this->lastOpFailed = true; return false; }
         try {
             $prefixed = array_map(function($k) { return $this->physicalKey($k); }, $keys);
             $r = $mem->deleteMulti($prefixed);
             if (is_array($r)) {
                 foreach ($r as $code) {
-                    if ($code !== true && $code !== \Memcached::RES_NOTFOUND) return false;
+                    if ($code !== true && $code !== \Memcached::RES_NOTFOUND) {
+                        $this->lastOpFailed = true;
+                        return false;
+                    }
                 }
                 return true;
             }
-            return (bool)$r; // 2.x bool：false 保守按失败（该版本已绝迹，仅兼容分支）
+            $ok = (bool)$r;
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
         } finally { $this->release(); }
     }
 
