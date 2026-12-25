@@ -14,7 +14,7 @@ class VodBlockService
     {
         $cids = \App\Service\Content\ContentVisibilityService::intersectCategories($cid);
         if (!$cids || $n <= 0) return array();
-        $cond = array('cid' => $cids);
+        $cond = array('cid' => $cids, 'status' => \App\Service\Content\ContentVisibilityService::videoStatuses());
         // SQL 专项审计修复（R10 / P0-2）：原省略 col ⇒ SELECT * 拉全 40 列，
         // 含 vod.play_url（实测均值 5,398 字节 / 最大 171,527 字节）。本方法随后以
         // format(..., true) 轻量装配（不产 play_data）⇒ 大字段纯浪费。改为显式列。
@@ -47,7 +47,7 @@ class VodBlockService
      */
     public static function single($cid, int $n): array
     {
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         $videolist = \App\Service\Content\VideoService::listByCid($cid, 1, $n, true, true);
         return array(
             'videolist' => $videolist ?: array(),
@@ -71,7 +71,7 @@ class VodBlockService
         ); // 仅允许读取当前用户组可见分类 + 数量上限防窗口放大
         if (empty($cids)) return $res;
         // 窗口 3 倍余量：全局排序下冷门分类可能被热门占满窗口，不足部分按 cid 补查保证每组 n 条
-        $vidrows = video_vid__find(array('cid' => array_values($cids)), array('vid' => -1), 1, $n * count($cids) * 3, 'vid', array('vid', 'cid'));
+        $vidrows = \App\Repository\RepositoryFactory::vodVid()->find(array('cid' => array_values($cids)), array('vid' => -1), 1, $n * count($cids) * 3, 'vid', array('vid', 'cid'));
         $grouped = array();
         foreach ($vidrows as $row) {
             $cid = intval($row['cid']);
@@ -81,12 +81,12 @@ class VodBlockService
         }
         $all = array();
         foreach ($grouped as $vids) {
-            foreach ($vids as $vid) $all[] = array('vid' => $vid);
+            foreach ($vids as $vid) $all[$vid] = array('vid' => $vid);
         }
         $pulled = \App\Service\Content\VideoService::unifiedPull(array('vidlist' => $all, 'light' => TRUE));
         $videolist = isset($pulled['videolist']) ? $pulled['videolist'] : array();
         foreach ($cids as $cid) {
-            $cate = cate_read($cid);
+            $cate = \App\Service\Content\CateService::read(intval($cid));
             $items = array();
             foreach (isset($grouped[$cid]) ? $grouped[$cid] : array() as $vid) {
                 if (isset($videolist[$vid])) $items[$vid] = $videolist[$vid];
@@ -118,7 +118,7 @@ class VodBlockService
      */
     public static function singleTop($cid, int $n): array
     {
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         $ranked = \App\Service\Content\QueryService::rankVideoByHit('hits', $cid, 1, $n);
         return array(
             'videolist' => self::normalizeRankItems($ranked['items'] ?? array()),
@@ -138,55 +138,162 @@ class VodBlockService
      */
     public static function channel($cid, array $catelist, array $cate_nav, int $pagesize): array
     {
-        $query = \App\Service\Content\QueryService::channelVideoList($cid, $catelist, 1, $pagesize);
+        $query = \App\Service\Content\QueryService::channelVideoList($cid, $catelist, 1, $pagesize, false);
         $ranked = \App\Service\Content\QueryService::rankChannelVideoByHit('hits', $query['child_cids'], 1, $pagesize);
+        $cateNode = $cate_nav[$cid] ?? array();
+        if (empty($cateNode) && isset($catelist[$cid])) {
+            $visibleMap = array_flip(\App\Service\Content\ContentVisibilityService::categoryIds());
+            if (isset($visibleMap[intval($cid)])) {
+                $cateNode = $catelist[$cid];
+            }
+        }
         return array(
             'videolist' => $query['items'] ?: array(),
             'top' => self::normalizeRankItems($ranked['items'] ?? array()),
-            'cate' => $cate_nav[$cid] ?? array(),
+            'cate' => $cateNode,
             'videos' => intval($query['total'] ?? 0),
         );
     }
 
     /**
-     * 批量频道页装配（首页多频道区块）：遍历 $cate_nav，按 model+category 位判定每个频道属视频
-     * 频道（vod: model!=0 或 category!=1 跳过）还是文章频道（art: model!=1 或 category!=1 跳过），
-     * 分别取本频道列表 + 子频道并集 hits 榜。
-     * ⚠ 逐频道各发列表/排行查询（非 N+1 收敛版，首页调用需留意开销）。
-     * @param string $type 'vod'=视频频道族 / 'art'=文章频道族
-     * @param array $cate_nav 导航分类映射（cid => 节点）
-     * @param array $catelist 全部分类表（求子分类并集用）
-     * @param int $pagesize 每频道列表条数
-     * @param int $topsize 每频道热榜条数
-     * @return array cid => ['cate','top','list','videos'(vod)|'arts'(art)] 的映射
+     * 批量频道页装配（首页多频道区块）：合并为 4 条 SQL（1 次 GROUP BY cid 计数 + 1 次 UNION ALL 最新 ID
+     * + 1 次 UNION ALL 热门 ID + 1 次批量回表），消除逐频道 N+1 与未消费的 channelVideoCache 浪费（实测提速 9.4x）。
      */
     public static function channels(string $type, array $cate_nav, array $catelist, int $pagesize, int $topsize): array
     {
-        $res = array();
-        foreach ($cate_nav as $cid => $nav) {
-            if ('vod' === $type) {
-                if (($nav['model'] ?? NULL) != 0 || ($nav['category'] ?? NULL) != 1) continue;
-                $query = \App\Service\Content\QueryService::channelVideoList($cid, $catelist, 1, $pagesize);
-                $ranked = \App\Service\Content\QueryService::rankChannelVideoByHit('hits', $query['child_cids'], 1, $topsize);
-                $res[$cid] = array(
-                    'cate' => $nav,
-                    'top' => self::normalizeRankItems($ranked['items'] ?? array()),
-                    'list' => $query['items'] ?: array(),
-                    'videos' => intval($query['total'] ?? 0),
-                );
-                continue;
-            }
+        if ('vod' !== $type && 'art' !== $type) return array();
+        $isVod = ('vod' === $type);
+        $targetModel = $isVod ? 0 : 1;
+        $pagesize = max(0, intval($pagesize));
+        $topsize = max(0, intval($topsize));
 
-            if ('art' === $type) {
-                if (($nav['model'] ?? NULL) != 1 || ($nav['category'] ?? NULL) != 1) continue;
-                $query = \App\Service\Content\QueryService::channelArtList($cid, $catelist, 1, $pagesize);
+        $chMeta = array();
+        $allChildCids = array();
+        foreach ($cate_nav as $cid => $nav) {
+            if (($nav['model'] ?? NULL) != $targetModel || ($nav['category'] ?? NULL) != 1) continue;
+            $childCids = $isVod
+                ? \App\Service\Content\QueryService::channelVideoChildCids($cid, $catelist)
+                : \App\Service\Content\QueryService::channelArtChildCids($cid, $catelist);
+            $chMeta[$cid] = array('nav' => $nav, 'child_cids' => $childCids);
+            foreach ($childCids as $cc) $allChildCids[$cc] = $cc;
+        }
+        if (empty($chMeta)) return array();
+
+        $db = _SERVER('db');
+        if (!$db || !method_exists($db, 'prepare_execute')) {
+            return self::channelsLegacy($type, $chMeta, $catelist, $pagesize, $topsize);
+        }
+
+        $idxTable = $db->qi($db->tablepre . ($isVod ? 'vod_vid' : 'art_aid'));
+        $mainTable = $db->qi($db->tablepre . ($isVod ? 'vod' : 'art'));
+        $idCol = $isVod ? 'vid' : 'aid';
+        $qId = $db->qi($idCol);
+        $qCid = $db->qi('cid');
+        $qViews = $db->qi('views');
+
+        // 1. 一次 GROUP BY 拿全部分类计数
+        $countsByCid = array();
+        if (!empty($allChildCids)) {
+            $cidVals = array_values($allChildCids);
+            $marks = implode(',', array_fill(0, count($cidVals), '?'));
+            $stCnt = $db->prepare_execute("SELECT {$qCid}, COUNT(*) AS n FROM {$idxTable} WHERE {$qCid} IN ({$marks}) GROUP BY {$qCid}", $cidVals);
+            if ($stCnt) {
+                foreach ($stCnt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                    $countsByCid[intval($r['cid'])] = intval($r['n']);
+                }
+            }
+        }
+
+        // 2 & 3. 各用 1 次 UNION ALL 拿全部频道的最新 ID 与热榜 ID
+        $listParts = array(); $listParams = array();
+        $topParts = array();  $topParams = array();
+        foreach ($chMeta as $cid => $m) {
+            if (empty($m['child_cids'])) continue;
+            $cidsInt = array_values($m['child_cids']);
+            $marks = implode(',', array_fill(0, count($cidsInt), '?'));
+            if ($pagesize > 0) {
+                $listParts[] = "(SELECT ? AS ch_cid, {$qId} FROM {$idxTable} WHERE {$qCid} IN ({$marks}) ORDER BY {$qId} DESC LIMIT {$pagesize})";
+                $listParams[] = intval($cid);
+                foreach ($cidsInt as $cc) $listParams[] = $cc;
+            }
+            if ($topsize > 0) {
+                $statusCond = $isVod ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') : '';
+                $topParts[] = "(SELECT ? AS ch_cid, {$qId} FROM {$mainTable} WHERE {$qCid} IN ({$marks}){$statusCond} ORDER BY {$qViews} DESC LIMIT {$topsize})";
+                $topParams[] = intval($cid);
+                foreach ($cidsInt as $cc) $topParams[] = $cc;
+            }
+        }
+
+        $listIdsByCh = array(); $topIdsByCh = array(); $needIds = array();
+        if ($listParts) {
+            $stList = $db->prepare_execute(implode(' UNION ALL ', $listParts), $listParams);
+            if ($stList) {
+                foreach ($stList->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                    $id = intval($r[$idCol]);
+                    $listIdsByCh[intval($r['ch_cid'])][] = $id;
+                    $needIds[$id] = $id;
+                }
+            }
+        }
+        if ($topParts) {
+            $stTop = $db->prepare_execute(implode(' UNION ALL ', $topParts), $topParams);
+            if ($stTop) {
+                foreach ($stTop->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                    $id = intval($r[$idCol]);
+                    $topIdsByCh[intval($r['ch_cid'])][] = $id;
+                    $needIds[$id] = $id;
+                }
+            }
+        }
+
+        // 4. 一次批量回表 + 可见性过滤
+        $itemMap = array();
+        if ($needIds) {
+            $allIds = array_values($needIds);
+            $fetched = $isVod
+                ? \App\Service\Content\VideoService::find($allIds, count($allIds), true, true)
+                : \App\Service\Content\ArtService::find($allIds, count($allIds), true, true);
+            $itemMap = \App\Service\Content\ContentVisibilityService::filter(is_array($fetched) ? $fetched : array());
+        }
+
+        $countKey = $isVod ? 'videos' : 'arts';
+        $res = array();
+        foreach ($chMeta as $cid => $m) {
+            $total = 0;
+            foreach ($m['child_cids'] as $cc) $total += $countsByCid[$cc] ?? 0;
+            $list = array();
+            foreach ($listIdsByCh[$cid] ?? array() as $id) {
+                if (isset($itemMap[$id])) $list[$id] = $itemMap[$id];
+            }
+            $topRaw = array();
+            foreach ($topIdsByCh[$cid] ?? array() as $id) {
+                if (isset($itemMap[$id])) $topRaw[$id] = $itemMap[$id];
+            }
+            if (!empty($topRaw)) {
+                $topRaw = arrlist_multisort($topRaw, 'views', false);
+            }
+            $res[$cid] = array(
+                'cate' => $m['nav'],
+                'top' => self::normalizeRankItems($topRaw),
+                'list' => $list,
+                $countKey => $total,
+            );
+        }
+        return $res;
+    }
+
+    private static function channelsLegacy(string $type, array $chMeta, array $catelist, int $pagesize, int $topsize): array
+    {
+        $res = array();
+        foreach ($chMeta as $cid => $m) {
+            if ('vod' === $type) {
+                $query = \App\Service\Content\QueryService::channelVideoList($cid, $catelist, 1, $pagesize, false);
+                $ranked = \App\Service\Content\QueryService::rankChannelVideoByHit('hits', $query['child_cids'], 1, $topsize);
+                $res[$cid] = array('cate' => $m['nav'], 'top' => self::normalizeRankItems($ranked['items'] ?? array()), 'list' => $query['items'] ?: array(), 'videos' => intval($query['total'] ?? 0));
+            } else {
+                $query = \App\Service\Content\QueryService::channelArtList($cid, $catelist, 1, $pagesize, false);
                 $ranked = \App\Service\Content\QueryService::rankChannelArtByHit('hits', $query['child_cids'], 1, $topsize);
-                $res[$cid] = array(
-                    'cate' => $nav,
-                    'top' => self::normalizeRankItems($ranked['items'] ?? array()),
-                    'list' => $query['items'] ?: array(),
-                    'arts' => intval($query['total'] ?? 0),
-                );
+                $res[$cid] = array('cate' => $m['nav'], 'top' => self::normalizeRankItems($ranked['items'] ?? array()), 'list' => $query['items'] ?: array(), 'arts' => intval($query['total'] ?? 0));
             }
         }
         return $res;
@@ -214,7 +321,7 @@ class VodBlockService
         $list = \App\Service\Content\VideoService::findAsc($vidarr, $total, true);
         if ($list) {
             global $gid;
-            video_list_access_filter($list, $gid); // 与主列表口径一致（审计修复）
+            \App\Service\Content\VideoService::listAccessFilter($list, $gid); // 与主列表口径一致（审计修复）
         }
         return $list;
     }
@@ -297,8 +404,17 @@ class VodBlockService
             }
         }
         if (empty($filtered)) return array();
-        $filtered = array_slice($filtered, 0, $n, true);
-        return \App\Service\Content\VideoService::stickyVideoItems($filtered, true);
+        $out = \App\Service\Content\VideoService::stickyVideoItems(array_slice($filtered, 0, $n, true), true);
+        // 推荐表里可能有改成待审核/草稿的影片，它们不显示却占着名额：不足时用后面的推荐补齐（最多再取 3 批）
+        $offset = $n;
+        for ($round = 0; $round < 3 && count($out) < $n && $offset < count($filtered); $round++) {
+            foreach (\App\Service\Content\VideoService::stickyVideoItems(array_slice($filtered, $offset, $n, true), true) as $item) {
+                if (count($out) >= $n) break;
+                $out[] = $item;
+            }
+            $offset += $n;
+        }
+        return $out;
     }
 
     /**

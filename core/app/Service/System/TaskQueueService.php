@@ -63,16 +63,6 @@ class TaskQueueService
     }
 
     /**
-     * 活跃任务计数（status ∈ pending/running 且 type+param 完全匹配；用于入队去重，审计修复）
-     */
-    public static function countActive(string $type, array $param): int
-    {
-        return \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id')->count(array(
-            'type' => $type, 'param' => xn_json_encode($param),
-            'status' => array(self::STATUS_PENDING, self::STATUS_RUNNING),
-        ));
-    }
-    /**
      * 入队一个任务
      * @param string $type 任务类型（cron_source 等）
      * @param array $param 执行参数
@@ -150,7 +140,8 @@ class TaskQueueService
                 if ($result['attempted']) $results[] = $result;
             }
         }
-        $stPend = $pdo->prepare('SELECT id FROM ' . $table . ' WHERE status = ? ORDER BY id ASC LIMIT ' . (int)$limit);
+        // 轮流执行：没跑过的（run_date=0）在前，其余按上次执行时间；否则分批推进的长任务会一直挡住后面的
+        $stPend = $pdo->prepare('SELECT id FROM ' . $table . ' WHERE status = ? ORDER BY run_date ASC, id ASC LIMIT ' . (int)$limit);
         if (!$stPend || !$stPend->execute(array(self::STATUS_PENDING))) throw new \RuntimeException('待执行任务读取失败');
         $pending = $stPend->fetchAll(\PDO::FETCH_ASSOC);
         $attempted = array_column($results, 'id');
@@ -258,7 +249,7 @@ class TaskQueueService
             $retry = $error === '' ? 0 : ($row['retry'] + 1);
             $status = $error === '' ? ($complete ? self::STATUS_FINISHED : self::STATUS_PENDING)
                 : ($retry >= self::MAX_RETRY ? self::STATUS_FAILED : self::STATUS_PENDING);
-            $changes = array('status' => $status, 'retry' => $retry, 'error' => $error, 'run_date' => $status === self::STATUS_PENDING ? 0 : $started,
+            $changes = array('status' => $status, 'retry' => $retry, 'error' => $error, 'run_date' => $started,
                 'finish_date' => $status === self::STATUS_PENDING ? 0 : time());
             if (!$repo->update(array('id' => $id, 'status' => self::STATUS_RUNNING), $changes)) throw new \RuntimeException('任务结果保存失败，请检查任务状态');
             return array_merge($row, $changes, array('attempted' => true));
@@ -289,10 +280,7 @@ class TaskQueueService
         self::$handlers[$type] = $handler;
     }
 
-    /**
-     * 任务类型是否已注册处理器
-     */
-    /**
+/**
      * 任务分发执行
      * @throws \RuntimeException 执行失败
      */

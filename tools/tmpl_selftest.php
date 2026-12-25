@@ -211,5 +211,245 @@ if ($rwLiteral !== "'\$v.x' == \"[actor]\" && \$v['name'] == \$v['actor']") {
     $pass++;
 }
 
+// ------------------------------------------------------------------
+// 安全审计回归（C1 跨行注释/嵌套指令 desync + H1 编译产物二次闸门加固）
+// ------------------------------------------------------------------
+echo "== C1/H1 template sandbox regression ==\n";
+$c1Templates = array(
+    'multiline_comment_desync' => "{if:/*\n{if:phpinfo()}*/1}ok{/if}",
+    'sameline_comment_in_if'   => "{if:1/*comment*/}ok{/if}",
+    'nested_directive_in_if'   => "{if:1{if:phpinfo()}}ok{/if}",
+    'unclosed_multiline_if'    => "{if:1\n&& phpinfo()}",
+    'multiline_elseif_comment' => "{if:1}a{elseif:/*\n*/1}b{/if}",
+    'hook_open_tag_splice'     => 'hello <<!--{hook x.php}-->?php echo 12345; ?> world',
+    'space_dot_bare_const'     => '{if:$v . APP_PATH}ok{/if}',
+    'conf_dynamic_index_save'  => '{$conf[$v]}',
+);
+foreach ($c1Templates as $label => $tpl) {
+    $f = LX::scanTemplate($tpl);
+    if (empty($f)) {
+        echo "  [FAIL C1] scanTemplate failed to reject {$label}\n";
+        $fail++;
+    } else {
+        $pass++;
+    }
+}
+
+// Round 2 回归：scanThemeHook 拦截字符串下标拼接绕过 theme_ 前缀守卫
+$r2HookAttacks = array(
+    'kv_string_index_bypass' => "<?php kv_set('theme_r'[6].'theme_u'[6], array()); ?>",
+    'kv_concat_bypass'       => "<?php kv_set('theme_a'.'b', array()); ?>",
+);
+foreach ($r2HookAttacks as $label => $code) {
+    $f = LX::scanThemeHook($code);
+    if (empty($f)) {
+        echo "  [FAIL R2-hook] scanThemeHook failed to reject {$label}\n";
+        $fail++;
+    } else {
+        $pass++;
+    }
+}
+
+// Round 2 回归：AddonService::inlineHookMarkers 模板模式绝不将 `<<!--{hook x.php}-->?php` 重组为开标签
+if (!defined('APP_PATH')) define('APP_PATH', $ROOT . '/');
+if (!function_exists('xn_json_decode')) {
+    function xn_json_decode($j) { return json_decode((string)$j, true); }
+}
+require_once $ROOT . '/core/app/Service/System/AddonService.php';
+$spliceIn = 'hello <<!--{hook x.php}-->?php echo 12345; ?> world';
+$spliceOut = \App\Service\System\AddonService::inlineHookMarkers($spliceIn, true);
+if (strpos($spliceOut, '<' . '?') !== false) {
+    echo "  [FAIL R2-inlineHook] inlineHookMarkers reconstructed PHP open tag: {$spliceOut}\n";
+    $fail++;
+} else {
+    $pass++;
+}
+$strHookIn = "<?php if ('// hook foo.php' === \$v) { ?>ok<?php } ?>";
+$strHookOut = \App\Service\System\AddonService::inlineHookMarkers($strHookIn, true);
+if ($strHookOut !== $strHookIn) {
+    echo "  [FAIL R2-inlineHook] inlineHookMarkers mutated PHP string literal: {$strHookOut}\n";
+    $fail++;
+} else {
+    $pass++;
+}
+
+// Round 2 回归：process_block 未知区块降级 `$data = array()` 必须通过 scanCompiledTemplate
+$fallbackCompiled = '<?php $data = array(); ?><div>ok</div><?php unset($data); ?>';
+if (!empty(LX::scanCompiledTemplate($fallbackCompiled))) {
+    echo "  [FAIL R2-block-fallback] scanCompiledTemplate rejected \$data = array() fallback\n";
+    $fail++;
+} else {
+    $pass++;
+}
+
+$h1CompiledAttacks = array(
+    'interp_string_call'   => '<?php "$x"(1); ?>',
+    'curly_interp_call'    => '<?php "{$x}"(1); ?>',
+    'block_cache_call'     => '<?php $data = block_cache("k", array()); ?>',
+    'block_key_call'       => '<?php $data = block_key("k"); ?>',
+    'db_handle_access'     => '<?php echo $db; ?>',
+    'bare_secret_const'    => '<?php echo SECRET; ?>',
+    'arbitrary_assign'     => '<?php $v = "x"; ?>',
+    'compound_assign'      => '<?php $v .= "x"; ?>',
+    'compiled_comment'     => '<?php /* hidden */ echo $v; ?>',
+    'disallowed_var_root'  => '<?php echo $evil_var; ?>',
+    'unlisted_function'    => '<?php echo str_rot13("abc"); ?>',
+);
+foreach ($h1CompiledAttacks as $label => $code) {
+    $f = LX::scanCompiledTemplate($code);
+    if (empty($f)) {
+        echo "  [FAIL H1] scanCompiledTemplate failed to reject {$label}\n";
+        $fail++;
+    } else {
+        $pass++;
+    }
+}
+
+// 安全 block_* 显式白名单回归：不得包含 block_cache / block_key，且必须完整覆盖 core/model/block/*.php 中定义的所有公开 block_* 函数
+$safeBlocks = \App\Service\System\TemplateService::safeBlockCallAllowlist();
+$definedBlocks = array();
+foreach (glob($ROOT . '/core/model/block/*.php') ?: array() as $bf) {
+    $bc = (string)file_get_contents($bf);
+    if (preg_match_all('/\bfunction\s+(block_[a-zA-Z0-9_]+)\s*\(/', $bc, $bm)) {
+        foreach ($bm[1] as $fnName) {
+            if ($fnName === 'block_cache' || $fnName === 'block_key') continue;
+            $definedBlocks[$fnName] = true;
+        }
+    }
+}
+$missingBlocks = array_diff(array_keys($definedBlocks), $safeBlocks);
+if (in_array('block_cache', $safeBlocks, true) || in_array('block_key', $safeBlocks, true) || !empty($missingBlocks)) {
+    echo "  [FAIL H1] safeBlockCallAllowlist mismatch; missing=" . implode(',', $missingBlocks) . "\n";
+    $fail++;
+} else {
+    $pass++;
+}
+
+// 全量默认主题模板静态扫描零误报回归
+$defaultHtmlFiles = glob($ROOT . '/template/default/html/{,*/}*.html', GLOB_BRACE);
+$defaultScanErrs = 0;
+foreach ((array)$defaultHtmlFiles as $hf) {
+    $findings = LX::scanTemplate((string)file_get_contents($hf));
+    if (!empty($findings)) {
+        echo "  [FAIL theme-scan] " . basename($hf) . " => " . json_encode($findings[0], JSON_UNESCAPED_UNICODE) . "\n";
+        $defaultScanErrs++;
+    }
+}
+if ($defaultScanErrs === 0 && count((array)$defaultHtmlFiles) >= 30) {
+    $pass++;
+} else {
+    $fail++;
+}
+
+// 全量前台模板（default + user）完整 _file() 编译回归：零拦截降级、零残留 {h:...} / {block:...}、语法合法，且会员页 url_access=false
+if (!defined('DEBUG')) define('DEBUG', 0);
+if (!defined('CORE_PATH')) define('CORE_PATH', $ROOT . '/core/');
+$tmpCompileDir = sys_get_temp_dir() . '/nncms_tmpl_test_' . bin2hex(random_bytes(6)) . '/';
+@mkdir($tmpCompileDir, 0700, true);
+$GLOBALS['conf'] = array(
+    'cache_path' => $tmpCompileDir,
+    'tmp_path' => $tmpCompileDir,
+    'view_path' => array($ROOT . '/template/default/html/'),
+    'disabled_addons' => 0,
+    'compress' => 0,
+);
+if (!function_exists('_SERVER')) {
+    function _SERVER($k, $def = null) { return $k === 'conf' ? ($GLOBALS['conf'] ?? array()) : ($_SERVER[$k] ?? $def); }
+}
+if (!function_exists('xn_json_encode')) {
+    function xn_json_encode($v) { return json_encode($v, JSON_UNESCAPED_UNICODE); }
+}
+if (!function_exists('xn_log')) {
+    function xn_log($msg, $file = 'error') {}
+}
+if (!function_exists('setting_get')) {
+    function setting_get($k) { return $k === 'conf' ? array('theme' => 'default') : null; }
+}
+if (!function_exists('array_value')) {
+    function array_value($arr, $k, $def = '') { return is_array($arr) && isset($arr[$k]) ? $arr[$k] : $def; }
+}
+require_once $ROOT . '/core/func/url.php';
+require_once $ROOT . '/core/func/file.php';
+require_once $ROOT . '/core/model/view.php';
+
+try {
+    $allTplFiles = array_merge(
+        glob($ROOT . '/template/default/html/{,*/}*.html', GLOB_BRACE) ?: array(),
+        glob($ROOT . '/template/user/html/{,*/}*.html', GLOB_BRACE) ?: array()
+    );
+    $compileErrs = 0;
+    foreach ($allTplFiles as $tf) {
+        $normTf = str_replace('\\', '/', $tf);
+        $compiledPath = _file($normTf);
+        $compiledCode = is_file($compiledPath) ? (string)file_get_contents($compiledPath) : '';
+        if ($compiledCode === '' || $compiledCode === '<?php ' || str_contains($compiledCode, '<!-- template blocked -->')) {
+            echo "  [FAIL full-compile] blocked or empty artifact for {$normTf}\n";
+            $compileErrs++;
+            continue;
+        }
+        if (preg_match('/\{h:\$[a-zA-Z_]|\{block_[a-zA-Z0-9_]+|\{\/block\}/', $compiledCode)) {
+            echo "  [FAIL full-compile] uncompiled {h:...} or {block_...} remained in {$normTf}\n";
+            $compileErrs++;
+            continue;
+        }
+        $parseErr = \App\Service\System\AddonService::artifactParseError($compiledCode);
+        if ($parseErr !== null) {
+            echo "  [FAIL full-compile] PHP syntax error in {$normTf}: {$parseErr}\n";
+            $compileErrs++;
+        }
+    }
+    if ($compileErrs === 0 && count($allTplFiles) >= 40) {
+        $pass++;
+    } else {
+        $fail++;
+    }
+
+    foreach (array(
+        $ROOT . '/template/default/html/user/foot.html',
+        $ROOT . '/template/user/html/foot.html',
+    ) as $footFile) {
+        $fc = (string)file_get_contents($footFile);
+        if (preg_match('/url_access\s*=\s*true\b/', $fc) || !preg_match('/url_access\s*=\s*false\b/', $fc)) {
+            echo "  [FAIL url_access] {$footFile} did not set url_access = false\n";
+            $fail++;
+        } else {
+            $pass++;
+        }
+    }
+
+    // AddonService compile_manifest 对 plugins/*/conf.json 直接改动的自动失效重建回归（无需手动调 bumpEpoch）
+    $fakeApp = $tmpCompileDir . 'fake_app/';
+    $fakeCache = $fakeApp . 'runtime/cache/';
+    @mkdir($fakeApp . 'plugins/demo/hook', 0700, true);
+    @mkdir($fakeCache, 0700, true);
+    file_put_contents($fakeApp . 'plugins/demo/conf.json', json_encode(array('installed' => 1, 'enable' => 1, 'hooks_rank' => array())));
+    file_put_contents($fakeApp . 'plugins/demo/hook/index_end.php', "<?php exit; ?>\n<?php \$_x = 1; ?>");
+    \App\Service\System\AddonService::resetRuntimeCache();
+    $mBefore = \App\Service\System\AddonService::loadManifest($fakeCache, $fakeApp);
+    // 直接改盘修改 conf.json（改变字节长度覆盖同秒编辑），模拟下一请求 resetRuntimeCache 后再读
+    file_put_contents($fakeApp . 'plugins/demo/conf.json', json_encode(array('installed' => 1, 'enable' => 0, 'hooks_rank' => array(), 'note' => 'disabled')));
+    clearstatcache();
+    \App\Service\System\AddonService::resetRuntimeCache();
+    $mAfter = \App\Service\System\AddonService::loadManifest($fakeCache, $fakeApp);
+    \App\Service\System\AddonService::resetRuntimeCache();
+    if (!empty($mBefore['enabled_paths']) && empty($mAfter['enabled_paths']) && ($mBefore['conf_sig'] ?? '') !== ($mAfter['conf_sig'] ?? '')) {
+        $pass++;
+    } else {
+        echo "  [FAIL manifest-conf] before=" . count($mBefore['enabled_paths'] ?? array()) . " after=" . count($mAfter['enabled_paths'] ?? array()) . "\n";
+        $fail++;
+    }
+} finally {
+    $rmDir = static function (string $d) use (&$rmDir): void {
+        if (!is_dir($d)) return;
+        foreach (scandir($d) ?: array() as $e) {
+            if ($e === '.' || $e === '..') continue;
+            $p = $d . '/' . $e;
+            is_dir($p) ? $rmDir($p) : @unlink($p);
+        }
+        @rmdir($d);
+    };
+    $rmDir(rtrim($tmpCompileDir, '/'));
+}
+
 echo "\nRESULT: pass={$pass} fail={$fail}\n";
 exit($fail === 0 ? 0 : 1);

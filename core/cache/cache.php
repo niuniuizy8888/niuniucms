@@ -22,13 +22,6 @@ include_once __DIR__ . '/pool/MemcachedPool.php';
 include_once __DIR__ . '/MultiLayerCache.php';
 
 /**
- * 创建多层缓存管理器
- * @param array $layerConfig 层级配置
- * @param array $options     选项
- * @return MultiLayerCache
- */
-
-/**
  * 单层缓存工厂（原有接口，兼容旧代码）
  */
 
@@ -37,11 +30,11 @@ function cache_new($cacheconf) {
 		$type = $cacheconf['type'] ?? 'mysql';
 		switch ($type) {
 			case 'redis':
-				return new RedisDriver($cacheconf['redis']);
+				return new RedisDriver(is_array($cacheconf['redis'] ?? null) ? $cacheconf['redis'] : array());
 			case 'memcached':
-				return new MemcachedDriver($cacheconf['memcached']);
+				return new MemcachedDriver(is_array($cacheconf['memcached'] ?? null) ? $cacheconf['memcached'] : array());
 			case 'apcu':
-				return function_exists('apcu_fetch') ? new ApcuDriver($cacheconf['apcu']) : null;
+				return function_exists('apcu_fetch') ? new ApcuDriver(is_array($cacheconf['apcu'] ?? null) ? $cacheconf['apcu'] : array()) : null;
 			case 'pdo_mysql':
 			case 'mysql':
 				$cfg = is_array($cacheconf['mysql'] ?? null) ? $cacheconf['mysql'] : array();
@@ -49,7 +42,7 @@ function cache_new($cacheconf) {
 				empty($cfg['db']) && !empty($_SERVER['db']) and $cfg['db'] = $_SERVER['db'];
 				return new cache_mysql($cfg);
 			case 'yac':
-				return extension_loaded('yac') ? new YacDriver($cacheconf['yac']) : null;
+				return extension_loaded('yac') ? new YacDriver(is_array($cacheconf['yac'] ?? null) ? $cacheconf['yac'] : array()) : null;
 			default:
 				return xn_error(-1, '不支持的 cache type:' . $type);
 		}
@@ -105,7 +98,7 @@ function _cache_key($k, $c = NULL) {
  */
 function cache_get($k, $c = NULL) {
     global $g_multi_cache;
-    if ($g_multi_cache !== null) return $g_multi_cache->get($k);
+    if ($c === NULL && $g_multi_cache !== null) return $g_multi_cache->get($k);
     list($c, $k) = _cache_key($k, $c);
     if (!$c) return null;
     return $c->get($k);
@@ -116,7 +109,7 @@ function cache_get($k, $c = NULL) {
  */
 function cache_set($k, $v, $life = 0, $c = NULL) {
     global $g_multi_cache;
-    if ($g_multi_cache !== null) return $g_multi_cache->set($k, $v, $life);
+    if ($c === NULL && $g_multi_cache !== null) return $g_multi_cache->set($k, $v, $life);
     list($c, $k) = _cache_key($k, $c);
     if (!$c) return null;
     return $c->set($k, $v, $life);
@@ -127,10 +120,102 @@ function cache_set($k, $v, $life = 0, $c = NULL) {
  */
 function cache_delete($k, $c = NULL) {
     global $g_multi_cache;
-    if ($g_multi_cache !== null) return $g_multi_cache->delete($k);
+    if ($c === NULL && $g_multi_cache !== null) return $g_multi_cache->delete($k);
     list($c, $k) = _cache_key($k, $c);
     if (!$c) return null;
     return $c->delete($k);
+}
+
+/**
+ * 防击穿读-建一体化入口（Singleflight）：
+ *  - 多层缓存启用时直接委托 MultiLayerCache::remember()（Redis 分布式锁优先，降级本机非阻塞 flock）；
+ *  - 单驱动模式复用本机站点锁目录（cache_path/locks/cr_*.lock）实现同等双查 + 指数退避 + 中途复查；
+ *  - 未装载任何缓存驱动时直接执行 $loader()，零额外开销。
+ *
+ * @param string   $k       缓存键（不含驱动 cachepre）
+ * @param int      $life    正常数据 TTL（秒，0=永久）
+ * @param callable $loader  未命中时的回源构造器
+ * @param array    $options 可选项：lock_ttl/max_attempts/backoff_ms/cache_null/null_ttl/skip_empty/empty_ttl/suppress_exceptions
+ * @param object|null $c    单驱动模式显式指定驱动；NULL 用默认驱动
+ * @return mixed
+ */
+function cache_remember($k, $life, callable $loader, array $options = array(), $c = NULL) {
+    global $g_multi_cache;
+    $key = (string)$k;
+    $ttl = (int)$life;
+    if ($g_multi_cache !== null && $c === NULL) {
+        return $g_multi_cache->remember($key, $ttl, $loader, $options);
+    }
+
+    list($drv, $realKey) = _cache_key($key, $c);
+    if (!$drv) {
+        return $loader();
+    }
+
+    $skipEmpty = !empty($options['skip_empty']);
+    $emptyTtl = (array_key_exists('empty_ttl', $options) && $options['empty_ttl'] !== null) ? max(0, (int)$options['empty_ttl']) : null;
+    $maxAttempts = isset($options['max_attempts']) && (int)$options['max_attempts'] > 0 ? (int)$options['max_attempts'] : 5;
+    $backoffMs = isset($options['backoff_ms']) && (int)$options['backoff_ms'] > 0 ? (int)$options['backoff_ms'] : 30;
+
+    $hit = $drv->get($realKey);
+    if ($hit !== null) {
+        return $hit;
+    }
+
+    static $inFlight = array();
+    if (isset($inFlight[$key])) {
+        return null;
+    }
+    $inFlight[$key] = true;
+
+    $cachePath = _SERVER('conf')['cache_path'] ?? './runtime/cache/';
+    $lockDir = rtrim((string)$cachePath, '/\\') . '/locks';
+    if (!is_dir($lockDir)) @mkdir($lockDir, 0755, true);
+    $lockFile = $lockDir . '/cr_' . md5($key) . '.lock';
+
+    $storeResult = static function ($data) use ($drv, $realKey, $ttl, $skipEmpty, $emptyTtl) {
+        if ($data !== null && !($skipEmpty && empty($data))) {
+            $writeTtl = ($emptyTtl !== null && empty($data)) ? $emptyTtl : $ttl;
+            $drv->set($realKey, $data, $writeTtl);
+        }
+        return $data;
+    };
+
+    try {
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $fp = @fopen($lockFile, 'c');
+            if ($fp && @flock($fp, LOCK_EX | LOCK_NB)) {
+                try {
+                    $again = $drv->get($realKey);
+                    if ($again !== null) {
+                        return $again;
+                    }
+                    return $storeResult($loader());
+                } finally {
+                    @flock($fp, LOCK_UN);
+                    @fclose($fp);
+                }
+            }
+            if ($fp) @fclose($fp);
+
+            $capMs = max($backoffMs, 150);
+            $baseSleep = min($backoffMs * (1 << min($attempt - 1, 4)), $capMs);
+            $jitter = mt_rand(1, max(1, min(35, $backoffMs)));
+            usleep(($baseSleep + $jitter) * 1000);
+
+            $waited = $drv->get($realKey);
+            if ($waited !== null) {
+                return $waited;
+            }
+        }
+        $finalHit = $drv->get($realKey);
+        if ($finalHit !== null) {
+            return $finalHit;
+        }
+        return $storeResult($loader());
+    } finally {
+        unset($inFlight[$key]);
+    }
 }
 
 /**
@@ -141,35 +226,42 @@ function cache_delete($k, $c = NULL) {
  * @param int|string|array $id 单个或数组
  * @return void
  */
+function cache_delete_multiple(array $keys, $c = NULL) {
+    if (empty($keys)) return true;
+    global $g_multi_cache;
+    if ($c === NULL && $g_multi_cache !== null) return $g_multi_cache->deleteMultiple($keys);
+    $ok = true;
+    foreach ($keys as $k) {
+        $r = cache_delete($k, $c);
+        $ok = ($r !== false) && $ok;
+    }
+    return $ok;
+}
+
 function content_cache_delete($prefix, $id) {
-    $readVer = ('vod_' === $prefix) ? (string)cache_shared_get('vod_read_ver') : '';
-    foreach ((array)$id as $_id) {
-        $k = $prefix . intval($_id);
-        cache_delete($k);
+    $ids = array_values(array_unique(array_filter(array_map('intval', (array)$id), static function ($v) {
+        return $v > 0;
+    })));
+    if (empty($ids)) return;
+    $readVer = (string)cache_shared_get($prefix . 'read_ver');
+    $keys = array();
+    foreach ($ids as $_id) {
+        $k = $prefix . $_id;
+        $keys[] = $k;
         for ($rw = 0; $rw <= 3; $rw++) {
-            cache_delete($k . '_rw' . $rw);
+            $keys[] = $k . '_rw' . $rw;
         }
         if ($readVer !== '') {
             $kv = $k . '_rv' . $readVer;
-            cache_delete($kv);
+            $keys[] = $kv;
             for ($rw = 0; $rw <= 3; $rw++) {
-                cache_delete($kv . '_rw' . $rw);
+                $keys[] = $kv . '_rw' . $rw;
             }
         }
     }
+    cache_delete_multiple($keys);
 }
 
-/**
- * 批量获取（R7）：多层缓存走 facade::getMultiple（每层一次 MGET/getMulti/multi-fetch）；
- * 单驱动模式回退逐键（语义一致）。
- * @return array<string,mixed> key=>value（未命中 null）
- */
-/**
- * 批量写入（R7）
- */
-/**
- * 批量删除（R7）
- */
 /**
  * 读取「跨进程共享层」值（内容缓存失效专项）：跳过 static/apcu/yac，
  * 直接读 redis/memcached/mysql——用于内容版本令牌（APCu 是各 FPM worker 独立的，看不到别的 worker 写入）。
@@ -191,30 +283,17 @@ function cache_shared_set($k, $v, $life = 0) {
 }
 
 /**
- * 基于缓存驱动的分布式锁（R7）：多层缓存优先 Redis `SET NX EX` + 唯一 token CAS 释放；
- * 无 Redis 驱动时退回 xn_lock_start 文件锁（仅单节点有效）。
- * 用法：if (cache_lock('k', 30)) { try { ... } finally { cache_unlock('k'); } }
- */
-/**
- * 释放 cache_lock() 取得的分布式锁（配对使用，建议放 finally）。
- * 多层模式经 MultiLayerCache::unlock（Redis 下仅删自己 token 的键，CAS 语义，不会误释放他人锁）；
- * 无多层时退回 xn_lock_end 删本机文件锁。
- *
- * @param string $key 加锁时使用的键
- * @return mixed 多层模式为 bool（是否真正释放）；文件锁模式无返回值（NULL）
- */
-/**
  * 清空整个缓存空间（后台「设置→缓存」与维护动作使用）。
- * 多层模式调 MultiLayerCache::clear()（$c 被忽略）；单驱动模式兼容新版 clear() 与旧版 truncate()。
- * 注意：这是逻辑清空，勿与运维口径「删 runtime/cache/* 文件」混淆——后者会清掉熔断/并发闸状态文件（见 CLAUDE.md「开发约定·缓存」）。
+ * 多层模式未显式指定 $c 时调 MultiLayerCache::clear()；单驱动模式兼容新版 clear() 与旧版 truncate()。
+ * 注意：这是逻辑清空，勿与直接删除 runtime/cache/* 状态文件混淆——后者会清掉熔断/并发闸状态文件。
  *
- * @param object|null $c 单驱动模式的缓存驱动实例；NULL 用 $_SERVER['cache'] 默认驱动
+ * @param object|null $c 单驱动模式的缓存驱动实例；NULL 用默认驱动
  * @return bool|null 驱动清空结果；缓存未装载或驱动无清空方法时返回 NULL
  */
 function cache_truncate($c = NULL) {
 	global $g_multi_cache;
-	// 多层缓存模式：使用 clear()
-	if ($g_multi_cache !== null) {
+	// 多层缓存模式：未显式传入特定驱动实例时使用 clear()
+	if ($c === NULL && $g_multi_cache !== null) {
 		return $g_multi_cache->clear();
 	}
 	$cache = $_SERVER['cache'];

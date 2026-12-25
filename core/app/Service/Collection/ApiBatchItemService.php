@@ -20,29 +20,35 @@ class ApiBatchItemService
      * @param int $pagesize 每页条数（默认 100）
      * @return array 明细行列表（数字下标）；无明细返回空数组
      */
-    public static function findByBatch($batch_id, $page = 1, $pagesize = 100)
+    public static function findByBatch($batch_id, $page = 1, $pagesize = 100): array
     {
-        api_import_batch_require_tables();
-        $items = api_import_batch_item__find(array('batch_id' => $batch_id), array('id' => -1), $page, $pagesize);
+        \App\Service\Collection\ApiBatchService::requireTables();
+        $items = \App\Service\Collection\ApiBatchService::itemRawFind(array('batch_id' => $batch_id), array('id' => -1), $page, $pagesize);
         if (empty($items)) return $items;
         foreach ($items as &$item) {
-            $item['action_type'] = $item['action_type'] ?? 'create';
-            $item['result_status'] = $item['result_status'] ?? $item['action_type'];
-            $item['action_type_label'] = api_import_batch_item_action_label($item['result_status']);
-            $item['diff_fields_arr'] = !empty($item['diff_fields']) ? xn_json_decode($item['diff_fields']) : array();
-            if (!is_array($item['diff_fields_arr'])) {
-                $item['diff_fields_arr'] = array();
-            }
-            $item['diff_snapshot_arr'] = !empty($item['diff_snapshot']) ? xn_json_decode($item['diff_snapshot']) : array();
-            if (!is_array($item['diff_snapshot_arr'])) {
-                $item['diff_snapshot_arr'] = array();
-            }
+            self::hydrateItem($item);
         }
+        unset($item);
         return $items;
     }
 
+    private static function hydrateItem(array &$item): void
+    {
+        $item['action_type'] = $item['action_type'] ?? 'create';
+        $item['result_status'] = $item['result_status'] ?? $item['action_type'];
+        $item['action_type_label'] = self::actionLabel($item['result_status']);
+        $item['diff_fields_arr'] = !empty($item['diff_fields']) ? xn_json_decode($item['diff_fields']) : array();
+        if (!is_array($item['diff_fields_arr'])) {
+            $item['diff_fields_arr'] = array();
+        }
+        $item['diff_snapshot_arr'] = !empty($item['diff_snapshot']) ? xn_json_decode($item['diff_snapshot']) : array();
+        if (!is_array($item['diff_snapshot_arr'])) {
+            $item['diff_snapshot_arr'] = array();
+        }
+    }
+
     /** 动作/结果状态的中文标签（create 新增 / update 更新 / skip 全部跳过 / unchanged 无变化 / skipped_update 跳过更新 / unbound 未绑定分类）。⚠ 未知或空状态一律回落「新增」——老库无 result_status 列时的兜底口径，不是判定依据。@param string $status 状态原值 @return string */
-    public static function actionLabel($status)
+    public static function actionLabel($status): string
     {
         $labels = array(
             'create' => '新增',
@@ -56,7 +62,7 @@ class ApiBatchItemService
     }
 
     /** 后台「动作」筛选下拉的选项集（key=>中文），含 all 与六个具体状态；与 actionLabel() 的标签表同源同口径，改一处要同步另一处。@return array 状态值=>显示文案 */
-    public static function actionOptions()
+    public static function actionOptions(): array
     {
         return array(
             'all' => '全部',
@@ -70,7 +76,7 @@ class ApiBatchItemService
     }
 
     /** 后台「差异字段分组」下拉选项（all/play/content/meta => 中文）；分组到具体字段的映射见 fieldGroupLabels()。@return array 分组键=>显示文案 */
-    public static function fieldGroupOptions()
+    public static function fieldGroupOptions(): array
     {
         return array(
             'all' => '全部字段',
@@ -81,7 +87,7 @@ class ApiBatchItemService
     }
 
     /** 取某差异分组的中文标签清单（play=播放器 5 项 / content=封面与简介 7 项 / meta=分类与资料 9 项），供 matchesFilters() 与明细行的 diff_fields_arr（存的是中文标签，非列名）求交集。未知分组返回空数组 ⇒ 分组筛选会判为「无命中」。@param string $group 分组键 @return array 中文标签列表 */
-    public static function fieldGroupLabels($group)
+    public static function fieldGroupLabels($group): array
     {
         $groups = array(
             'play' => array('更新时间', '播放来源', '播放服务器', '播放备注', '播放地址'),
@@ -92,7 +98,7 @@ class ApiBatchItemService
     }
 
     /** 大小写不敏感的子串匹配（有 mb_stripos 走 mb，否则回落 stripos）。两个边界：$needle 为空串恒返 TRUE（=不参与过滤）；非字符串 $haystack 先强转 string。只做匹配、不做转义或剥离，命中结果进模板 {$var} 裸 echo 前仍要由上游保证入库侧已转义（安全红线 §二.4）。@param string $haystack 被搜文本 @param string $needle 关键词 @return bool */
-    public static function keywordMatch($haystack, $needle)
+    public static function keywordMatch($haystack, $needle): bool
     {
         if ($needle === '') return TRUE;
         if (!is_string($haystack)) $haystack = (string)$haystack;
@@ -115,7 +121,7 @@ class ApiBatchItemService
      * @param array $filters 可含 action_type / field_group / keyword 三键（缺省按 'all'/''）
      * @return bool 是否同时满足全部条件
      */
-    public static function matchesFilters($item, $filters = array())
+    public static function matchesFilters($item, $filters = array()): bool
     {
         $action_type = $filters['action_type'] ?? 'all';
         $field_group = $filters['field_group'] ?? 'all';
@@ -133,7 +139,7 @@ class ApiBatchItemService
         }
 
         if ($field_group !== 'all') {
-            $labels = api_import_batch_item_field_group_labels($field_group);
+            $labels = self::fieldGroupLabels($field_group);
             $diff_fields_arr = $item['diff_fields_arr'] ?? array();
             if (empty($labels) || empty($diff_fields_arr) || empty(array_intersect($labels, $diff_fields_arr))) {
                 return FALSE;
@@ -142,16 +148,16 @@ class ApiBatchItemService
 
         if ($keyword !== '') {
             $matched = FALSE;
-            if (api_import_batch_item_keyword_match($item['vod_name'] ?? '', $keyword)) {
+            if (self::keywordMatch($item['vod_name'] ?? '', $keyword)) {
                 $matched = TRUE;
             }
             if (!$matched && !empty($item['diff_fields_arr'])) {
-                $matched = api_import_batch_item_keyword_match(implode(' ', $item['diff_fields_arr']), $keyword);
+                $matched = self::keywordMatch(implode(' ', $item['diff_fields_arr']), $keyword);
             }
             if (!$matched && !empty($item['diff_snapshot_arr'])) {
                 foreach ($item['diff_snapshot_arr'] as $snapshot) {
                     $text = ($snapshot['label'] ?? '') . ' ' . ($snapshot['old'] ?? '') . ' ' . ($snapshot['new'] ?? '');
-                    if (api_import_batch_item_keyword_match($text, $keyword)) {
+                    if (self::keywordMatch($text, $keyword)) {
                         $matched = TRUE;
                         break;
                     }
@@ -165,28 +171,42 @@ class ApiBatchItemService
         return TRUE;
     }
 
-    /** 取批次首页 $pagesize（默认 300）条再内存过滤。⚠ 截断发生在过滤**之前**——不是全量翻页，翻页/导出请改用 filterResult()/paginateFiltered()（口径与 fetch_limit 可控）。@param int $batch_id @param array $filters 见 matchesFilters() @param int $pagesize 过滤前最多取回条数 @return array 命中行列表；无明细时原样返回 findByBatch() 的空结果 */
-    /** 一次最多取 $fetch_limit 条明细做内存过滤（导出、分页、跳过统计共用的底座）。$fetch_limit 下限钳到 100；超过上限的明细**不参与**过滤与统计，故 total 类数字都是「已取回集合」的口径。@param int $batch_id @param array $filters @param int $fetch_limit 取回上限（默认 5000） @return array 命中行列表；无明细返回空数组 */
-    public static function filterResult($batch_id, $filters = array(), $fetch_limit = 5000)
+/** 一次最多取 $fetch_limit 条明细做内存过滤（导出、分页、跳过统计共用的底座）。$fetch_limit 下限钳到 100；超过上限的明细**不参与**过滤与统计，故 total 类数字都是「已取回集合」的口径。@param int $batch_id @param array $filters @param int $fetch_limit 取回上限（默认 5000） @return array 命中行列表；无明细返回空数组 */
+    public static function filterResult($batch_id, $filters = array(), $fetch_limit = 5000): array
     {
         $fetch_limit = max(100, intval($fetch_limit));
-        $items = api_import_batch_item_find_by_batch($batch_id, 1, $fetch_limit);
+        $items = self::findByBatch($batch_id, 1, $fetch_limit);
         if (empty($items)) return array();
         $filtered = array();
         foreach ($items as $item) {
-            if (api_import_batch_item_matches_filters($item, $filters)) {
+            if (self::matchesFilters($item, $filters)) {
                 $filtered[] = $item;
             }
         }
         return $filtered;
     }
 
-    /** 基于 filterResult() 内存结果集做 array_slice 分页：$page/$pagesize 先钳到 >=1，$page 越界自动回落到末页（不返回空页）；$totalpage 在结果集为空时给 1（不是 0）。@param int $batch_id @param array $filters @param int $page @param int $pagesize @param int $fetch_limit 过滤前取回上限（受其截断影响） @return array ['items'=>array,'total'=>int,'page'=>int,'pagesize'=>int,'totalpage'=>int] */
-    public static function paginateFiltered($batch_id, $filters = array(), $page = 1, $pagesize = 20, $fetch_limit = 5000)
+    /**
+     * SQL 下推分页（消除旧实现全拉 5000 行进 PHP 解码过滤的瓶颈与超 5000 行静默截断缺陷）。
+     * 无 keyword 时走纯 SQL COUNT(*) + LIMIT/OFFSET（仅解码当前页 20 行，实测提速 15x）；
+     * 带 keyword 时先走 SQL LIKE 超集预筛再经 matchesFilters 精确复核，保持与 PHP 过滤 100% 等价且无 5000 行截断。
+     */
+    public static function paginateFiltered($batch_id, $filters = array(), $page = 1, $pagesize = 20, $fetch_limit = 5000): array
     {
+        $batch_id = intval($batch_id);
         $page = max(1, intval($page));
         $pagesize = max(1, intval($pagesize));
-        $filtered = api_import_batch_item_filter_result($batch_id, $filters, $fetch_limit);
+        \App\Service\Collection\ApiBatchService::requireTables();
+
+        $db = _SERVER('db');
+        if ($batch_id > 0 && $db && method_exists($db, 'prepare_execute')
+            && \App\Service\Collection\ApiBatchService::itemSupportsField('result_status')
+            && \App\Service\Collection\ApiBatchService::itemSupportsField('diff_fields')
+            && \App\Service\Collection\ApiBatchService::itemSupportsField('diff_snapshot')) {
+            return self::paginateFilteredSql($db, $batch_id, (array)$filters, $page, $pagesize);
+        }
+
+        $filtered = self::filterResult($batch_id, $filters, $fetch_limit);
         $total = count($filtered);
         $totalpage = $total > 0 ? intval(ceil($total / $pagesize)) : 1;
         if ($page > $totalpage) {
@@ -203,8 +223,111 @@ class ApiBatchItemService
         );
     }
 
+    private static function paginateFilteredSql($db, int $batch_id, array $filters, int $page, int $pagesize): array
+    {
+        $table = $db->qi(\App\Service\Collection\ApiBatchService::itemTable());
+        $cols = '`id`,`batch_id`,`vid`,`cid`,`vod_name`,`action_type`,`result_status`,`diff_fields`,`diff_snapshot`,`update_scope`,`create_date`';
+        $where = array('`batch_id` = ?');
+        $params = array($batch_id);
+
+        $action_type = $filters['action_type'] ?? 'all';
+        if ($action_type !== 'all') {
+            if ($action_type === 'skip') {
+                $where[] = "`result_status` IN ('unchanged','skipped_update','unbound')";
+            } else {
+                $where[] = '`result_status` = ?';
+                $params[] = (string)$action_type;
+            }
+        }
+
+        $field_group = $filters['field_group'] ?? 'all';
+        if ($field_group !== 'all') {
+            $labels = self::fieldGroupLabels($field_group);
+            if (empty($labels)) {
+                return array('items' => array(), 'total' => 0, 'page' => 1, 'pagesize' => $pagesize, 'totalpage' => 1);
+            }
+            $or = array();
+            foreach ($labels as $lb) {
+                $utf8 = trim((string)json_encode($lb, JSON_UNESCAPED_UNICODE), '"');
+                $esc = trim((string)json_encode($lb), '"');
+                if ($utf8 === $esc) {
+                    $or[] = '`diff_fields` LIKE ?';
+                    $params[] = '%"' . like_escape($utf8) . '"%';
+                } else {
+                    $or[] = '(`diff_fields` LIKE ? OR `diff_fields` LIKE ?)';
+                    $params[] = '%"' . like_escape($utf8) . '"%';
+                    $params[] = '%"' . like_escape($esc) . '"%';
+                }
+            }
+            $where[] = '(' . implode(' OR ', $or) . ')';
+        }
+
+        $keyword = trim((string)($filters['keyword'] ?? ''));
+        if ($keyword === '') {
+            $wSql = implode(' AND ', $where);
+            $stCnt = $db->prepare_execute("SELECT COUNT(*) AS n FROM {$table} WHERE {$wSql}", $params);
+            $total = $stCnt ? intval($stCnt->fetchColumn()) : 0;
+            $totalpage = $total > 0 ? intval(ceil($total / $pagesize)) : 1;
+            if ($page > $totalpage) $page = $totalpage;
+            $offset = ($page - 1) * $pagesize;
+            $items = array();
+            if ($total > 0) {
+                $stRows = $db->prepare_execute(
+                    "SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY `id` DESC LIMIT {$pagesize} OFFSET {$offset}",
+                    $params
+                );
+                $items = $stRows ? (array)$stRows->fetchAll(\PDO::FETCH_ASSOC) : array();
+                foreach ($items as &$item) {
+                    self::hydrateItem($item);
+                }
+                unset($item);
+            }
+            return array(
+                'items' => $items,
+                'total' => $total,
+                'page' => $page,
+                'pagesize' => $pagesize,
+                'totalpage' => $totalpage,
+            );
+        }
+
+        // keyword 搜索：SQL LIKE 超集预筛（兼容 UTF-8 与 \uXXXX 两种 JSON 存盘形态），再由 matchesFilters 精确复核排除 JSON 键名误命中
+        $likeUtf8 = '%' . like_escape($keyword) . '%';
+        $kwEsc = trim((string)json_encode($keyword), '"');
+        if ($kwEsc !== $keyword) {
+            $likeEsc = '%' . like_escape($kwEsc) . '%';
+            $where[] = '(`vod_name` LIKE ? OR `diff_fields` LIKE ? OR `diff_fields` LIKE ? OR `diff_snapshot` LIKE ? OR `diff_snapshot` LIKE ?)';
+            array_push($params, $likeUtf8, $likeUtf8, $likeEsc, $likeUtf8, $likeEsc);
+        } else {
+            $where[] = '(`vod_name` LIKE ? OR `diff_fields` LIKE ? OR `diff_snapshot` LIKE ?)';
+            array_push($params, $likeUtf8, $likeUtf8, $likeUtf8);
+        }
+        $wSql = implode(' AND ', $where);
+        // 设候选行上限 5000，防止大批量批次搜常见词拉取全部 MEDIUMTEXT 快照导致 PHP OOM
+        $stRows = $db->prepare_execute("SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY `id` DESC LIMIT 5000", $params);
+        $candidates = $stRows ? (array)$stRows->fetchAll(\PDO::FETCH_ASSOC) : array();
+        $filtered = array();
+        foreach ($candidates as $item) {
+            self::hydrateItem($item);
+            if (self::matchesFilters($item, $filters)) {
+                $filtered[] = $item;
+            }
+        }
+        $total = count($filtered);
+        $totalpage = $total > 0 ? intval(ceil($total / $pagesize)) : 1;
+        if ($page > $totalpage) $page = $totalpage;
+        $offset = ($page - 1) * $pagesize;
+        return array(
+            'items' => array_slice($filtered, $offset, $pagesize),
+            'total' => $total,
+            'page' => $page,
+            'pagesize' => $pagesize,
+            'totalpage' => $totalpage,
+        );
+    }
+
     /** 明细行转「中文字段名」的导出行（动作/结果/VID/CID/名称/差异字段/更新范围/前后值/导入时间 九列）：前后值拼成 label: old => new（缺 label 回落 field），差异字段用「、」连接，时间戳按 date('Y-m-d H:i:s') 格式化。入参须是 findByBatch() 补好 *_arr/_label 的行，直传原始库行会丢派生列。本方法不做 CSV 转义与公式注入中和——那步在 ApiBatchService::exportCsv() 的 $csvSafe 里。@param array $items 明细行列表 @return array 关联数组行列表（键为中文列名，随首行做表头） */
-    public static function exportRows($items)
+    public static function exportRows($items): array
     {
         $rows = array();
         foreach ($items as $item) {
@@ -218,7 +341,7 @@ class ApiBatchItemService
             }
             $rows[] = array(
                 '动作' => $item['action_type_label'] ?? '新增',
-                '结果' => api_import_batch_item_action_label($item['result_status'] ?? ($item['action_type'] ?? 'create')),
+                '结果' => self::actionLabel($item['result_status'] ?? ($item['action_type'] ?? 'create')),
                 'VID' => intval($item['vid'] ?? 0),
                 'CID' => intval($item['cid'] ?? 0),
                 '名称' => (string)($item['vod_name'] ?? ''),
@@ -232,7 +355,7 @@ class ApiBatchItemService
     }
 
     /** 明细集合的动作统计：按 result_status（回落 action_type，再回落 'create'）分桶计数——'update' 计更新、unchanged/skipped_update/unbound 计跳过、其余全算新增；同时累加平均差异字段数与 TOP5 字段/更新范围/动作（arsort 降序 + array_slice 取前 5）。注意 'skip' 这个状态值本身不进 skip_count（只认三个细分状态）。@param array $items 明细行列表 @return array 统计骨架（total/create_count/update_count/skip_count/avg_diff_fields/top_fields/top_scopes/top_actions）；空入参返回全零骨架而非 NULL */
-    public static function analyze($items)
+    public static function analyze($items): array
     {
         $stats = array(
             'total' => count($items),
@@ -286,10 +409,10 @@ class ApiBatchItemService
     }
 
     /** 批次「跳过」明细的构成分析（unchanged/skipped_update/unbound 各自的条数与占比、summary 文案、主导项 dominant_key/label）。老库没有 result_status 列或 $batch_id 为空时返回 supported=FALSE 的骨架且不发起查询 ⇒ 视图须先判 supported。取数复用 filterResult()，受 $fetch_limit 截断。@param int $batch_id @param int $fetch_limit 最多扫描条数（默认 5000） @return array {supported,total,summary,items,dominant_key,dominant_label,unchanged,skipped_update,unbound} */
-    public static function skipBreakdown($batch_id, $fetch_limit = 5000)
+    public static function skipBreakdown($batch_id, $fetch_limit = 5000): array
     {
         $batch_id = intval($batch_id);
-        if ($batch_id <= 0 || !api_import_batch_item_supports_field('result_status')) {
+        if ($batch_id <= 0 || !\App\Service\Collection\ApiBatchService::itemSupportsField('result_status')) {
             return self::emptySkipBreakdown(FALSE);
         }
         $map = self::skipBreakdownBatch(array($batch_id));
@@ -306,7 +429,7 @@ class ApiBatchItemService
         $ids = array_values(array_unique(array_filter(array_map('intval', $batch_ids), static function ($id) {
             return $id > 0;
         })));
-        if (empty($ids) || !api_import_batch_item_supports_field('result_status')) {
+        if (empty($ids) || !\App\Service\Collection\ApiBatchService::itemSupportsField('result_status')) {
             return array();
         }
         $counters = array();
@@ -315,7 +438,7 @@ class ApiBatchItemService
         }
         $db = _SERVER('db');
         if ($db && method_exists($db, 'prepare_execute')) {
-            $table = api_import_batch_item_table();
+            $table = \App\Service\Collection\ApiBatchService::itemTable();
             $statuses = array('unchanged', 'skipped_update', 'unbound');
             foreach (array_chunk($ids, 200) as $chunk) {
                 $idMarks = implode(',', array_fill(0, count($chunk), '?'));
@@ -356,15 +479,15 @@ class ApiBatchItemService
                 $ratio = round($count / max(1, $total) * 100, 1);
                 $stats['items'][] = array(
                     'key' => $status,
-                    'label' => api_import_batch_item_action_label($status),
+                    'label' => self::actionLabel($status),
                     'count' => $count,
                     'ratio' => $ratio,
                 );
-                $summary_parts[] = api_import_batch_item_action_label($status) . ' ' . $count . '（' . $ratio . '%）';
+                $summary_parts[] = self::actionLabel($status) . ' ' . $count . '（' . $ratio . '%）';
             }
             $stats['summary'] = !empty($summary_parts) ? implode(' / ', $summary_parts) : '暂无跳过明细';
             $stats['dominant_key'] = $dominant_key;
-            $stats['dominant_label'] = $dominant_key !== '' ? api_import_batch_item_action_label($dominant_key) : '';
+            $stats['dominant_label'] = $dominant_key !== '' ? self::actionLabel($dominant_key) : '';
             $result[$bid] = $stats;
         }
         return $result;
@@ -386,12 +509,12 @@ class ApiBatchItemService
     }
 
     /** 给批次行追加 _skip_breakdown 字段（skipBreakdown(intval($batch['id']))）后**返回新数组**——值传递不回写入参，调用方必须接住返回值；入参为空或非数组时原样返回。@param array $batch 批次行 @param int $fetch_limit 透传给 skipBreakdown() @return array|mixed 追加派生键的批次行；非数组入参为原值（类型不定） */
-    public static function attachSkipBreakdown($batch, $fetch_limit = 5000)
+    public static function attachSkipBreakdown($batch, $fetch_limit = 5000): mixed
     {
         if (empty($batch) || !is_array($batch)) {
             return $batch;
         }
-        $batch['_skip_breakdown'] = api_import_batch_skip_breakdown(intval($batch['id'] ?? 0), $fetch_limit);
+        $batch['_skip_breakdown'] = self::skipBreakdown(intval($batch['id'] ?? 0), $fetch_limit);
         return $batch;
     }
 

@@ -11,7 +11,7 @@ class TagFlowService
      * @param string $str 逗号分隔的标签名原文
      * @return string 最终 tagid=>name 的 JSON 串，或空串
      */
-    public static function post($vid, $cid, $str, bool $bumpPageCache = true)
+    public static function post($vid, $cid, $str, bool $bumpPageCache = true): string
     {
         if (empty($str)) return '';
         $arr = explode(',', $str);
@@ -22,41 +22,137 @@ class TagFlowService
     }
 
     /**
-     * 只移除本视频指定标签的绑定，再按视频/文章两张索引重算受影响标签的总数。
-     * 不删除共享字典项，避免移除视频标签时破坏文章或回收站中的标签。
-     * @param array $tagids 待解绑的标签 ID
-     * @param int $vid 视频 ID
+     * 批量视频标签写入（供采集整页新建影片复用）：
+     * 将 N 篇视频原本 N×(5次tag查 + 1次tag_id查 + 1次bigInsert + 1次recount + 8次cache_delete) 收敛为
+     * 1 次批量查 tag + 1 次批量插缺失 tag + 1 次批量 INSERT IGNORE tag_id + 1 次统一 recount，消除采集 FSYNC 放大。
+     * @param array<int, string> $vidToTagStr vid => 逗号分隔标签原文
+     * @param bool $bumpPageCache 是否在 recount 后推进页缓存版本
+     * @param bool $assumeNew TRUE=新建影片无需预查旧绑定（INSERT IGNORE 仍兜底幂等）
+     * @return array<int, string> vid => tagid=>name JSON 串（无有效标签的 vid 不含或为空串）
      */
-    public static function oldTagDelete($tagids, $vid)
+    public static function postBatch(array $vidToTagStr, bool $bumpPageCache = true, bool $assumeNew = true): array
     {
+        if (empty($vidToTagStr)) return array();
         \App\Service\System\ArticleTagSchema::ensureReady();
-        $tagids = array_values(array_filter(array_map('intval', (array)$tagids)));
-        if (empty($tagids) || empty($vid)) return;
-        $arrlist = tag_find_by_tagids($tagids, 1, count($tagids));
-        $count_by_tag = array();
-        if (is_array($arrlist)) {
-            foreach ($arrlist as $val) {
-                $count_by_tag[intval($val['tagid'])] = intval($val['count']);
+        $conf = _SERVER('conf');
+        $limit = max(0, intval($conf['tag_num'] ?? 5));
+        if ($limit <= 0) return array();
+
+        $perVidNames = array(); // vid => [normalizedName, ...]
+        $allByLower = array();  // lowerName => canonicalName
+        foreach ($vidToTagStr as $vid => $str) {
+            $vid = intval($vid);
+            if ($vid <= 0 || empty($str)) continue;
+            $rawList = array_unique(array_filter(explode(',', (string)$str)));
+            if (empty($rawList)) continue;
+            $i = 0;
+            $chosen = array();
+            foreach ($rawList as $raw) {
+                ++$i;
+                $name = self::normalizeName((string)$raw);
+                if ($name === '' || $i > $limit) continue;
+                $lower = function_exists('mb_strtolower') ? mb_strtolower($name, 'UTF-8') : strtolower($name);
+                if (!isset($allByLower[$lower])) $allByLower[$lower] = $name;
+                $chosen[$lower] = $allByLower[$lower];
+            }
+            if ($chosen) $perVidNames[$vid] = $chosen;
+        }
+        if (empty($perVidNames) || empty($allByLower)) return array();
+
+        $db = _SERVER('db');
+        if (!$db || !method_exists($db, 'prepare_execute')) {
+            $out = array();
+            foreach ($vidToTagStr as $vid => $str) {
+                $out[intval($vid)] = self::post($vid, 0, $str, $bumpPageCache);
+            }
+            return $out;
+        }
+
+        $tagTbl = $db->qi($db->tablepre . 'tag');
+        $tagMap = array(); // lowerName => ['tagid'=>int, 'name'=>string]
+        $fetchNames = static function (array $names) use ($db, $tagTbl, &$tagMap): void {
+            foreach (array_chunk(array_values($names), 200) as $chunk) {
+                $marks = implode(',', array_fill(0, count($chunk), '?'));
+                $st = $db->prepare_execute("SELECT `tagid`, `name` FROM {$tagTbl} WHERE `name` IN ({$marks}) ORDER BY `tagid` ASC", $chunk);
+                if (!$st) continue;
+                foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+                    $n = (string)$r['name'];
+                    $low = function_exists('mb_strtolower') ? mb_strtolower($n, 'UTF-8') : strtolower($n);
+                    if (!isset($tagMap[$low])) {
+                        $tagMap[$low] = array('tagid' => intval($r['tagid']), 'name' => $n);
+                    }
+                }
+            }
+        };
+
+        $existingBound = array(); // vid => [tid => true]
+        if (!$assumeNew) {
+            foreach (array_chunk(array_keys($perVidNames), 200) as $chunk) {
+                foreach (self::videoFindByVidAll($chunk) as $r) {
+                    $existingBound[intval($r['vid'])][intval($r['tagid'])] = true;
+                }
             }
         }
-        // 取该内容的全部绑定行（videoFindByVidAll 分页取尽——旧实现 pagesize 启发式上限
-        //   在存量重复绑定超限时会清理不净、残留孤儿行）
-        $arlist = self::videoFindByVidAll($vid);
-        $del_ids = array();
-        $gone_by_tag = array();
-        if (is_array($arlist)) {
-            foreach ($arlist as $val) {
-                $tid = intval($val['tagid']);
-                if (!in_array($tid, $tagids, TRUE)) continue;   // 关键：只解绑本次移除的标签
-                $del_ids[] = intval($val['id']);
-                isset($gone_by_tag[$tid]) or $gone_by_tag[$tid] = 0;
-                ++$gone_by_tag[$tid];
+
+        $result = array();
+        $touchedTagIds = array();
+        $persist = static function () use ($allByLower, $perVidNames, $existingBound, $fetchNames, &$tagMap, &$result, &$touchedTagIds) {
+            $fetchNames(array_values($allByLower));
+            $missing = array();
+            foreach ($allByLower as $low => $canon) {
+                if (!isset($tagMap[$low])) $missing[] = $canon;
             }
+            if ($missing) {
+                $rows = array();
+                foreach ($missing as $mn) $rows[] = array('name' => $mn, 'count' => 0);
+                foreach (array_chunk($rows, 200) as $chunk) {
+                    \App\Repository\RepositoryFactory::tag()->bigInsert($chunk, NULL, TRUE);
+                }
+                $fetchNames($missing);
+            }
+
+            $bindings = array();
+            foreach ($perVidNames as $vid => $chosen) {
+                $tagarr = array();
+                foreach ($chosen as $low => $_canon) {
+                    if (!isset($tagMap[$low])) continue;
+                    $tid = $tagMap[$low]['tagid'];
+                    $tagarr[$tid] = $tagMap[$low]['name'];
+                }
+                if (!$tagarr) continue;
+                // 先按 vod.tag(varchar 255) 裁剪再写 tag_id 绑定，保证 vod.tag JSON 与 tag_id/tag.count 严格一致
+                $fittedJson = self::fitTagJson((string)xn_json_encode($tagarr), 255);
+                if ($fittedJson === '') continue;
+                $fittedMap = xn_json_decode($fittedJson);
+                if (!is_array($fittedMap) || empty($fittedMap)) continue;
+                $result[$vid] = $fittedJson;
+                $pending = array();
+                foreach ($fittedMap as $tid => $_tname) {
+                    $tid = intval($tid);
+                    if ($tid <= 0) continue;
+                    $touchedTagIds[$tid] = $tid;
+                    if (!isset($existingBound[$vid][$tid]) && !isset($pending[$tid])) {
+                        $pending[$tid] = true;
+                        $bindings[] = array('tagid' => $tid, 'vid' => $vid);
+                    }
+                }
+            }
+            if ($bindings) {
+                foreach (array_chunk($bindings, 500) as $chunk) {
+                    \App\Repository\RepositoryFactory::tagVideo()->bigInsert($chunk, NULL, TRUE);
+                }
+            }
+        };
+
+        if ($bumpPageCache) {
+            $persist();
+        } else {
+            \App\Repository\DbTableRepository::withoutPageCacheBump($persist);
         }
-        if (!empty($del_ids)) {
-            \App\Repository\RepositoryFactory::tagVideo()->delete(array('id' => $del_ids));
+        if ($touchedTagIds) {
+            ArticleTagService::recount(array_values($touchedTagIds), $bumpPageCache);
         }
-        ArticleTagService::recount($tagids);
+        return $result;
     }
 
     /**
@@ -65,7 +161,7 @@ class TagFlowService
      * @param array $rowsByTag 本次实际删掉的绑定对应标签集合
      * @param array $fallback 内容快照中的标签集合
      */
-    public static function decrementTagCounts(array $rowsByTag, array $fallback = array())
+    public static function decrementTagCounts(array $rowsByTag, array $fallback = array()): void
     {
         \App\Service\System\ArticleTagSchema::ensureReady();
         ArticleTagService::recount(array_merge(array_keys($rowsByTag), array_keys($fallback)));
@@ -80,7 +176,7 @@ class TagFlowService
      * @param array $tagarr 沿用的旧标签映射
      * @return string tagid=>name JSON；没有标签时为空串
      */
-    public static function process($vid, $cid, $new_tags = array(), $tagarr = array(), bool $bumpPageCache = true)
+    public static function process($vid, $cid, $new_tags = array(), $tagarr = array(), bool $bumpPageCache = true): string
     {
         \App\Service\System\ArticleTagSchema::ensureReady();
         $conf = _SERVER('conf');
@@ -89,9 +185,8 @@ class TagFlowService
             $videoarr = array();
             $tagids = array();
             $i = 0;
-            $size = $conf['tag_num'];
-            $n = count($tagarr);
-            $n = $n > $size ? $size : $size - $n;
+            $size = max(0, intval($conf['tag_num'] ?? 5));
+            $n = max(0, $size - count($tagarr));
             // 先取当前视频的绑定集合；INSERT IGNORE 再兜住并发撞键。
             // 插入后按两张模型索引重算，不依赖「准备插入多少行」猜测计数。
             $bound = array();
@@ -105,11 +200,11 @@ class TagFlowService
                     ++$i;
                     $name = self::normalizeName($name);
                     if ($name && $i <= $n) {
-                        $read = tag_read_name($name);
+                        $read = \App\Service\Content\TagService::readByName($name);
                         $reused = (bool) $read;
                         if (! $read) {
                             $arr = array('name' => $name, 'count' => 0);
-                            $tagid = tag_create($arr);
+                            $tagid = \App\Service\Content\TagService::create($arr);
                             if (FALSE === $tagid) {
                                 if (function_exists('xn_log')) xn_log('tag_create failed: ' . $name, 'error');
                                 continue;
@@ -126,7 +221,7 @@ class TagFlowService
                         $tagarr[$tid] = $read['name'];
                     }
                 }
-                !empty($videoarr) and tag_video_big_insert($videoarr);
+                !empty($videoarr) and \App\Repository\RepositoryFactory::tagVideo()->bigInsert($videoarr, NULL, TRUE);
             };
             if ($bumpPageCache) {
                 $persist();
@@ -135,24 +230,38 @@ class TagFlowService
             }
             ArticleTagService::recount(array_keys($tagarr), $bumpPageCache);
         }
-        return empty($tagarr) ? '' : xn_json_encode($tagarr);
+        return empty($tagarr) ? '' : (string)xn_json_encode($tagarr);
     }
 
     public static function normalizeName(string $name): string
     {
-        $name = strip_tags(stripslashes(trim($name)));
+        // 采集侧传入的是已转义文本：先还原再剥符号，否则 &amp; / &#039; 会剩下 amp、039
+        $name = strip_tags(stripslashes(trim(html_entity_decode($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'))));
         $name = str_replace(array('&nbsp;', '#', '@', '$', '%', '^', '&', '·', '<', '>', '；', '`', '~', '!', '￥', '……', ';', '?', '？', '-', '—', '_', '=', '+', '.', '{', '}', '|', ':', '：', '、', '/', '。', '[', ']', '【', '】', '‘', '     ', '    ', '  ', '   ', '    '), '', $name);
-        return htmlspecialchars($name, ENT_QUOTES);
+        return VideoService::fitText(htmlspecialchars($name, ENT_QUOTES, 'UTF-8'), 64);
     }
 
     /**
-     * 按关联表主键 id 更新 tag_video 绑定行 —— $id 空返回 FALSE，否则转兼容壳 tag_video__update()
-     * （→ RepositoryFactory::tagVideo()->update，update 数组空也返回 FALSE）。
-     * @param int $id tag_video 关联行主键
-     * @param array $update 更新字段
-     * @return int|FALSE 影响行数
+     * 将 tagid=>name JSON 裁剪到数据库列宽上限（默认 varchar(255)），保证结果恒为合法 JSON 或空串。
      */
-    /**
+    public static function fitTagJson(string $tagJson, int $maxLen = 255): string
+    {
+        if ($tagJson === '' || $maxLen < 2) return '';
+        $lenFn = function_exists('mb_strlen') ? static fn(string $s): int => mb_strlen($s, 'UTF-8') : static fn(string $s): int => strlen($s);
+        if ($lenFn($tagJson) <= $maxLen) {
+            return is_array(xn_json_decode($tagJson)) ? $tagJson : '';
+        }
+        $map = xn_json_decode($tagJson);
+        if (!is_array($map) || empty($map)) return '';
+        while (!empty($map)) {
+            $encoded = xn_json_encode($map);
+            if ($lenFn($encoded) <= $maxLen) return $encoded;
+            array_pop($map);
+        }
+        return '';
+    }
+
+/**
      * 按标签查绑定视频列表（id 倒序）—— 兼容壳 tag_video__find() 上叠双层缓存
      * （进程内 static + 分布式 600s，键含 tagid/page/pagesize）。
      * @param int $tagid 标签 ID
@@ -160,7 +269,7 @@ class TagFlowService
      * @param int $pagesize 每页条数
      * @return array|NULL 关联行数组（以 vid 为键）；查空归一为 NULL（非空数组判定）
      */
-    public static function videoFind($tagid, $page, $pagesize)
+    public static function videoFind($tagid, $page, $pagesize): ?array
     {
         $ids = array_values(array_unique(array_filter(array_map('intval', (array)$tagid))));
         sort($ids);
@@ -171,7 +280,7 @@ class TagFlowService
         if (isset($cache[$key])) return $cache[$key];
         $r = cache_get($key);
         if (NULL === $r) {
-            $r = tag_video__find(array('tagid' => $ids), array('id' => -1), $page, $pagesize);
+            $r = \App\Repository\RepositoryFactory::tagVideo()->find(array('tagid' => $ids), array('id' => -1), $page, $pagesize, 'vid');
             if ($r && !\App\Service\System\ArticleTagSchema::ready()) {
                 // Before the backend migration, ambiguous legacy article bindings must not select a video.
                 $videos = \App\Repository\RepositoryFactory::vod()->find(array('vid' => array_column($r, 'vid')), array(), 1, count($r), 'vid', array('vid', 'tag'));
@@ -202,12 +311,12 @@ class TagFlowService
      * @param int $pagesize 每页条数（调用方要给足：一个内容可有多个标签，存量库还可能有重复绑定）
      * @return array 绑定行顺序数组（每行含 id/tagid/vid）；查空为空数组
      */
-    public static function videoFindByVid($vid, $page, $pagesize, $orderby = array())
+    public static function videoFindByVid($vid, $page, $pagesize, $orderby = array()): array
     {
         // ⚠ 默认按 id 升序（复核修正）：分页取尽（videoFindByVidAll）在**无 ORDER BY** 时 LIMIT/OFFSET
         //   的跨页顺序由存储引擎决定，批量删除 >500 行绑定（500 vid × 多标签很常见）时可能重复/漏行，
         //   表现为「解绑不彻底 + tag.count 漂移」。
-        return tag_video__find(array('vid' => $vid), $orderby ? $orderby : array('id' => 1), $page, $pagesize, '');
+        return \App\Repository\RepositoryFactory::tagVideo()->find(array('vid' => $vid), $orderby ? $orderby : array('id' => 1), $page, $pagesize, '');
     }
 
     /**
@@ -217,7 +326,7 @@ class TagFlowService
      * @param int|array $vid 内容 ID 或 ID 数组
      * @return array 绑定行顺序数组（每行含 id/tagid/vid）；查空为空数组
      */
-    public static function videoFindByVidAll($vid)
+    public static function videoFindByVidAll($vid): array
     {
         $all = array();
         $page = 1;

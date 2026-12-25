@@ -82,17 +82,21 @@ class TmplManageService
     public static function toggleInstall(int $uid): array
     {
         self::verifyToken($uid, 'admin_tmpl_post');
-        $dir = param_word('dir');
+        $dir = trim((string)admin_param_text('dir', '', 64));
         $type = admin_param_int('type');
-        empty($dir) and message(1, lang('data_malformation'));
+        ('' === $dir || !preg_match('#^[A-Za-z0-9_-]{1,64}$#', $dir)) and message(1, lang('data_malformation'));
 
         if (1 == $type) {
-            \App\Service\System\TemplateService::install($dir);
+            if (FALSE === \App\Service\System\TemplateService::install($dir)) {
+                return array('code' => -1, 'message' => lang('save_failed'));
+            }
+            function_exists('page_cache_bump') and page_cache_bump(true);
             admin_audit_log('tmpl_install', array('name' => $dir, 'type' => $type));
             return array('code' => 0, 'message' => lang('install_successfully'));
         }
 
         \App\Service\System\TemplateService::uninstall($dir);
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('tmpl_uninstall', array('name' => $dir));
         return array('code' => 0, 'message' => lang('uninstall_successfully'));
     }
@@ -108,11 +112,22 @@ class TmplManageService
     public static function download(int $uid): array
     {
         self::verifyToken($uid, 'admin_tmpl_down');
-        $dir = param_word('dir');
-        $url = admin_param_text('downurl', '', 1024);
-        empty($url) and message(-1, lang('data_is_empty'));
+        $dir = trim((string)admin_param_text('dir', '', 64));
+        ('' === $dir || !preg_match('#^[A-Za-z0-9_-]{1,64}$#', $dir)) and message(-1, lang('data_is_empty'));
         if (!class_exists('ZipArchive')) {
             return array('code' => -1, 'message' => lang('zip_ext_missing'));
+        }
+        // 不信任客户端提交的 downurl：改为服务端按 dir 从商店云端清单反查官方下载地址（防 SSRF）
+        $cloudData = \App\Service\System\CloudOpsService::cloudPayload();
+        $url = '';
+        foreach ((array)($cloudData['tmpl'] ?? array()) as $row) {
+            if (is_array($row) && (string)($row['path'] ?? '') === $dir && !empty($row['downurl']) && is_string($row['downurl'])) {
+                $url = $row['downurl'];
+                break;
+            }
+        }
+        if ('' === $url) {
+            return array('code' => -1, 'message' => '云端模板清单中未找到该模板或下载地址无效');
         }
 
         if (!\App\Service\System\TemplateService::download($url, $dir)) {
@@ -217,14 +232,13 @@ class TmplManageService
         $allowExt = self::allowExt();
         $path = self::sanitizePath((string)param('path'));
         $filename = self::sanitizeFilename((string)param('filename'), TRUE);
-        $code = param('code');
+        $codes = (string)param('code', '', FALSE);
 
         $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
         if (empty($ext) || !in_array($ext, $allowExt)) {
             message(-1, lang('data_malformation'));
         }
 
-        $codes = html_entity_decode($code);
         $r = \App\Service\System\TemplateService::assertSafeEditableCode($codes);
         if ($r === false) {
             exit(message(-1, '模板中包含php代码禁止在后台编辑'));
@@ -248,8 +262,9 @@ class TmplManageService
             message(-1, '模板写入失败，请检查主题目录写权限');
         }
         admin_audit_log('template_edit', array('file' => $filename, 'path' => $path));
-        // {inc:} 子模板在编译期展开，主模板产物的 mtime 判定感知不到子模板变更 => 保存后清编译产物
+        // {inc:} 子模板在编译期展开，主模板产物的 mtime 判定感知不到子模板变更 => 保存后清编译产物并推进整页缓存版本
         \App\Service\System\AddonService::clearTmpDir(_SERVER('conf')['cache_path'] ?? NULL);
+        function_exists('page_cache_bump') and page_cache_bump(true);
         return array('code' => 0, 'message' => '模板修改成功，编译缓存已刷新');
     }
 

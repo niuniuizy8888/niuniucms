@@ -101,6 +101,34 @@ function get_host_name($host = null)
 }
 
 /**
+ * 当前主机对应的站群键（domain.php 的 site 键）：精确主机 → www/裸域配对 → 主域名（覆盖其未登记子域）。
+ * 主站域名（site_host / allowed_hosts）不参与配对和回退；配对只在主站域名已明确时生效，避免站群抢走主站。
+ * @param array $domain 站群配置
+ * @param array $conf 站点配置
+ * @param string|null $host 主机串；NULL 取当前请求 Host
+ * @return string 命中的站群键；'' = 主站
+ */
+function site_group_key(array $domain, array $conf, $host = null): string
+{
+    $sites = isset($domain['site']) && is_array($domain['site']) ? $domain['site'] : array();
+    $name = get_host_name($host);
+    if (!$sites || $name === '') return '';
+    if (isset($sites[$name])) return $name;
+    $raw = $conf['allowed_hosts'] ?? '';
+    $main = is_array($raw) ? $raw : preg_split('/[\s,]+/', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
+    $main[] = (string)($conf['site_host'] ?? '');
+    $main = array_filter(array_map(static function ($h) {
+        return trim((string)$h) === '' ? '' : get_host_name((string)$h);
+    }, $main));
+    // 主站自己的域名（未单独登记为站群站点）永远是主站：配对和主域名回退都不能把它划给站群
+    if (in_array($name, $main, true)) return '';
+    $pair = strncmp($name, 'www.', 4) === 0 ? substr($name, 4) : 'www.' . $name;
+    if ($main && isset($sites[$pair])) return $pair;
+    $root = get_domain($name);
+    return isset($sites[$root]) ? $root : '';
+}
+
+/**
  * 求 host 的公共后缀（PSL 匹配：精确 > 通配 > 例外，取最长匹配）。
  * 规则表为小写 punycode；'*.' 为通配规则、'!' 为例外规则。
  *
@@ -340,32 +368,59 @@ function getStaticMime(): array
 }
 
 /**
+ * 静态路径归一化与敏感目录/点文件阻断判定（统一折叠 `//` 与 `\`，防分段错位绕过）。
+ */
+function static_path_is_blocked(string $reqPath): bool
+{
+    if (strpos($reqPath, "\0") !== false) return true;
+    $norm = str_replace('\\', '/', $reqPath);
+    $trimmed = trim((string)preg_replace('#/+#', '/', $norm), '/');
+    if ($trimmed === '') return false;
+    $seg = explode('/', $trimmed);
+    foreach ($seg as $s) {
+        if ($s === '..' || ($s !== '' && $s[0] === '.')) {
+            return true;
+        }
+    }
+    $firstLower = strtolower($seg[0]);
+    if (in_array($firstLower, array('core', 'runtime', 'data', 'tools', 'docker', 'vendor', 'route', 'preview'), TRUE)) {
+        return true;
+    }
+    if (count($seg) > 1) {
+        if (($firstLower === 'template' && isset($seg[2]) && strtolower($seg[2]) === 'html')
+            || ($firstLower === 'plugins' && isset($seg[2]) && strtolower($seg[2]) === 'template')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * 服务静态文件，返回 true 表示已处理
  */
 function serveStaticFile(string $reqPath): bool
 {
-    $ext = strtolower(pathinfo($reqPath, PATHINFO_EXTENSION));
-    $mime = getStaticMime();
-    if (!$ext || !isset($mime[$ext])) return false;
-    if (strpos($reqPath, "\0") !== false || strpos($reqPath, '..') !== false) {
+    $normPath = str_replace('\\', '/', $reqPath);
+    if (strpos($normPath, "\0") !== false || strpos($normPath, '..') !== false) {
         header('HTTP/1.1 400 Bad Request');
         exit;
     }
-    // 安全加固：目录白名单（本通道是「全请求进 PHP」形态下 web 层 deny 的旁路，
-    // 不加限制会把 runtime/、.skills/ 等目录下的白名单扩展文件（.json/.js/.css 等）按 URL 送达）
-    $seg = explode('/', ltrim($reqPath, '/'));
+    if (static_path_is_blocked($normPath)) {
+        header('HTTP/1.1 404 Not Found');
+        exit;
+    }
+    $trimmedPath = trim((string)preg_replace('#/+#', '/', $normPath), '/');
+    $seg = ($trimmedPath === '') ? array() : explode('/', $trimmedPath);
     $first = isset($seg[0]) ? $seg[0] : '';
+    $ext = strtolower(pathinfo($trimmedPath, PATHINFO_EXTENSION));
+    $mime = getStaticMime();
+    if (!$ext || !isset($mime[$ext])) return false;
     if (count($seg) > 1) {
-        // 内部敏感目录与隐藏目录直接 404 阻断，其余普通业务路由（如 /search/node.js）交还前台路由器处理
-        if ('' === $first || '.' === $first[0] || in_array(strtolower($first), array('core', 'runtime', 'data', 'tools', 'docker', 'vendor', 'route'), TRUE)) {
-            header('HTTP/1.1 404 Not Found');
-            exit;
-        }
         if (!in_array($first, array('static', 'upload', 'template', 'plugins', 'addons'), TRUE)) {
             return false;
         }
     } else {
-        if ('' === $first || '.' === $first[0]) {
+        if ('' === $first) {
             header('HTTP/1.1 404 Not Found');
             exit;
         }
@@ -373,18 +428,29 @@ function serveStaticFile(string $reqPath): bool
             return false;
         }
     }
-    $file = APP_PATH . ltrim($reqPath, '/');
+    $file = APP_PATH . $trimmedPath;
     $root = realpath(APP_PATH);
     $real = realpath($file);
-    if ($root !== false && $real !== false && is_file($real)
-        && (0 === strpos($real, rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR))) {
-        header('Content-Type: ' . $mime[$ext]);
+    $allowedBase = (count($seg) > 1) ? realpath(APP_PATH . $first) : $root;
+    $realExt = ($real !== false) ? strtolower(pathinfo($real, PATHINFO_EXTENSION)) : '';
+    $inAllowedDir = false;
+    if ($root !== false && $real !== false && $allowedBase !== false && is_file($real) && $realExt !== '' && isset($mime[$realExt])) {
+        if (count($seg) > 1) {
+            // 二次限定在对应允许子目录内（static/upload/template/plugins/addons），防止目录内符号链接逃逸到 runtime/ 或 data/
+            $inAllowedDir = (0 === strpos($real, rtrim($allowedBase, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR));
+        } else {
+            // 根目录仅允许真实 favicon.ico / robots.txt，不允许软链指向站外或敏感目录
+            $inAllowedDir = ($real === rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $first);
+        }
+    }
+    if ($inAllowedDir) {
+        header('Content-Type: ' . $mime[$realExt]);
         header('Cache-Control: public, max-age=604800');
         // M4 加固：防 MIME 嗅探 + SVG 沙箱隔离（阻断脚本/外链加载）
         header('X-Content-Type-Options: nosniff');
         header('X-Frame-Options: SAMEORIGIN');
         header('Referrer-Policy: same-origin');
-        if ('svg' === $ext) {
+        if ('svg' === $realExt || 'svg' === $ext) {
             header("Content-Security-Policy: default-src 'none'; sandbox");
         }
         readfile($real);

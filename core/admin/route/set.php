@@ -10,7 +10,7 @@ switch ($action) {
             extract(\App\Service\Admin\SetManageService::websitePage($conf, $config, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/set.html');
         } elseif ('POST' == $method) {
-            $result = \App\Service\Admin\SetManageService::saveWebsite($config, $uid);
+            $result = \App\Service\Admin\SetManageService::saveWebsite($config, $uid, intval($gid));
             message($result['code'], $result['message']);
         }
         break;
@@ -54,6 +54,8 @@ switch ($action) {
         }
         break;
     case 'rw':
+        // 安全加固：伪静态设置会物理改写 config.php 的 path / cookie_path / url_rewrite_on，仅限超级管理员
+        1 !== intval($gid) and message(1, '仅超级管理员可以修改伪静态与路径配置');
         if ('GET' == $method) {
             extract(\App\Service\Admin\SetManageService::rewritePage($conf, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/set_rw.html');
@@ -70,7 +72,7 @@ switch ($action) {
             include _include(ADMIN_PATH . 'html/set_authkey.html');
         } elseif ('POST' == $method) {
             $result = \App\Service\Admin\SetManageService::rotateAuthKey($uid);
-            message($result['code'], $result['message']);
+            message($result['code'], $result['message'], $result['extra'] ?? array());
         }
         break;
     case 'cache':
@@ -127,7 +129,7 @@ switch ($action) {
             include _include(ADMIN_PATH . 'html/set_rm.html');
         } elseif ('POST' == $method) {
             $result = \App\Service\Admin\SetManageService::clearData($conf, $uid);
-            message($result['code'], $result['message']);
+            message($result['code'], $result['message'], $result['extra'] ?? array());
         }
         break;
     case 'domain':
@@ -156,6 +158,8 @@ switch ($action) {
         }
         break;
     case 'es':
+        // 安全加固：ES 地址配置与同步会向目标主机主动外发连接并推送片库，仅限超级管理员
+        1 !== intval($gid) and message(1, '仅超级管理员可以配置与管理 Elasticsearch');
         if ('GET' == $method) {
             extract(\App\Service\Admin\SetManageService::esPage($conf, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/set_es.html');
@@ -165,26 +169,31 @@ switch ($action) {
         }
         break;
     case 'es_on':
+        1 !== intval($gid) and message(1, '仅超级管理员可以配置与管理 Elasticsearch');
         if ('POST' != $method) message(-1, lang('illegal_operation'));
         $result = \App\Service\Admin\SetManageService::toggleEs($uid);
         message($result['code'], $result['message']);
         break;
     case 'escreate':
+        1 !== intval($gid) and message(1, '仅超级管理员可以配置与管理 Elasticsearch');
         if ('POST' != $method) message(-1, lang('illegal_operation'));
         $result = \App\Service\Admin\SetManageService::createEs($uid);
         message($result['code'], $result['message']);
         break;
     case 'esdel':
+        1 !== intval($gid) and message(1, '仅超级管理员可以配置与管理 Elasticsearch');
         if ('POST' != $method) message(-1, lang('illegal_operation'));
         $result = \App\Service\Admin\SetManageService::deleteEs($uid);
         message($result['code'], $result['message']);
         break;
     case 'es_bulk':
+        1 !== intval($gid) and message(1, '仅超级管理员可以配置与管理 Elasticsearch');
         if ('POST' != $method) message(-1, lang('illegal_operation'));
         $result = \App\Service\Admin\SetManageService::bulkEs($uid, _SERVER('db'));
         message($result['code'], $result['message']);
         break;
     case 'throttle':
+        1 !== intval($gid) and message(1, '仅超级管理员可以修改限速与防暴破策略');
         if ('GET' == $method) {
             extract(\App\Service\Admin\SetManageService::throttlePage($uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/set_throttle.html');

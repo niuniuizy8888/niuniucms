@@ -14,7 +14,7 @@ $cacheKey = "page_play_" . md5($vid . '_' . $play_from . '_' . $ep . '_u' . intv
 $cacheKey .= '_access' . \App\Service\Content\ContentVisibilityService::fingerprint();
 $cacheRow = video_read($vid);
 // 权限检查先于缓存输出；拒绝时继续走下方原有的 403/404 分支，不开启缓存缓冲。
-$cacheReadable = !empty($cacheRow) && \App\Service\Content\CateService::accessUser(intval($cacheRow['cid'] ?? 0), intval($gid), 'allowread');
+$cacheReadable = !empty($cacheRow) && \App\Service\Content\ContentVisibilityService::videoVisible($cacheRow) && \App\Service\Content\CateService::accessUser(intval($cacheRow['cid'] ?? 0), intval($gid), 'allowread');
 if ($cacheReadable && page_cache_start($cacheKey)) {
     // 同 vod.php：命中缓存也补记浏览量/榜单，避免播放页 1800s 内只计一次
     \App\Service\Content\VideoService::incViews($vid);
@@ -29,7 +29,11 @@ if (!($data['found'] ?? false)) {
     }
     if (($data['reason'] ?? '') === 'forbidden') {
         http_response_code(403);
+        if ($json) {
+            message(-1, lang('forbidden'));
+        }
         $header['title'] = '无权限';
+        \App\Service\Front\SeoService::apply(array('seo_title' => '无权限 - ' . $conf['sitename']));
         $msg = $message = '您无权观看此内容，请登录或升级会员';
         include _file(view_load('message'));
         return;
@@ -53,16 +57,19 @@ if ('' === trim((string)$play_name) || preg_match('#^https?://#i', (string)$play
     'area' => $video['area'],
     'year' => $video['year'],
     'remarks' => $video['remarks'],
-    'des' => xn_html_safe(filter_all_html(xn_substr($video['content'], 0, 120))),
+    'des' => xn_html_safe(content_summary($video['content'])),
     'cate_name' => $cate['name'],
     'sitename' => $conf['sitename'],
 ], [
-    'url' => \App\Service\Front\SeoService::canonicalUrl(url((!empty($conf['route']['play']) ? $conf['route']['play'] : 'play') . '-' . $vid . '-' . $play_from . '-' . $ep)),
-    'image' => (strncasecmp((string)($video['pic'] ?? ''), 'http', 4) === 0 ? $video['pic'] : http_url_path() . ltrim((string)($video['pic'] ?? ''), '/')),
+    'url' => \App\Service\Front\SeoService::canonicalUrl(
+        (isset($play_list[$ep - 1]['url']) && $play_list[$ep - 1]['url'] !== '')
+            ? $play_list[$ep - 1]['url']
+            : url((!empty($conf['route']['play']) ? $conf['route']['play'] : 'play') . '-' . $vid . '-' . $play_from . '-' . $ep)
+    ),
+    'image' => ('' === trim((string)($video['pic'] ?? '')) ? '' : (strncasecmp((string)$video['pic'], 'http', 4) === 0 ? $video['pic'] : rtrim(http_url_path(), '/') . '/' . ltrim((string)$video['pic'], '/'))),
     'robots' => 'noindex,follow',
 ]);
 $_SESSION['cid'] = $cid;
-$adlist = array();
 if ($json) {
     $api_json['cid'] = $cid;
     $api_json['cate_name'] = $cate['name'];
@@ -75,8 +82,8 @@ if ($json) {
     $api_json['adlist'] = $adlist;
     $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
 } else {
-    // player_urls JSON（转义 </ 防 </script> 逃逸脚本标签；由模板 <head> 输出）
-    $play_json_safe = str_replace('</', '<\/', (string)($play_json ?: '[]'));
+    // player_urls JSON（PlayService 已由 json_html_safe 开启 JSON_HEX_TAG|AMP|APOS|QUOT，此处兜底防空并兼容旧钩子覆写）
+    $play_json_safe = str_replace(array('</', '<!--'), array('<\/', '<\!--'), (string)($play_json ?: '[]'));
     // 弹幕发送 CSRF token（游客 UA 绑定；danmu.html 的 beforeEmit 携带校验，审计修复）
     // ⚠ 审查修复轮 D（整页缓存配套）：匿名流量（uid=0）恒下发空串——游客 token 是按 UA 派生的
     // （bull_token_set(0,·) 内 md5(User-Agent)），共享缓存页里烧进去的 token 只对「生成该页的 UA」
@@ -99,6 +106,7 @@ if ($json) {
         'pause_ad' => intval($dmConf['pause_ad'] ?? 1),
         'select_col' => intval($dmConf['selec_col'] ?? 1),
         'ep' => intval($ep),
+        'play_from' => intval($play_from),
         'vid' => (string)$vid,
         'danmu_list' => (string)($danmu_list ?? ''),
         'danmu_send' => (string)($danmu_send ?? ''),

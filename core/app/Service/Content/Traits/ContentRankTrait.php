@@ -104,23 +104,7 @@ trait ContentRankTrait
         ));
     }
 
-    /**
-     * 时间窗热度榜取行（不分页版）：经 ContentQueryRepository::hitRankRows 在排行明细表上按
-     * 窗口起点（hits_day/week/month 的起算时间）分组计数、按次数降序取前 $limit。
-     * @param string $type 榜单类型（hits_day/hits_week/hits_month，短形式 d/w/m 由 normalizeHitType 归一）
-     * @param int $limit 取前 N 条
-     * @param mixed $cid 分类过滤：NULL/''=全站；int=单分类；array=多分类（whereIn）
-     * @return array 排行明细行数组（列为 内容id + COUNT(*) AS cnt，非内容整行）；无数据返回空数组
-     */
-    /**
-     * 时间窗热度榜的分页封装（与 hitRows 同取数路径），返回带 total 的标准分页结构。
-     * @param string $type 榜单类型（d/w/m 短形式自动归一）
-     * @param mixed $cid 分类过滤（NULL/''=全站；int/array=限定）
-     * @param int $page 页码
-     * @param int $pagesize 每页条数
-     * @return array ['list'=>排行明细行数组(内容 id + cnt，非内容整行), 'total'=>int(窗口内明细总数), 'page'=>int, 'pagesize'=>int]
-     */
-    /**
+/**
      * 清理排行历史流水：删除主明细表与 <表名>_ip 表 create_date 早于 $days 天前的行
      * （计划任务侧调用；QueryBuilder delete 带 where，符合防全表误写红线）。
      * @param int $days 保留窗口天数（默认 30）
@@ -226,7 +210,7 @@ trait ContentRankTrait
         $vis = \App\Service\Content\ContentVisibilityService::fingerprint();
         $rw = intval(_SERVER('conf')['url_rewrite_on'] ?? 0);
         $site = function_exists('page_cache_site_suffix') ? page_cache_site_suffix() : '';
-        $cache_key = $cachePrefix . $type . '_' . $cid_key . '_' . $page . '_' . $pagesize . '_v' . $vis . '_r' . $rw . $site;
+        $cache_key = $cachePrefix . $type . '_' . $cid_key . '_' . $page . '_' . $pagesize . '_v' . $vis . '_r' . $rw . $site . '_cv' . page_cache_version();
         $r = cache_get($cache_key);
         if (NULL !== $r) return $r;
 

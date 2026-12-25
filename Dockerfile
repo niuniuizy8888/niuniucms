@@ -37,6 +37,10 @@ RUN set -eux; \
     if ! php -m | grep -q '^Zend OPcache$'; then \
         docker-php-ext-install -j"$(nproc)" opcache; \
     fi; \
+    # phpredis：compose 里的 Redis 给 app 与 worker 共用（整页缓存、热缓存只进内存层，不落 MySQL）
+    pecl install redis; \
+    docker-php-ext-enable redis; \
+    rm -rf /tmp/pear; \
     rm -rf /var/lib/apt/lists/*; \
     rm -f /etc/nginx/sites-enabled/default /etc/nginx/conf.d/default.conf; \
     rm -f /usr/local/etc/php-fpm.d/www.conf /usr/local/etc/php-fpm.d/zz-docker.conf
@@ -55,11 +59,14 @@ COPY --chown=root:root . ${NN_APP_ROOT}
 
 RUN mkdir -p data runtime/cache runtime/log runtime/tmp upload plugins template \
     && chown -R www-data:www-data data runtime upload plugins template \
-    && chmod -R a+rX core
+    && chmod -R a+rX core \
+    && mkdir -p /opt/nncms-builtin/template \
+    && cp -R template/default /opt/nncms-builtin/template/default \
+    && (cd template/default && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha1sum | sha1sum | cut -d' ' -f1) > /opt/nncms-builtin/template/default.sum
 
 EXPOSE 80
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-  CMD curl -fsS -o /dev/null http://127.0.0.1/ || exit 1
+  CMD curl -fsS -o /dev/null http://127.0.0.1/healthz || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]

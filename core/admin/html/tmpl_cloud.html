@@ -26,6 +26,8 @@
                                 ?>
                                 <?php if (!$_tplPathOk) { ?>
                                 <span class="text-muted small">模板路径无效</span>
+                                <?php } elseif (1 !== intval($gid)) { ?>
+                                <span class="badge <?php echo 1 == $_tplInstalled ? 'bg-success' : 'bg-secondary'; ?>"><?php echo 1 == $_tplInstalled ? '已启用' : (is_dir(APP_PATH.'template/'.$_tplPath) ? '已下载（仅超管可切换）' : '仅超级管理员可下载'); ?></span>
                                 <?php } elseif (!is_dir(APP_PATH.'template/'.$_tplPath)) { ?>
                                 <a data-href="<?php echo xn_h(url('tmpl-down', array('dir'=>$_tplPath,'downurl'=>$value['downurl'] ?? ''), TRUE));?>" href="javascript:void(0);" class="btn btn-primary w-100 down"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="me-1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>立即下载</a>
                                 <?php } else { ?>

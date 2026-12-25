@@ -136,43 +136,10 @@ function index_page($url_tpl, $totalnum, $page, $pagesize = 20)
     return $html;
 }
 
-/**
- * 生成极简上下页分页HTML
- * @param string $url URL模板，{page} 会被替换为页码
- * @param int $totalnum 总记录数
- * @param int $page 当前页码
- * @param int $pagesize 每页条数
- * @return string 分页HTML
- */
 // 简单的上一页，下一页，比较省资源，不用count(), 推荐使用，命名与 bootstrap 保持一致
 
 // ============================================================================
 // Block 模板分页渲染（从 core/lib/core.php 迁移）
 // 由模板引擎 {block:block_*_page} 语法调用
 // ============================================================================
-
-/**
- * block模板分页：default风格
- * @param array $arr 参数（pagesize等）
- */
-
-/**
- * block模板分页：pager风格
- * @param array $arr 参数（pagesize等）
- */
-
-/**
- * block模板分页：bootstrap风格
- * @param array $arr 参数（pagesize等）
- */
-
-/**
- * block模板分页：mui风格
- * @param array $arr 参数（pagesize等）
- */
-
-/**
- * block模板分页：layui风格
- * @param array $arr 参数（pagesize等）
- */
 

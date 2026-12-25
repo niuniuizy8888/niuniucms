@@ -37,8 +37,8 @@ switch ($action) {
             }
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['code'=>0,'data'=>$data], JSON_UNESCAPED_UNICODE);
-        } catch (\RuntimeException $e) {
-            message(1, xn_h($e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage()));
+        } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+            message(1, $e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage());
         }
         exit;
 
@@ -102,12 +102,17 @@ switch ($action) {
             // 发布前检查修复（A-1）：h() 全仓无定义（唯一转义助手是 xn_h）——原代码渲染必 Fatal
             if ('' !== $err) echo '<p style="color:#b91c1c">' . xn_h($err) . '</p>';
             echo '<h2>商店域名替换记录</h2>';
-            echo '<h3 style="margin-bottom:4px">① 商店 30 天窗口（api=replacements）：' . count($rows) . ' 条</h3>';
-            if (!count($rows)) echo '<p style="color:#6b7280">该窗口内无记录（窗口固定 30 天，做过替换的资源站通常早于窗口）。</p>';
+            $canRep = (1 === intval($gid ?? 0));
+            echo '<h3 style="margin-bottom:4px">① 商店近期窗口（api=replacements）：' . count($rows) . ' 条</h3>';
+            if (!count($rows)) echo '<p style="color:#6b7280">该窗口内无记录。</p>';
             else {
-                echo '<table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>资源站</th><th>类型</th><th>老域名</th><th>新域名</th><th>时间</th></tr>';
+                echo '<table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>资源站</th><th>类型</th><th>老域名</th><th>新域名</th><th>时间</th>' . ($canRep ? '<th>操作</th>' : '') . '</tr>';
                 foreach ($rows as $r) {
-                    echo '<tr><td>' . xn_h($r['source_name'] ?? '') . '</td><td>' . ('pic' === ($r['type'] ?? '') ? '图片' : '播放') . '</td><td>' . xn_h($r['old_domain'] ?? '') . '</td><td>' . xn_h($r['new_domain'] ?? '') . '</td><td>' . xn_h(date('Y-m-d H:i', (int)($r['created_at'] ?? 0))) . '</td></tr>';
+                    $rt = in_array(strtolower((string)($r['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+                    $ro = (string)($r['old_domain'] ?? '');
+                    $rn = (string)($r['new_domain'] ?? '');
+                    $actHtml = ($canRep && $ro !== '' && $rn !== '') ? ('<td><a href="' . xn_h(url('set-rep', array('type' => $rt, 'old' => $ro, 'new' => $rn), TRUE)) . '">前往替换</a></td>') : ($canRep ? '<td>-</td>' : '');
+                    echo '<tr><td>' . xn_h($r['source_name'] ?? '') . '</td><td>' . ('pic' === $rt ? '图片' : '播放') . '</td><td>' . xn_h($ro) . '</td><td>' . xn_h($rn) . '</td><td>' . xn_h(date('Y-m-d H:i', (int)($r['created_at'] ?? 0))) . '</td>' . $actHtml . '</tr>';
                 }
                 echo '</table>';
             }
@@ -115,9 +120,13 @@ switch ($action) {
                 . ($span($allrows) !== '' ? '，跨度 ' . xn_h($span($allrows)) : '') . '</h3>';
             if (!count($allrows)) echo '<p style="color:#6b7280">未取到全量记录：商店暂不可达或尚未同步（看 <code>runtime/log 下的 store_error.php</code>）。</p>';
             else {
-                echo '<table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>老域名</th><th>新域名</th><th>类型</th><th>备注/站点</th><th>时间</th></tr>';
+                echo '<table border="1" cellpadding="6" style="border-collapse:collapse"><tr><th>老域名</th><th>新域名</th><th>类型</th><th>备注/站点</th><th>时间</th>' . ($canRep ? '<th>操作</th>' : '') . '</tr>';
                 foreach ($allrows as $r) {
-                    echo '<tr><td>' . xn_h($r['old'] ?? '') . '</td><td>' . xn_h($r['new'] ?? '') . '</td><td>' . xn_h($r['type'] ?? '') . '</td><td>' . xn_h($r['sitename'] ?? '') . '</td><td>' . xn_h($r['addtime'] ?? '') . '</td></tr>';
+                    $rt = in_array(strtolower((string)($r['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+                    $ro = (string)($r['old'] ?? '');
+                    $rn = (string)($r['new'] ?? '');
+                    $actHtml = ($canRep && $ro !== '' && $rn !== '') ? ('<td><a href="' . xn_h(url('set-rep', array('type' => $rt, 'old' => $ro, 'new' => $rn), TRUE)) . '">前往替换</a></td>') : ($canRep ? '<td>-</td>' : '');
+                    echo '<tr><td>' . xn_h($ro) . '</td><td>' . xn_h($rn) . '</td><td>' . ('pic' === $rt ? '图片' : '播放') . '</td><td>' . xn_h($r['sitename'] ?? '') . '</td><td>' . xn_h($r['addtime'] ?? '') . '</td>' . $actHtml . '</tr>';
                 }
                 echo '</table>';
             }
@@ -146,41 +155,53 @@ switch ($action) {
         }
         break;
     case 'api':
-        if ('POST' == $method || 'GET' == $method) {
-            $collectCode = param('code');
-            $collectType = param('type', 'day');
-            $collectJob = param('job', '');
-            if ('POST' == $method) {
-                admin_require_bull_token($uid, 'admin_api_exec');
-                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType);
-            } elseif ($collectJob !== '') {
-                if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType, (string)$collectJob)) {
-                    message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
-                }
-            } else {
-                admin_require_bull_token($uid, 'admin_api_exec');
-                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-api', (string)$collectCode, (string)$collectType);
+        'POST' !== $method and message(-1, lang('method_error'));
+        $collectCode = (string)_POST('code', '');
+        $collectType = (string)_POST('type', 'day');
+        $collectJob = (string)_POST('job', '');
+        if ($collectJob !== '') {
+            if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-api', $collectCode, $collectType, $collectJob)) {
+                message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
             }
-            $p = intval(param('p', 0));
-            $pages = intval(param('pages', 0));
-            $pages < 1 and $pages = 1;
-            $pages > 10 and $pages = 10;
-            $pages > 1 and set_time_limit(90);
+        } else {
+            admin_require_bull_token($uid, 'admin_api_exec');
+            $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-api', $collectCode, $collectType);
+        }
+        $p = intval(_POST('p', 0));
+        $pages = intval(_POST('pages', 0));
+        $pages < 1 and $pages = 1;
+        $pages > 10 and $pages = 10;
+        $pages > 1 and set_time_limit(90);
+        try {
             $result = \App\Service\Collection\ApiExecutionService::videoApi(
                 $collectType,
-                param('api'),
+                (string)_POST('api', ''),
                 $collectCode,
                 $p,
                 intval($uid),
                 $pages,
-                (string)$collectJob
+                $collectJob
             );
-            !empty($result['error']) and message(-1, $result['msg']);
-            !empty($result['done']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));
-            $resstr = $result['resstr'];
-            $jump = $result['jump'];
-            include _include(ADMIN_PATH . 'html/api_res.html');
+        } catch (\Throwable $e) {
+            xn_log('collection page failed: ' . $collectCode . ' p=' . $p . ' ' . get_class($e) . ': ' . $e->getMessage(), 'error');
+            // 业务异常的文案本来就是写给站长看的；其余只提示看日志
+            message(-1, $e instanceof \RuntimeException && !$e instanceof \PDOException ? $e->getMessage() : '本页采集出错，已写入错误日志，请稍后重试');
         }
+        !empty($result['error']) and message(-1, $result['msg']);
+        !empty($result['done']) && empty($result['needs_action']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));
+        if (!empty($result['done'])) {
+            // 有需要站长处理的未入库：停在完成页，给出全程汇总和最后一批的逐条结果，不自动跳走
+            $resstr = '<div class="alert alert-warning mb-3">' . xn_h($result['msg']) . '</div>' . implode('<hr>', (array)($result['lines'] ?? array()));
+            $doneUrl = url($result['success_url'], array(), TRUE);
+            $nextAction = ''; $nextFields = array(); $nextPage = 0;
+            include _include(ADMIN_PATH . 'html/api_res.html');
+            break;
+        }
+        $resstr = $result['resstr'];
+        $nextAction = $result['next_action'];
+        $nextFields = $result['next_fields'];
+        $nextPage = $result['next_page'];
+        include _include(ADMIN_PATH . 'html/api_res.html');
         break;
     case 'cate':
         if ('GET' == $method) {
@@ -241,13 +262,17 @@ switch ($action) {
             }
 
             if ('preview' === $stage) {
-                extract(\App\Service\Collection\ApiViewService::fastDbStage('preview', $code, $update_scope, intval($uid)), EXTR_SKIP);
+                try {
+                    extract(\App\Service\Collection\ApiViewService::fastDbStage('preview', $code, $update_scope, intval($uid)), EXTR_SKIP);
+                } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+                    message(-1, $e instanceof \PDOException ? '预览数据加载失败，请重试' : $e->getMessage());
+                }
                 include _include(ADMIN_PATH . 'html/api_fast_preview.html');
             } elseif ('prepare' === $stage) {
                 try {
                     extract(\App\Service\Collection\ApiViewService::fastDbStage('prepare', $code, $update_scope, intval($uid), $limit, $update_mode, $page, $batch_id, $canManageCategories), EXTR_SKIP);
-                } catch (\RuntimeException $e) {
-                    message(1, xn_h($e instanceof \PDOException ? '准备采集失败，请重试' : $e->getMessage()));
+                } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+                    message(1, $e instanceof \PDOException ? '准备采集失败，请重试' : $e->getMessage());
                 }
                 include _include(ADMIN_PATH . 'html/api_fast_res.html');
             } elseif ('import' === $stage) {
@@ -279,15 +304,19 @@ switch ($action) {
                 'batch_sort' => admin_param_text('batch_sort', 'latest', 16)
             );
 
-            if (!empty($params['batch_id']) && $batch_export === 'csv') {
-                $batch_filters = array(
-                    'action_type' => $params['action_type'],
-                    'field_group' => $params['field_group'],
-                    'keyword' => $params['keyword'],
-                );
-                \App\Service\Collection\ApiBatchService::exportCsv($params['batch_id'], $batch_filters);
+            try {
+                if (!empty($params['batch_id']) && $batch_export === 'csv') {
+                    $batch_filters = array(
+                        'action_type' => $params['action_type'],
+                        'field_group' => $params['field_group'],
+                        'keyword' => $params['keyword'],
+                    );
+                    \App\Service\Collection\ApiBatchService::exportCsv($params['batch_id'], $batch_filters);
+                }
+                extract(\App\Service\Collection\ApiBatchService::page($params, intval($uid)), EXTR_SKIP);
+            } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+                message(-1, $e instanceof \PDOException ? '批次数据读取失败，请重试' : $e->getMessage());
             }
-            extract(\App\Service\Collection\ApiBatchService::page($params, intval($uid)), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/api_batch.html');
         }
         break;
@@ -298,7 +327,11 @@ switch ($action) {
         admin_require_bull_token($uid, 'admin_api_batch_rollback');
         
         $batch_id = admin_param_int('batch_id', 0, 1);
-        $result = \App\Service\Collection\ApiBatchService::rollback($batch_id);
+        try {
+            $result = \App\Service\Collection\ApiBatchService::rollback($batch_id);
+        } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+            message(-1, $e instanceof \PDOException ? '批次回滚失败，请重试' : $e->getMessage());
+        }
         
         if (intval($result['code']) !== 0) {
             message(-1, $result['message']);
@@ -327,7 +360,7 @@ switch ($action) {
                 message(0, jump('请先设置采集源', url('api-list', array(), TRUE), 3));
             }
             $result = \App\Service\Collection\ApiBindService::autoBindAll($code, $api);
-            if (empty($result['success'])) message(1, xn_h($result['msg']));
+            if (empty($result['success'])) message(1, $result['msg']);
             message(0, jump($result['msg'], url('api-list', array(), TRUE), 3));
         }
         break;
@@ -365,16 +398,17 @@ switch ($action) {
                 'fup' => _POST('fup', 0),
                 'display' => param('display', 0),
             ), $canManageCategories);
+            empty($result['success']) and message(-1, (string)($result['msg'] ?? lang('create_failed')));
             message(0, jump('分类创建成功', url('api-list', array(), TRUE), 3));
         }
         break;
     case 'set':
          if ('POST' == $method) {
             admin_require_bull_token($uid, 'admin_api_set');
-            $api = param('api');
+            $api = admin_param_text('api', '', 1024);
             $code = param('code');
             $name = param('name');
-            $play = param('play');
+            $play = admin_param_text('play', '', 1024);
             $result = \App\Service\Collection\ApiSourceService::set($code, $api, $name, $play, 0);
             if (!$result['success']) {
                 message(1, $result['msg']);
@@ -385,7 +419,7 @@ switch ($action) {
     case 'set_art':
         if ('POST' == $method) {
             admin_require_bull_token($uid, 'admin_api_set_art');
-            $api = param('api');
+            $api = admin_param_text('api', '', 1024);
             $code = param('code');
             $name = param('name');
             $result = \App\Service\Collection\ApiArtService::set($code, $api, $name);
@@ -399,6 +433,7 @@ switch ($action) {
             admin_require_bull_token($uid, 'admin_api_setdel');
             $code = param('code');
             $result = \App\Service\Collection\ApiSourceService::delete($code);
+            empty($result['success']) and message(1, $result['msg']);
             message(0, jump($result['msg'], url('api-list', array(), TRUE), 3));
         }
         break;
@@ -439,12 +474,13 @@ switch ($action) {
     case 'art_auto':
         if ('POST' == $method) {
             admin_require_bull_token($uid, 'admin_api_art_auto');
-            $api = param('api');
+            $api = admin_param_text('api', '', 1024);
             $code = param('code');
             if (!isset($conf['api'][$code]['api'])) {
-                message(0, jump('请先设置采集源', url('api-art_list', array(), TRUE), 3));
+                message(1, '请先设置采集源');
             }
             $result = \App\Service\Collection\ApiArtService::autoBindAll($code, $api);
+            empty($result['success']) and message(1, $result['msg']);
             message(0, jump($result['msg'], url('api-art_list', array(), TRUE), 3));
         }
         break;
@@ -464,6 +500,7 @@ switch ($action) {
                 'fup' => _POST('fup', 0),
                 'display' => param('display', 0),
             ), $canManageCategories);
+            empty($result['success']) and message(-1, (string)($result['msg'] ?? lang('create_failed')));
             message(0, jump('分类创建成功', url('api-art_list', array(), TRUE), 3));
         }
         break;
@@ -472,45 +509,58 @@ switch ($action) {
             admin_require_bull_token($uid, 'admin_api_artdel');
             $code = param('code');
             $result = \App\Service\Collection\ApiArtService::delete($code);
+            empty($result['success']) and message(1, $result['msg']);
             message(0, jump($result['msg'], url('api-art_list', array(), TRUE), 3));
         }
         break;
     case 'art_api':
-        if ('POST' == $method || 'GET' == $method) {
-            $collectCode = param('code');
-            $collectType = param('type', 'day');
-            $collectJob = param('job', '');
-            if ('POST' == $method) {
-                admin_require_bull_token($uid, 'admin_api_exec');
-                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType);
-            } elseif ($collectJob !== '') {
-                if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType, (string)$collectJob)) {
-                    message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
-                }
-            } else {
-                admin_require_bull_token($uid, 'admin_api_exec');
-                $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-art_api', (string)$collectCode, (string)$collectType);
+        'POST' !== $method and message(-1, lang('method_error'));
+        $collectCode = (string)_POST('code', '');
+        $collectType = (string)_POST('type', 'day');
+        $collectJob = (string)_POST('job', '');
+        if ($collectJob !== '') {
+            if (!\App\Service\Collection\ApiExecutionService::verifyCollectJob(intval($uid), 'api-art_api', $collectCode, $collectType, $collectJob)) {
+                message(-1, '采集会话已过期或参数不匹配，请返回采集列表重新启动');
             }
-            $p = intval(param('p', 0));
-            $pages = intval(param('pages', 0));
-            $pages < 1 and $pages = 1;
-            $pages > 10 and $pages = 10;
-            $pages > 1 and set_time_limit(90);
+        } else {
+            admin_require_bull_token($uid, 'admin_api_exec');
+            $collectJob = \App\Service\Collection\ApiExecutionService::issueCollectJob(intval($uid), 'api-art_api', $collectCode, $collectType);
+        }
+        $p = intval(_POST('p', 0));
+        $pages = intval(_POST('pages', 0));
+        $pages < 1 and $pages = 1;
+        $pages > 10 and $pages = 10;
+        $pages > 1 and set_time_limit(90);
+        try {
             $result = \App\Service\Collection\ApiExecutionService::artApi(
                 $collectType,
-                param('api'),
+                (string)_POST('api', ''),
                 $collectCode,
                 $p,
                 intval($uid),
                 $pages,
-                (string)$collectJob
+                $collectJob
             );
-            !empty($result['error']) and message(-1, $result['msg']);
-            !empty($result['done']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));
-            $resstr = $result['resstr'];
-            $jump = $result['jump'];
-            include _include(ADMIN_PATH . 'html/api_res.html');
+        } catch (\Throwable $e) {
+            xn_log('collection page failed: ' . $collectCode . ' p=' . $p . ' ' . get_class($e) . ': ' . $e->getMessage(), 'error');
+            // 业务异常的文案本来就是写给站长看的；其余只提示看日志
+            message(-1, $e instanceof \RuntimeException && !$e instanceof \PDOException ? $e->getMessage() : '本页采集出错，已写入错误日志，请稍后重试');
         }
+        !empty($result['error']) and message(-1, $result['msg']);
+        !empty($result['done']) && empty($result['needs_action']) and message(0, jump($result['msg'], url($result['success_url'], array(), TRUE), 1));
+        if (!empty($result['done'])) {
+            // 有需要站长处理的未入库：停在完成页，给出全程汇总和最后一批的逐条结果，不自动跳走
+            $resstr = '<div class="alert alert-warning mb-3">' . xn_h($result['msg']) . '</div>' . implode('<hr>', (array)($result['lines'] ?? array()));
+            $doneUrl = url($result['success_url'], array(), TRUE);
+            $nextAction = ''; $nextFields = array(); $nextPage = 0;
+            include _include(ADMIN_PATH . 'html/api_res.html');
+            break;
+        }
+        $resstr = $result['resstr'];
+        $nextAction = $result['next_action'];
+        $nextFields = $result['next_fields'];
+        $nextPage = $result['next_page'];
+        include _include(ADMIN_PATH . 'html/api_res.html');
         break;
     default:
         message(-1, lang('data_malformation'));

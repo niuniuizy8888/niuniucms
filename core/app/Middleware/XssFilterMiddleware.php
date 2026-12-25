@@ -45,7 +45,7 @@ class XssFilterMiddleware implements MiddlewareInterface
     /**
      * PSR-15 环节：清洗 $_GET/$_POST 并（replace_original=true 时）替换回超全局；
      * JSON 请求体清洗结果写 $_SERVER['XSS_JSON']。$_SERVER['XSS_SKIP'] 为真（api.php 机器通道）直接透传。
-     * 关键定位（F-07 / CLAUDE.md「安全红线·转义分层」）：**不回写 $_REQUEST**——param() 读 $_REQUEST 且自身默认
+     * 关键定位：**不回写 $_REQUEST**——param() 读 $_REQUEST 且自身默认
      * htmlspecialchars，回写会造成全输入面双重转义；主防线是 param() 默认转义 + 写侧 xn_html_safe + 输出侧转义，
      * 本中间件对 $_GET/$_POST 的替换属纵深冗余（直接消费方仅启动期 globals.php）。
      * @param \Psr\Http\Message\RequestInterface $request 传入请求（本管道实传 App\Request；实现签名未加类型，接口有声明）

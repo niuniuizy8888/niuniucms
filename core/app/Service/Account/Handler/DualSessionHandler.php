@@ -41,7 +41,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
     {
         $akTag = \App\Service\Account\SessionService::authKeyTag();
         // 1. Redis 快路径（匿名 session）
-        $redis = _sess_redis();
+        $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
             try {
                 $val = $redis->get('sess_' . $id);
@@ -54,6 +54,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                             $this->delRedis($id);
                         } else {
                             \App\Service\Account\SessionService::$loadedFrom = 'redis';
+                            \App\Service\Account\SessionService::$loadedSid = (string)$id;
                             if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
                             if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
                             $GLOBALS['g_session'] = $arr;
@@ -69,13 +70,13 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
 
         // 2. MySQL 慢路径（登录 session）
         try {
-            $arr = session_read($id); // 裸 DB 查询，不 auto-create
+            $arr = \App\Repository\RepositoryFactory::table('session', 'sid')->findOne(array('sid' => $id)); // 裸 DB 查询，不 auto-create
         } catch (\Throwable $e) {
             $arr = null;
         }
         if ($arr && is_array($arr)) {
             if (!empty($arr['bigdata'])) {
-                $arr2 = session_data_read($id);
+                $arr2 = \App\Repository\RepositoryFactory::table('session_data', 'sid')->findOne(array('sid' => $id));
                 $arr['data'] = $arr2['data'] ?? $arr['data'];
             }
             $raw = (string)($arr['data'] ?? '');
@@ -84,6 +85,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                 $this->delMySQL($id);
             } else {
                 \App\Service\Account\SessionService::$loadedFrom = 'mysql';
+                \App\Service\Account\SessionService::$loadedSid = (string)$id;
                 $GLOBALS['g_session'] = $arr;
                 if (isset($arr['uid'])) $_SESSION['uid'] = $arr['uid'];
                 if (isset($arr['cid'])) $_SESSION['cid'] = $arr['cid'];
@@ -95,6 +97,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
         // 3. 全新 session：不调用 sess_new（避免预建 MySQL 记录），
         //    由 write() 首次写入时决定存储位置
         \App\Service\Account\SessionService::$loadedFrom = 'none'; // 服务端没有这份会话（分类器要用这个事实）
+        \App\Service\Account\SessionService::$loadedSid = NULL;
         \App\Service\Account\SessionService::$initialKeys = array();
         $GLOBALS['g_session'] = [
             'sid'       => $id,
@@ -123,20 +126,45 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             $cid = (int)_SESSION('cid');
             unset($_SESSION['uid'], $_SESSION['cid']);
             $data and $data = (session_status() === PHP_SESSION_ACTIVE) ? session_encode() : '';
-            // 并发写覆盖竞态维护：键级合并（与 SessionService::write 同口径）
+            // 并发写覆盖竞态维护：键级合并（与 SessionService::write 同口径，严格区分 DB 错误 false 与行已删除 []）
             $cur = null;
             $curData = '';
+            $curReadFailed = false;
             try {
-                $cur = session_read($id);
+                $curRows = \App\Repository\RepositoryFactory::table('session', 'sid')
+                    ->builder()
+                    ->select(array('sid', 'uid', 'cid', 'url', 'last_date', 'data', 'ip', 'useragent', 'bigdata'))
+                    ->where('sid', '=', $id)
+                    ->limit(1)
+                    ->get();
+                if ($curRows === false) {
+                    $curReadFailed = true;
+                } elseif (is_array($curRows) && isset($curRows[0])) {
+                    $cur = $curRows[0];
+                }
                 if (is_array($cur)) {
                     $curData = (string)($cur['data'] ?? '');
                     if (1 == intval($cur['bigdata'] ?? 0)) {
-                        $curRow2 = session_data_read($id);
+                        $curRows2 = \App\Repository\RepositoryFactory::table('session_data', 'sid')
+                            ->builder()
+                            ->select(array('sid', 'data'))
+                            ->where('sid', '=', $id)
+                            ->limit(1)
+                            ->get();
+                        $curRow2 = (is_array($curRows2) && isset($curRows2[0])) ? $curRows2[0] : null;
                         $curData = (string)($curRow2['data'] ?? '');
                     }
                 }
             } catch (\Throwable $e) {
                 $curData = '';
+                $curReadFailed = true;
+            }
+            // 防并发登出/踢人后会话复活：本请求启动时从 MySQL 加载的就是同一 sid，
+            // 现确认库中行已被并发删除（非 DB 异常），跳过写回不再把已销毁的登录态写活。
+            if (!$curReadFailed && !is_array($cur)
+                && \App\Service\Account\SessionService::$loadedFrom === 'mysql'
+                && \App\Service\Account\SessionService::$loadedSid === (string)$id) {
+                return true;
             }
             if ($data !== '' || $curData !== '' || $uid > 0) {
                 $parsedCur = \App\Service\Account\SessionService::parseSessionData($curData);
@@ -191,7 +219,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             } else {
                 \App\Service\Account\SessionService::putRow($id, $arr);
                 if (is_array($cur) && 1 == intval($cur['bigdata'] ?? 0)) {
-                    try { session_data_delete(['sid' => $id]); } catch (\Throwable $e) {}
+                    try { \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(['sid' => $id]); } catch (\Throwable $e) {}
                 }
             }
             $g_session = $arr;
@@ -206,7 +234,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             $parsedNew = $rawNew !== '' ? \App\Service\Account\SessionService::parseSessionData($rawNew) : array();
             \App\Service\Account\SessionService::stripTransientAnonKeys($parsedNew);
             unset($parsedNew['uid']);
-            $redis = _sess_redis();
+            $redis = \App\Service\Account\SessionService::redis();
             $parsedCur = array();
             if ($redis && \App\Service\Account\SessionService::$loadedFrom === 'redis') {
                 try {
@@ -283,14 +311,14 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
         if (!is_string($id) || $id === '' || strlen($id) > 128 || !preg_match('#^[A-Za-z0-9,-]+$#', $id)) {
             return false;
         }
-        $redis = _sess_redis();
+        $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
             try {
                 if ($redis->exists('sess_' . $id)) return true;
             } catch (\Throwable $e) {}
         }
         try {
-            $arr = session_read($id);
+            $arr = \App\Repository\RepositoryFactory::table('session', 'sid')->findOne(array('sid' => $id));
             if (is_array($arr) && !empty($arr)) return true;
         } catch (\Throwable $e) {}
         return false;
@@ -329,7 +357,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
      */
     private function delRedis(string $id): void
     {
-        $redis = _sess_redis();
+        $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
             try { $redis->del('sess_' . $id); } catch (\Throwable $e) {}
         }
@@ -342,7 +370,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
      */
     private function delMySQL(string $id): void
     {
-        try { session_delete(['sid' => $id]); } catch (\Throwable $e) {}
-        try { session_data_delete(['sid' => $id]); } catch (\Throwable $e) {}
+        try { \App\Repository\RepositoryFactory::table('session', 'sid')->delete(['sid' => $id]); } catch (\Throwable $e) {}
+        try { \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(['sid' => $id]); } catch (\Throwable $e) {}
     }
 }

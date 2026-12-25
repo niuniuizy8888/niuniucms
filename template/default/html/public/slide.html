@@ -1,5 +1,8 @@
 {block:sticky_index_video n="6"}
 {if:!empty($sticky_list) || !empty($data)}
+<!-- 轮播库只在实际输出轮播的页面加载（首页、带轮播的分类页），其他页面省掉约 160KB；body 内的 defer 脚本仍先于 common.js 的 $(function) 执行 -->
+<link rel="stylesheet" type="text/css" href="{$path_tpl}css/swiper.css"/>
+<script type="text/javascript" src="{$path_tpl}js/swiper.js" defer></script>
 <div class="bannerSwiper" style="position: relative; width: 100%; overflow: hidden; cursor: pointer;">
     <div class="swiper-wrapper">
         {if:!empty($sticky_list)}{loop:$sticky_list $v $k}

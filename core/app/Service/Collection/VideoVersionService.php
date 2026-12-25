@@ -95,7 +95,7 @@ class VideoVersionService
         return $state;
     }
 
-    /** 命名电影入口与编号/日期剧集分开处理，后者返回 null，沿用原覆盖/合并设置。 */
+    /** 命名电影入口与编号/日期剧集、无集名地址分开处理，后两者返回 null，沿用原覆盖/合并设置。 */
     private static function parse(string $value): ?array
     {
         $entries = $labels = $addresses = array();
@@ -104,7 +104,11 @@ class VideoVersionService
             $parts = explode('$', $entry, 2);
             $label = trim($parts[0]);
             if ($label === '' || preg_match('/第\s*[0-9零〇一二三四五六七八九十百千两]+\s*[集话期]|(?:episode|ep)\s*\d|\d+\s*[集话期]|^s\d+\s*e\d+|^\d+(?:\s*[-_.\/]\s*\d+)*(?:\s*[上下中])?$/iu', $label)) return null;
-            if (count($parts) !== 2 || trim($parts[1]) === '') continue;
+            // 没写集名的整条地址（无 `$`）无法按名称归属；返回 null 沿用普通覆盖/合并，不能丢弃后把线路写空。
+            if (count($parts) !== 2) return null;
+            // 「集名」本身是网址：这是一条没写集名、地址里恰好带 `$` 的裸地址，同样按普通覆盖/合并处理
+            if (preg_match('#^(?:https?:)?//#i', $label)) return null;
+            if (trim($parts[1]) === '') continue;
             $labels[mb_strtolower($label, 'UTF-8')][] = count($entries);
             $addresses[trim($parts[1])][] = count($entries);
             $entries[] = $entry;

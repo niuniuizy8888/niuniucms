@@ -19,6 +19,13 @@ trait SetManagePlayerTrait
     {
         self::verifyToken($uid, 'admin_set_player_add');
         $player_code = admin_param_text('player_code', '', 50);
+        $editing = admin_param_text('player_edit', '', 50);
+        if ('' !== $editing && $editing !== $player_code) {
+            return array('code' => 1, 'message' => '播放器代码不能修改；需要新代码时请添加播放器');
+        }
+        if ('' === $editing && isset(_SERVER('conf')['vodplayer'][$player_code])) {
+            return array('code' => 1, 'message' => '播放器代码「' . $player_code . '」已存在，请换一个代码，或在列表中编辑原播放器');
+        }
         $result = PlayerConfigService::add(
             $player_code,
             admin_param_text('player_name', '', 100),
@@ -68,7 +75,7 @@ trait SetManagePlayerTrait
         if (2 == $type) {
             $data = _POST('data');
             if (!is_array($data)) {
-                message(-1, lang('data_malformation'));
+                return array('code' => -1, 'message' => lang('data_malformation'));
             }
             $result = PlayerConfigService::sort($data);
             return array('code' => empty($result['success']) ? -1 : 0, 'message' => $result['msg']);

@@ -4,7 +4,8 @@
 // hook route_search_start.php
 
 $action = param(1);
-if ($action == 'hot') {
+// 仅 search-hot 本身是热词接口；search-hot-1、search-hot-xxx 是搜索「hot」「hot-xxx」的结果页
+if ($action == 'hot' && '' === (string)param(2, '') && '' === (string)param('keyword', '')) {
     $hot = \App\Service\Front\SearchService::hotPayload($conf);
     $payload = $hot['payload'];
     $ttl = $hot['ttl'];
@@ -37,6 +38,10 @@ if ($action == 'hot') {
 }
 
 if ($conf['search_on']!=1) {
+    if ($json) {
+        http_response_code(403);
+        message(-1, '暂不支持搜索');
+    }
     $keyword = \App\Service\Front\SearchService::resolveKeyword();
     \App\Service\Front\SeoService::apply($conf['seo']['searchs'], [
     'name' => $keyword.'搜索关闭',
@@ -59,6 +64,27 @@ if ($keyword) {
         $searchCacheKey = 'page_search_' . md5('kw:' . $keyword . '_p' . $searchPage . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0));
         if (page_cache_start($searchCacheKey)) exit;
         $search_cache_started = true;
+    }
+    // 未命中整页缓存的实时搜索施加单 IP（IPv6 按 /64）温和频控（30次/60s），防随机词全表 LIKE 扫库 DoS
+    $searchThrottleIp = function_exists('ip_rate_bucket') ? ip_rate_bucket() : ip();
+    if (class_exists('\App\Service\System\ThrottleService')
+        && !\App\Service\System\ThrottleService::check('front_search', $searchThrottleIp, 30, 60)) {
+        if (!empty($search_cache_started) && ob_get_level() > 0) {
+            ob_end_clean();
+            $search_cache_started = false;
+        }
+        http_response_code(429);
+        if ($json) {
+            message(-1, '搜索过于频繁，请稍后再试');
+        }
+        \App\Service\Front\SeoService::apply($conf['seo']['searchs'], [
+            'name' => $keyword,
+            'num' => 0,
+            'sitename' => $conf['sitename'],
+        ]);
+        $msg = '搜索过于频繁，请稍后再试';
+        include _file(view_load('message'));
+        exit;
     }
 }
 $data = \App\Service\Front\SearchService::build($keyword, $conf, \App\Service\Front\SearchService::resolvePage());

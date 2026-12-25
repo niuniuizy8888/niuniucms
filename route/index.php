@@ -8,8 +8,19 @@ if (page_cache_start($cacheKey)) return;
 
 $page = param(1, 1);
 // 发布前检查修复（C-3）：深分页钳制（route/list.php 同款）
-$page = min(max(1, intval($page)), max(1, intval($conf['listsize'] ?? 50)));
+$page = max(1, intval($page));
+// 超过上限的页码直接 404（不查库）：钳到末页会让无数个页码都返回同一页内容
+if ($page > max(1, intval($conf['listsize'] ?? 50))) {
+    http_response_code(404);
+    include _include(APP_PATH . '404.html');
+    return;
+}
 extract(\App\Service\Front\IndexService::build($catelist, intval($cid_count), $conf, intval($page), $route));
+if (!$found) {
+    http_response_code(404);
+    include _include(APP_PATH . '404.html');
+    return;
+}
 $_SESSION['cid'] = $cid;
 $indexCanonRel = intval($page) > 1 ? str_replace('{page}', (string)intval($page), (string)$page_url) : '/';
 \App\Service\Front\SeoService::apply($conf['seo']['index'], [
@@ -26,7 +37,7 @@ if ($json) {
     $api_json['page_url'] = $page_url;
     $api_json['linklist'] = $linklist;
     $api_json['videolist'] = $videolist;
-    $api_json['adlist'] = array();
+    $api_json['adlist'] = $adlist;
     $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
 } else {
     include _file(view_load('index'));

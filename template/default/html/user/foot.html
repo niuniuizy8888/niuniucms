@@ -10,12 +10,17 @@
     <script src="/static/js/perfect-scrollbar.js"></script> 
     <script src="/static/js/admin-layout.js"></script>
     <script src="/static/js/app.js"></script> 
+    <div id="nn-user-foot-cfg" data-cid="{h:$cid}" data-rewrite="{h:$conf.url_rewrite_on}" data-path="{h:$conf.path}" hidden></div>
     <script>
-        var debug = DEBUG =0;
-        var cid = {$cid};
-        var url_rewrite_on = {$conf['url_rewrite_on']};
-        var url_access = true;
-        var url_path = '{$conf['path']}'; 
+        (function () {
+            var el = document.getElementById('nn-user-foot-cfg');
+            var ds = el ? el.dataset : {};
+            window.debug = window.DEBUG = 0;
+            window.cid = parseInt(ds.cid || '0', 10) || 0;
+            window.url_rewrite_on = parseInt(ds.rewrite || '0', 10) || 0;
+            window.url_access = false;
+            window.url_path = ds.path || '/';
+        })();
     </script> 
 
 <!--{hook user_foot_end.php}-->

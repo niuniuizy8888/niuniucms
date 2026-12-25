@@ -35,11 +35,7 @@ class QueryBuilder
 
     private const OPERATORS = ['=', '>', '<', '>=', '<=', '!=', '<>', 'LIKE', 'NOT LIKE', 'NOT IN'];
 
-    /**
-     * 标识符引用（任务 3 方言层）：mysql=反引号（含转义）；pgsql/sqlite=双引号。
-     * mysql 输出与历史内联反引号逐字节一致（方言回归的金样基线）。
-     */
-    /** @var array 测试钩子：表主键覆盖（键 type:table；供离线/方言测试注入，生产恒走 db->primaryKeys 内省） */
+/** @var array 测试钩子：表主键覆盖（键 type:table；供离线/方言测试注入，生产恒走 db->primaryKeys 内省） */
     public static $pkOverride = array();
 
     /**
@@ -109,8 +105,8 @@ class QueryBuilder
      */
     private function qiColumn(string $col): string
     {
-        if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $col)) return $this->qi($col);
-        if (preg_match('#^([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)$#', $col, $m)) {
+        if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $col)) return $this->qi($col);
+        if (preg_match('#^([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)$#D', $col, $m)) {
             return $this->qi($m[1]) . '.' . $this->qi($m[2]);
         }
         return $col;
@@ -154,7 +150,7 @@ class QueryBuilder
     public function where(string $column, $operator, $value = null)
     {
         // 列名白名单（防 SQL 注入，与 orderBy/having 口径一致）
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid where column: " . $column);
         }
         if (func_num_args() === 2) {
@@ -192,8 +188,10 @@ class QueryBuilder
             $this->wheres[] = [$column, 'IS NULL', null, 'RAW' => $this->qi($column) . ' IS NULL'];
             return $this;
         }
-        $op = in_array($opUpper, self::OPERATORS, true) ? $opUpper : '=';
-        $this->wheres[] = [$column, $op, $value];
+        if (!in_array($opUpper, self::OPERATORS, true)) {
+            throw new \InvalidArgumentException("Invalid where operator: " . $opUpper);
+        }
+        $this->wheres[] = [$column, $opUpper, $value];
         return $this;
     }
 
@@ -209,7 +207,7 @@ class QueryBuilder
     public function whereIn(string $column, array $values)
     {
         // 列名白名单（RAW 模板直拼反引号，必须校验）
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid whereIn column: " . $column);
         }
         if (empty($values)) {
@@ -224,11 +222,14 @@ class QueryBuilder
     /**
      * 批量应用 db_find 风格条件数组（兼容 db_cond_to_sqladd 语义）：
      * 等值 / NULL / IN 数组 / 关联操作符数组（如 array('>' => 100, 'LIKE' => 'x')）
+     * @throws \InvalidArgumentException 列名非法：悄悄丢掉一个条件会让查询、更新或删除的范围变宽
      */
     public function applyCond(array $cond): self
     {
         foreach ($cond as $k => $v) {
-            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $k)) continue;
+            if (!is_string($k) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $k)) {
+                throw new \InvalidArgumentException('Invalid condition column: ' . $k);
+            }
             if (!is_array($v)) {
                 if ($v === null) {
                     $this->wheres[] = [$k, 'IS NULL', null, 'RAW' => $this->qi($k) . ' IS NULL'];
@@ -279,7 +280,7 @@ class QueryBuilder
     public function applyOrderBy(array $orderby): self
     {
         foreach ($orderby as $k => $v) {
-            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $k)) continue;
+            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $k)) continue;
             $this->orderBy($k, (1 == $v) ? 'ASC' : 'DESC');
         }
         return $this;
@@ -344,7 +345,7 @@ class QueryBuilder
      */
     public function bulkUpdate(string $condKey, array $updates): int
     {
-        if (empty($updates) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $condKey)) return 0;
+        if (empty($updates) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $condKey)) return 0;
         // 主键归一（复核修正）：只接受纯数字键；非数字键整条跳过（含其字段值），避免 intval 后撞 id=0
         $cleanUpdates = array();
         foreach ($updates as $_k => $_v) {
@@ -369,7 +370,7 @@ class QueryBuilder
                     $isDelta = ($op == '+' || $op == '-');
                     $real = $isDelta ? substr($field, 0, -1) : $field;
                     // 先剥离 +/- 后缀再做列名校验（原 db_big_update 语义）
-                    if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $real)) continue;
+                    if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $real)) continue;
                     if ($isDelta) {
                         if (is_int($val) || is_float($val)) {
                             $bindVal = $val;
@@ -425,7 +426,7 @@ class QueryBuilder
     public function join(string $table, string $first, string $operator, string $second, string $type = 'INNER')
     {
         // 表名/列名白名单（全部直拼反引号，必须校验）
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $table) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $first) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $second)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $table) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $first) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $second)) {
             throw new \InvalidArgumentException("Invalid join table/column");
         }
         $op = strtoupper($operator);
@@ -440,11 +441,7 @@ class QueryBuilder
         return $this;
     }
 
-    /**
-     * join() 的 LEFT 连接快捷方式（其余参数语义/校验同 join）。
-     * @return $this 链式
-     */
-    /**
+/**
      * 追加 ORDER BY 段（多段按调用顺序叠加）。列名走标识符白名单，**fail-fast 抛异常**（§二.3
      * 标识符不入库只入 ORDER BY 直拼位，故与 applyOrderBy 同口径校验）；方向仅认 DESC，
      * 其余（含非法值）一律归 ASC，不做注入风险。
@@ -456,7 +453,7 @@ class QueryBuilder
     public function orderBy(string $column, string $direction = 'ASC')
     {
         // 列名白名单（与 applyOrderBy 单段口径一致）：防任意标识符拼入 ORDER BY
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid orderBy column: $column");
         }
         $this->orderBy[] = $this->qi($column) . " " . (strtoupper($direction) === 'DESC' ? 'DESC' : 'ASC');
@@ -475,7 +472,7 @@ class QueryBuilder
     public function groupBy(string ...$columns)
     {
         foreach ($columns as $col) {
-            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_.]*$#', $col)) {
+            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_.]*$#D', $col)) {
                 throw new \InvalidArgumentException("Invalid groupBy column: $col");
             }
         }
@@ -494,10 +491,14 @@ class QueryBuilder
      */
     public function having(string $column, string $operator, $value)
     {
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid having column: $column");
         }
-        $op = in_array(strtoupper($operator), self::OPERATORS, true) ? strtoupper($operator) : '=';
+        $havingOps = array('=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE');
+        $op = strtoupper(trim($operator));
+        if (!in_array($op, $havingOps, true)) {
+            throw new \InvalidArgumentException("Invalid having operator: $operator");
+        }
         $this->having = [$column, $op, $value];
         return $this;
     }
@@ -548,11 +549,28 @@ class QueryBuilder
             $this->params[] = $this->having[2];
         }
         if ($this->orderBy) $sql .= ' ORDER BY ' . implode(',', $this->orderBy);
-        if ($this->limit !== null) $sql .= ' LIMIT ' . max(0, (int)$this->limit);
-        if ($this->offset !== null && (int)$this->offset > 0) $sql .= ' OFFSET ' . max(0, (int)$this->offset);
+        if ($this->limit !== null && (int)$this->limit > 0) {
+            $sql .= ' LIMIT ' . (int)$this->limit;
+            if ($this->offset !== null && (int)$this->offset > 0) {
+                $sql .= ' OFFSET ' . (int)$this->offset;
+            }
+        } elseif ($this->offset !== null && (int)$this->offset > 0) {
+            if ($this->type === 'pgsql' || $this->type === 'postgres') {
+                $sql .= ' OFFSET ' . (int)$this->offset;
+            } elseif ($this->type === 'sqlite') {
+                $sql .= ' LIMIT -1 OFFSET ' . (int)$this->offset;
+            } else {
+                $sql .= ' LIMIT 18446744073709551615 OFFSET ' . (int)$this->offset;
+            }
+        }
         // 悲观行锁（R04 配套）：仅 mysql/pgsql 生成；sqlite 无此语法，忽略以免非法 SQL
         if ($this->forUpdate && 'sqlite' !== $this->type) $sql .= ' FOR UPDATE';
         return $sql;
+    }
+
+    public function getParams(): array
+    {
+        return $this->params;
     }
 
     /**
@@ -586,7 +604,7 @@ class QueryBuilder
     {
         $out = array();
         foreach ($data as $k => $v) {
-            if (!is_string($k) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $k)) continue;
+            if (!is_string($k) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $k)) continue;
             $out[$k] = $v;
         }
         return $out;
@@ -694,7 +712,7 @@ class QueryBuilder
         foreach ($data as $col => $val) {
             // 列名白名单：普通标识符（含 + - 自增后缀），防任意标识符拼入 SET
             $real = (is_string($col) && (substr($col, -1) === '+' || substr($col, -1) === '-')) ? substr($col, 0, -1) : $col;
-            if (!is_string($real) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $real)) {
+            if (!is_string($real) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $real)) {
                 throw new \InvalidArgumentException("Invalid update column: " . (is_string($real) ? $real : gettype($real)));
             }
             if (is_string($col) && (substr($col, -1) === '+' || substr($col, -1) === '-')) {
@@ -739,7 +757,7 @@ class QueryBuilder
      */
     public function maxId(string $column): int
     {
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid maxId column: $column");
         }
         $cols = $this->columns;
@@ -757,7 +775,7 @@ class QueryBuilder
      */
     public function sum(string $column): int
     {
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $column)) {
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
             throw new \InvalidArgumentException("Invalid sum column: $column");
         }
         $cols = $this->columns;
@@ -842,6 +860,10 @@ class QueryBuilder
         $db = $_SERVER['db'] ?? null;
         if (!$db) return false;
         if (!method_exists($db, 'beginTransaction')) return false;
+        // 嵌套在已有外层事务内调用时，不得重试（内层 rollBack 会将外层置为 txRollbackPending，只能在最外层重试）
+        if (method_exists($db, 'inTransaction') && $db->inTransaction()) {
+            $retries = 0;
+        }
 
         $hasStrictToggle = method_exists($db, 'setStrictTxException');
         $prevStrict = ($hasStrictToggle && method_exists($db, 'isStrictTxException')) ? (bool)$db->isStrictTxException() : false;

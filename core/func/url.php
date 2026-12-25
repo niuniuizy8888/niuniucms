@@ -54,20 +54,30 @@ function xn_urldecode($s)
  */
 function http_host_allowed($host = null, $domain = null, $conf = null)
 {
+    return http_host_match($host, $domain, $conf) !== '';
+}
+
+/**
+ * Host 命中白名单的方式（参数同 http_host_allowed）。
+ * @return string ''=拒绝；'open'=未开严格模式；'exact'=已登记；'www'=www/裸域配对；'cookie'=cookie_domain 子域；
+ *                'site'=站群主域名下未单独登记的子域（'cookie' 与 'site' 的主机名不可枚举，整页缓存不得收录，见 page_cache_host_cacheable）
+ */
+function http_host_match($host = null, $domain = null, $conf = null): string
+{
     if ($host === null) {
         $host = (string)(_SERVER('HTTP_HOST') ?? ($_SERVER['HTTP_HOST'] ?? ''));
     }
     $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', (string)$host);
-    if ($host === '') return false;
-    // 去端口比白名单
+    if ($host === '') return '';
+    // 去端口比白名单（兼容 [IPv6]:port、裸 IPv6 如 ::1 与 host:port）
     $name = $host;
-    if (preg_match('/^\[(.+)\](?::\d+)?$/', $name, $m)) {
+    if (preg_match('/^\[([^\]]+)\](?::\d+)?$/', $name, $m)) {
         $name = $m[1];
-    } else {
-        $name = preg_replace('/:\d+$/', '', $name);
+    } elseif (substr_count($name, ':') === 1 && preg_match('/^([^:]+):\d+$/', $name, $m)) {
+        $name = $m[1];
     }
     $name = strtolower(rtrim((string)$name, '.'));
-    if ($name === '') return false;
+    if ($name === '') return '';
 
     if (!is_array($conf)) {
         $conf = function_exists('_SERVER') ? _SERVER('conf') : null;
@@ -77,27 +87,45 @@ function http_host_allowed($host = null, $domain = null, $conf = null)
         $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
     }
 
-    $allow = array();
+    $stripHost = static function (string $h): string {
+        $h = trim($h);
+        if (preg_match('/^\[([^\]]+)\](?::\d+)?$/', $h, $hm)) {
+            $h = $hm[1];
+        } elseif (substr_count($h, ':') === 1 && preg_match('/^([^:]+):\d+$/', $h, $hm)) {
+            $h = $hm[1];
+        }
+        return strtolower(rtrim($h, '.'));
+    };
+
+    $exactAllow = array();
     if (!empty($conf['allowed_hosts'])) {
         $raw = $conf['allowed_hosts'];
         $parts = is_array($raw) ? $raw : preg_split('/[\s,]+/', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
         foreach ($parts as $p) {
-            $p = strtolower(rtrim(preg_replace('/:\d+$/', '', trim((string)$p)), '.'));
-            if ($p !== '') $allow[$p] = true;
+            $p = $stripHost((string)$p);
+            if ($p !== '') $exactAllow[$p] = true;
         }
     }
     if (!empty($conf['site_host'])) {
-        $p = strtolower(rtrim(preg_replace('/:\d+$/', '', trim((string)$conf['site_host'])), '.'));
-        if ($p !== '') $allow[$p] = true;
+        $p = $stripHost((string)$conf['site_host']);
+        if ($p !== '') $exactAllow[$p] = true;
     }
+    $cookieDomain = '';
     if (!empty($conf['cookie_domain'])) {
-        $p = strtolower(ltrim(trim((string)$conf['cookie_domain']), '.'));
-        if ($p !== '') $allow[$p] = true;
+        $cd = strtolower(ltrim(rtrim(trim((string)$conf['cookie_domain']), '.'), '.'));
+        if ($cd !== '') {
+            $exactAllow[$cd] = true;
+            // 仅真正的多段域名允许作为 cookie_domain 子域匹配，禁止 IP 或单段主机通配
+            if (filter_var($cd, FILTER_VALIDATE_IP) === false && str_contains($cd, '.')) {
+                $cookieDomain = $cd;
+            }
+        }
     }
+    $siteKeys = array();
     if (!empty($domain['site']) && is_array($domain['site'])) {
         foreach (array_keys($domain['site']) as $k) {
-            $p = strtolower(rtrim(preg_replace('/:\d+$/', '', trim((string)$k)), '.'));
-            if ($p !== '') $allow[$p] = true;
+            $p = $stripHost((string)$k);
+            if ($p !== '') $exactAllow[$p] = $siteKeys[$p] = true;
         }
     }
     // 严格模式：仅 site_host / allowed_hosts 显式配置时硬拒。domain.php 站群键单独存在不得锁死主站。
@@ -111,14 +139,20 @@ function http_host_allowed($host = null, $domain = null, $conf = null)
             $strict = trim((string)$conf['allowed_hosts']) !== '';
         }
     }
-    if (!$strict) return true;
-    if (!$allow) return true;
-    if (isset($allow[$name])) return true;
-    // cookie_domain 形态：请求为子域时也放行（与 Cookie 作用域一致）
-    foreach (array_keys($allow) as $a) {
-        if ($a !== '' && (str_ends_with($name, '.' . $a) || $name === $a)) return true;
+    if (!$strict) return 'open';
+    if (!$exactAllow) return 'open';
+    if (isset($exactAllow[$name])) return 'exact';
+    // www 与裸域视为同一站点：登记任一个即放行另一个（仅此一对，不放宽到其他子域；IP 与单段主机不适用）
+    $bare = str_starts_with($name, 'www.') ? substr($name, 4) : $name;
+    if (str_contains($bare, '.') && filter_var($bare, FILTER_VALIDATE_IP) === false
+        && isset($exactAllow[$name === $bare ? 'www.' . $bare : $bare])) {
+        return 'www';
     }
-    return false;
+    // 子域通配仅两种：显式配置的 cookie_domain；以主域名登记的站群站点（与 site_group_key() 的回退口径一致）。
+    // site_host / allowed_hosts 以及 m.a.com 这类子域形态的站群键都不泛化。
+    if ($cookieDomain !== '' && str_ends_with($name, '.' . $cookieDomain)) return 'cookie';
+    if ($siteKeys && function_exists('get_domain') && isset($siteKeys[get_domain($name)])) return 'site';
+    return '';
 }
 
 /**
@@ -152,7 +186,8 @@ function http_is_https($conf = null, bool $honorForceHttps = true): bool
     $remote = trim((string)_SERVER('REMOTE_ADDR'));
     $trustedProxy = ($remote === '127.0.0.1' || $remote === '::1');
     $autoCf = !array_key_exists('cdn_auto_cloudflare', $conf) || !empty($conf['cdn_auto_cloudflare']);
-    if (!$trustedProxy && $autoCf && function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare($remote)) {
+    $isCloudflare = $autoCf && function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare($remote);
+    if (!$trustedProxy && $isCloudflare) {
         $trustedProxy = true;
     }
     if (!$trustedProxy && !empty($conf['cdn_on'])) {
@@ -167,17 +202,31 @@ function http_is_https($conf = null, bool $honorForceHttps = true): bool
     if ($trustedProxy) {
         $proto = strtolower(trim((string)_SERVER('HTTP_X_FORWARDED_PROTO')));
         if (str_contains($proto, ',')) {
-            $proto = trim(explode(',', $proto)[0]);
+            // 取最右端（离源站最近的受信反代追加值），避免客户端伪造最左项
+            $parts = array_values(array_filter(array_map('trim', explode(',', $proto))));
+            $proto = $parts ? end($parts) : '';
         }
         if ('https' === $proto) {
             return true;
         }
-        $cfVisitor = (string)_SERVER('HTTP_CF_VISITOR');
-        if ($cfVisitor !== '' && preg_match('/"scheme"\s*:\s*"https"/i', $cfVisitor)) {
-            return true;
+        // 仅真实 Cloudflare 回源或显式启用 CDN 时才采信 CF-Visitor，防本机反代透传伪造头
+        if ($isCloudflare || !empty($conf['cdn_on'])) {
+            $cfVisitor = (string)_SERVER('HTTP_CF_VISITOR');
+            if ($cfVisitor !== '' && preg_match('/"scheme"\s*:\s*"https"/i', $cfVisitor)) {
+                return true;
+            }
         }
     }
     return false;
+}
+
+function http_is_native_https(): bool
+{
+    if (443 === intval(_SERVER('SERVER_PORT'))) {
+        return true;
+    }
+    $https = strtolower(trim((string)_SERVER('HTTPS', 'off')));
+    return $https !== '' && $https !== 'off' && $https !== '0';
 }
 
 function http_url_path()
@@ -193,7 +242,48 @@ function http_url_path()
         if ('' === $fallback) $fallback = (string)_SERVER('SERVER_NAME');
         $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $fallback);
     }
+    // 规范化 Host（去除尾点，仅保留与 SERVER_PORT 或显式配置一致的非默认端口，阻断 Host: example.com:1337 反射/页缓存投毒）
+    $hostPort = 0;
+    $isBracketV6 = false;
+    if (preg_match('/^\[([^\]]+)\](?::(\d+))?$/', (string)$host, $hm)) {
+        $host = $hm[1];
+        $hostPort = isset($hm[2]) ? (int)$hm[2] : 0;
+        $isBracketV6 = true;
+    } elseif (substr_count((string)$host, ':') === 1 && preg_match('/^([^:]+):(\d+)$/', (string)$host, $hm)) {
+        $host = $hm[1];
+        $hostPort = (int)$hm[2];
+    }
+    $host = rtrim((string)$host, '.');
     if ('' === $host) $host = 'localhost';
+    $http = http_is_https(is_array($conf) ? $conf : array()) ? 'https' : 'http';
+    $defaultPort = ($http === 'https') ? 443 : 80;
+    if ($hostPort > 0 && $hostPort <= 65535 && $hostPort !== $defaultPort) {
+        $srvPort = (int)($_SERVER['SERVER_PORT'] ?? 0);
+        $explicitHostPort = false;
+        $normFull = strtolower(($isBracketV6 ? '[' . $host . ']' : $host) . ':' . $hostPort);
+        if (is_array($conf)) {
+            $cfgHosts = array();
+            if (!empty($conf['site_host'])) $cfgHosts[] = (string)$conf['site_host'];
+            if (!empty($conf['allowed_hosts'])) {
+                $rawAh = $conf['allowed_hosts'];
+                $cfgHosts = array_merge($cfgHosts, is_array($rawAh) ? $rawAh : preg_split('/[\s,]+/', (string)$rawAh, -1, PREG_SPLIT_NO_EMPTY));
+            }
+            foreach ($cfgHosts as $ch) {
+                if (strtolower(trim((string)$ch)) === $normFull) {
+                    $explicitHostPort = true;
+                    break;
+                }
+            }
+        }
+        $allowSrvPort = !($http === 'https' && !http_is_native_https());
+        if ($explicitHostPort || ($allowSrvPort && $srvPort > 0 && $hostPort === $srvPort)) {
+            $host = ($isBracketV6 ? '[' . $host . ']' : $host) . ':' . $hostPort;
+        } elseif ($isBracketV6) {
+            $host = '[' . $host . ']';
+        }
+    } elseif ($isBracketV6) {
+        $host = '[' . $host . ']';
+    }
     $script = (string)($_SERVER['SCRIPT_NAME'] ?? '/index.php');
     $script = preg_replace('#[^A-Za-z0-9._/\-]#', '', $script);
     $script = preg_replace('#/+#', '/', (string)$script);
@@ -202,7 +292,6 @@ function http_url_path()
     $path = ($len === FALSE || $len === 0) ? '' : substr($script, 0, $len);
     !isset($conf['url_rewrite_on']) and $conf['url_rewrite_on'] = 0;
     $conf['url_rewrite_on'] < 2 and $path = $path . '/';
-    $http = http_is_https(is_array($conf) ? $conf : array()) ? 'https' : 'http';
     return "$http://$host$path";
 }
 
@@ -227,7 +316,10 @@ function xn_url_parse($request_url, $conf = array(), $access = '')
     if ('access' == $access || !$access) {
         !isset($conf['url_rewrite_on']) and $conf['url_rewrite_on'] = 0;
         if ($conf['url_rewrite_on'] < 2) {
-            0 == $conf['url_rewrite_on'] and $request_url = str_replace('/?', '/', $request_url);
+            // `/?list-1.html` 是路由；`/?utm_source=x`、`/?0=danmu` 是普通查询参数，不能当成路由名（否则首页 404）
+            if (0 == $conf['url_rewrite_on'] && !preg_match('#^[^?]*/\?[^-&?=/]+=#', $request_url)) {
+                $request_url = str_replace('/?', '/', $request_url);
+            }
             $arr = parse_url($request_url);
             $q = array_value($arr, 'path');
             substr_count($q, '/') > 2 && FALSE === stripos($q, '/install') and http_location('/');
@@ -268,6 +360,23 @@ function xn_url_parse($request_url, $conf = array(), $access = '')
         } else {
             $r = xn_url_parse_path_format($_SERVER['REQUEST_URI']);
         }
+        // 兼容插件无等号裸查询路由在伪静态 1/2/3 档位下的解析
+        if (empty($r[0])) {
+            $rawQ = (string)parse_url((string)$request_url, PHP_URL_QUERY);
+            if ($rawQ === '' && !empty($_SERVER['REQUEST_URI'])) {
+                $rawQ = (string)parse_url((string)$_SERVER['REQUEST_URI'], PHP_URL_QUERY);
+            }
+            if ($rawQ !== '' && !str_contains($rawQ, '=') && !str_contains($rawQ, '&')) {
+                $cleanQ = preg_replace('/\.html$/i', '', $rawQ);
+                if (is_string($cleanQ) && preg_match('/^[a-zA-Z][a-zA-Z0-9_-]*$/', $cleanQ)) {
+                    $segs = explode('-', $cleanQ);
+                    unset($r[$rawQ]);
+                    foreach ($segs as $si => $sv) {
+                        $r[$si] = $sv;
+                    }
+                }
+            }
+        }
         isset($r[0]) && ('admin' == $r[0] || 'index.php' == $r[0]) and $r[0] = 'index';
     }
     return $r;
@@ -290,9 +399,28 @@ function xn_url_parse_path_format($s)
     $get = explode('/', $url);
     if (!empty($request_url[1])) {
         parse_str($request_url[1], $arr2);
-        $get = array_merge($get, $arr2);
+        $get = xn_request_merge($get, $arr2);
     }
     return $get;
+}
+
+/**
+ * 合并请求参数：后面的同名具名参数覆盖前面的；数字键是路由位置参数（param(0..63)），
+ * 保持原编号且先到先得。不能用 array_merge——它会把 `?100=3` 重新编号成下一个位置参数。
+ */
+function xn_request_merge(array ...$sources): array
+{
+    $out = array();
+    foreach ($sources as $source) {
+        foreach ($source as $k => $v) {
+            if (!is_int($k)) {
+                $out[$k] = $v;
+            } elseif ($k >= 0 && $k < 64 && (!isset($out[$k]) || '' === $out[$k])) {
+                $out[$k] = $v;
+            }
+        }
+    }
+    return $out;
 }
 
 /**
@@ -446,15 +574,21 @@ function player_parse_kind($url)
 function player_parse_build($parse, $vid, $sid, $nid, $play_url)
 {
     $parse = (string) $parse;
+    $isSameOrigin = ('' !== $parse && '/' === $parse[0] && 0 !== strpos($parse, '//'));
     $r = str_replace(
         array('{vid}', '{sid}', '{nid}'),
         array(intval($vid), intval($sid), intval($nid)),
         $parse
     );
     if (str_contains($r, '{url}')) {
-        return str_replace('{url}', (string) $play_url, $r);
+        $r = str_replace('{url}', (string) $play_url, $r);
+    } else {
+        $r = $r . $play_url;
     }
-    return $r . $play_url;
+    if ($isSameOrigin && preg_match('#^[/\\\\]{2}#', $r)) {
+        return '';
+    }
+    return $r;
 }
 
 // return http://domain.com OR https://domain.com

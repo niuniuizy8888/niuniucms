@@ -1,13 +1,19 @@
 # 牛牛CMS 安全审查第 2 轮：模板目录防护（Apache 2.2 / 2.4 通用；Nginx 不读本文件，见 .skills/deploy/nginx.conf.example）
 # 1) 模板目录（含商店安装的主题）下禁止直接执行脚本；
 # 2) 模板源 template/<主题>/html/ 只经服务端编译使用，禁止 URL 直访（css/js/images 等静态资源不受影响）。
-<FilesMatch "(?i)\.(php\d*|phtml|phar|pht|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml)(\.|$)">
+<FilesMatch "(?i)(^conf\.json$|\.(php\d*|phtml|phar|pht|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml|html?|xhtml|xml)(\.|$))">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
     <IfModule !mod_authz_core.c>
         Order allow,deny
         Deny from all
+    </IfModule>
+</FilesMatch>
+<FilesMatch "(?i)\.svgz?$">
+    <IfModule mod_headers.c>
+        Header always set Content-Security-Policy "default-src 'none'; sandbox"
+        Header always set X-Content-Type-Options "nosniff"
     </IfModule>
 </FilesMatch>
 

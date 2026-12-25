@@ -50,7 +50,7 @@ trait VideoQueryTrait
             $col[] = 'play_url';
         }
 
-        $videolist = \App\Repository\RepositoryFactory::vod()->find(array('cid' => $cids), array('vid' => 1), $page, $pagesize, 'vid', $col);
+        $videolist = \App\Repository\RepositoryFactory::vod()->find(array('cid' => $cids, 'status' => ContentVisibilityService::videoStatuses()), array('vid' => 1), $page, $pagesize, 'vid', $col);
         if (empty($videolist)) return array();
 
         global $catelist;
@@ -77,7 +77,7 @@ trait VideoQueryTrait
     public static function sitemapCount(): int
     {
         $cids = SitemapVisibilityService::categoryIds();
-        return $cids ? \App\Repository\RepositoryFactory::vod()->count(array('cid' => $cids)) : 0;
+        return $cids ? \App\Repository\RepositoryFactory::vod()->count(array('cid' => $cids, 'status' => ContentVisibilityService::videoStatuses())) : 0;
     }
 
     // ---- sitemapRows 装配 helper（与 format()/playData 同源搬出；修复） ----
@@ -166,31 +166,6 @@ trait VideoQueryTrait
     }
 
     /**
-     * 按条件分页查视频并逐行 format() 装配展示字段：ORDER BY vid DESC（C-4 修复——无排序的 LIMIT
-     * 分页行集随执行计划漂移，相邻页会重复/漏行），PHP 侧再按 vid 倒序稳定化。
-     * @param array    $cond     查询条件（签名已声明）
-     * @param int      $page     页码（签名已声明）
-     * @param int|null $pagesize 每页条数；NULL/0 回落 conf['pagesize']（默认 20）
-     * @return array 以 vid 为键、format() 后的视频列表；无结果为空数组
-     */
-    public static function findByType(array $cond = array(), int $page = 1, ?int $pagesize = NULL)
-    {
-        $conf = _SERVER('conf');
-        $pagesize = $pagesize ?: intval($conf['pagesize'] ?? 20);
-        // 发布前检查修复（C-4）：补 ORDER BY vid DESC——无排序的 LIMIT 分页行集由执行计划决定，
-        // 统计/索引漂移后相邻两页可重复或漏行（与下方 arrlist_multisort 语义一致）
-        $videolist = \App\Repository\RepositoryFactory::vod()->find($cond, array('vid' => -1), $page, $pagesize, 'vid', self::findColsLight());
-        if ($videolist) {
-            $videolist = arrlist_multisort($videolist, 'vid', FALSE);
-            foreach ($videolist as &$video) {
-                self::format($video, TRUE);
-            }
-            unset($video);
-        }
-        return $videolist;
-    }
-
-    /**
      * 按给定 vid 顺序批量取视频：intval 去零去重后经 video__find 一次回表（vid 为键），
      * 再严格按入参 $vidarr 顺序重排输出（库里不存在的 id 跳过），逐行补 i 序号并 format()。
      * @param array $vidarr 视频 ID 列表（可含非 int，内部 intval 归一；0 被滤除）
@@ -202,7 +177,7 @@ trait VideoQueryTrait
         $vidarr = array_values(array_unique(array_filter(array_map('intval', $vidarr))));
         if (empty($vidarr)) return array();
 
-        $videolist = video__find(array('vid' => $vidarr), array('vid' => 1), 1, count($vidarr), 'vid', self::queryFindCols($light));
+        $videolist = \App\Repository\RepositoryFactory::vod()->find(array('vid' => $vidarr), array('vid' => 1), 1, count($vidarr), 'vid', self::queryFindCols($light));
         if (!$videolist) return array();
 
         $items = array();
@@ -303,8 +278,8 @@ trait VideoQueryTrait
         // light 契约修复（审计）：listByCid 传入的 light 此前被丢弃，
         // 列表/block 热路径默认 light=TRUE 却始终装配 play_data
         $light = array_value($arr, 'light', FALSE);
-        $arrlist = self::find($vidarr, count($vidarr), TRUE, $light);
-        video_list_access_filter($arrlist, $gid);
+        $arrlist = self::find($vidarr, count($vidarr), TRUE, $light) ?: array(); // 影片已全部删除时 find() 返回 NULL
+        \App\Service\Content\VideoService::listAccessFilter($arrlist, $gid);
         $videolist = array();
         foreach ($arrlist as $_vid => &$_video) {
             isset($vidlist[$_video['vid']]) and $videolist[$_vid] = $_video;

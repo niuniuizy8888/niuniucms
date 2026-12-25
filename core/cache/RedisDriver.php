@@ -13,6 +13,8 @@ class RedisDriver implements CacheInterface
     private $prefix;
     /** @var bool 最近一次操作是否因连接不可用或命令异常失败（供 MultiLayerCache 触发熔断与锁降级） */
     private $lastOpFailed = false;
+    /** 非整数值序列化前缀：与原生十进制整数字面量严格区分，兼顾 INCRBY/DECRBY 与纯数字字符串无损往返 */
+    private const PAYLOAD_PREFIX = 'NNS1:';
 
     public function __construct(array $config = [])
     {
@@ -36,12 +38,21 @@ class RedisDriver implements CacheInterface
     /** @return Redis|null */
     private function conn()
     {
-        if ($this->connection && $this->ping()) return $this->connection;
+        if ($this->connection && $this->pingHeld()) return $this->connection;
         $this->connection = $this->pool !== null ? $this->pool->get() : null;
         if (!$this->connection) {
             $this->lastOpFailed = true;
         }
         return $this->connection;
+    }
+
+    private function pingHeld(): bool
+    {
+        try {
+            return $this->connection !== null && $this->connection->ping() !== false;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     /** @return void */
@@ -57,10 +68,28 @@ class RedisDriver implements CacheInterface
         }
     }
 
-    /** 安全反序列化：禁止类实例化并过滤损坏载荷，避免 warning 或误返回 false */
+    /** 整数以十进制原样存储（直接兼容 INCRBY/DECRBY），其余类型加前缀后序列化 */
+    private function packValue($value): string
+    {
+        if (is_int($value)) return (string)$value;
+        return self::PAYLOAD_PREFIX . serialize($value);
+    }
+
+    /** 安全反序列化：兼容十进制原生整数、NNS1 封包与升级前存量 serialize 载荷，禁止对象还原 */
     private function safeUnserialize($raw)
     {
+        if (is_int($raw)) return $raw;
         if (!is_string($raw) || $raw === '') return null;
+        if (strncmp($raw, self::PAYLOAD_PREFIX, 5) === 0) {
+            $body = substr($raw, 5);
+            $val = @unserialize($body, ['allowed_classes' => false]);
+            if ($val === false && $body !== 'b:0;') return null;
+            return $val;
+        }
+        if (preg_match('/^-?(?:0|[1-9]\d{0,18})\z/', $raw)) {
+            $iv = (int)$raw;
+            if ((string)$iv === $raw) return $iv;
+        }
         $val = @unserialize($raw, ['allowed_classes' => false]);
         if ($val === false && $raw !== 'b:0;') return null;
         return $val;
@@ -104,7 +133,7 @@ class RedisDriver implements CacheInterface
         $redis = $this->conn(); if (!$redis) return false;
         try {
             $k = $this->prefix . $key;
-            $v = serialize($value);
+            $v = $this->packValue($value);
             // TTL>0 → SETEX (有到期); TTL=0 → SET (永不过期)
             $ok = $ttl > 0 ? (bool)$redis->setex($k, $ttl, $v) : (bool)$redis->set($k, $v);
             if (!$ok) $this->lastOpFailed = true;
@@ -190,6 +219,7 @@ class RedisDriver implements CacheInterface
     {
         $this->lastOpFailed = false;
         if (empty($keys)) return [];
+        $keys = array_values($keys);
         $redis = $this->conn(); if (!$redis) return array_fill_keys($keys, null);
         try {
             $redis->clearLastError();
@@ -202,7 +232,8 @@ class RedisDriver implements CacheInterface
             }
             $result = [];
             foreach ($keys as $i => $k) {
-                $result[$k] = $vals[$i] === false ? null : $this->safeUnserialize($vals[$i]);
+                $raw = array_key_exists($i, $vals) ? $vals[$i] : false;
+                $result[$k] = $raw === false ? null : $this->safeUnserialize($raw);
             }
             return $result;
         } catch (\Throwable $e) {
@@ -226,7 +257,7 @@ class RedisDriver implements CacheInterface
             $pipe = $redis->multi(Redis::PIPELINE);
             foreach ($items as $k => $v) {
                 $kk = $this->prefix . $k;
-                $sv = serialize($v);
+                $sv = $this->packValue($v);
                 if ($ttl > 0) {
                     $pipe->setex($kk, $ttl, $sv);
                 } else {
@@ -269,28 +300,69 @@ class RedisDriver implements CacheInterface
     /** @return int|false */
     public function increment(string $key, int $step = 1)
     {
+        $this->lastOpFailed = false;
         $redis = $this->conn(); if (!$redis) return false;
-        try { return $redis->incrBy($this->prefix . $key, $step); } finally { $this->release(); }
+        try {
+            $redis->clearLastError();
+            $k = $this->prefix . $key;
+            try {
+                $res = $redis->incrBy($k, $step);
+            } catch (\Throwable $ie) {
+                $res = false;
+            }
+            if ($res !== false) {
+                return (int)$res;
+            }
+            $err = (string)$redis->getLastError();
+            $redis->clearLastError();
+            $raw = $redis->get($k);
+            if (is_string($raw) && preg_match('/^i:(-?\d+);\z/', $raw, $m)) {
+                $ttl = (int)$redis->ttl($k);
+                $next = (int)$m[1] + $step;
+                $ok = $ttl > 0 ? (bool)$redis->setex($k, $ttl, (string)$next) : (bool)$redis->set($k, (string)$next);
+                if ($ok) return $next;
+            }
+            if ($raw === false && $redis->getLastError() !== null) {
+                $this->lastOpFailed = true;
+                $redis->clearLastError();
+            } elseif ($err !== '' && stripos($err, 'not an integer') === false) {
+                $this->lastOpFailed = true;
+            }
+            return false;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
+        } finally { $this->release(); }
     }
 
     /** @return int|false */
     public function decrement(string $key, int $step = 1)
     {
-        $redis = $this->conn(); if (!$redis) return false;
-        try { return $redis->decrBy($this->prefix . $key, $step); } finally { $this->release(); }
+        return $this->increment($key, -$step);
     }
 
     /**
-     * 探测当前已持有连接是否存活（仅供 conn() 决定复用还是向 RedisPool 取新连接）。
-     * 不新建连接：$this->connection 为空直接 false；ping 抛异常（连接被服务端掐断）也归一为 false。
+     * 健康探测：若当前已持有连接则直接探测，否则向连接池借还一次连接发 PING（供 MultiLayerCache 半开熔断探测）。
      * @return bool
      */
     public function ping(): bool
     {
+        if ($this->connection) {
+            return $this->pingHeld();
+        }
+        $this->lastOpFailed = false;
+        $redis = $this->conn();
+        if (!$redis) return false;
         try {
-            if (!$this->connection) return false;
-            return $this->connection->ping() !== false;
-        } catch (\Throwable $e) { return false; }
+            $ok = $redis->ping() !== false;
+            if (!$ok) $this->lastOpFailed = true;
+            return $ok;
+        } catch (\Throwable $e) {
+            $this->lastOpFailed = true;
+            return false;
+        } finally {
+            $this->release();
+        }
     }
 
     // ==================== Hash 操作 ====================
@@ -394,7 +466,10 @@ class RedisDriver implements CacheInterface
     public function lLen(string $key): int
     {
         $redis = $this->conn(); if (!$redis) return 0;
-        try { return $redis->lLen($this->prefix . $key); } finally { $this->release(); }
+        try {
+            $n = $redis->lLen($this->prefix . $key);
+            return is_int($n) ? $n : 0;
+        } finally { $this->release(); }
     }
 
     // ==================== Set 操作 ====================
@@ -489,7 +564,10 @@ class RedisDriver implements CacheInterface
     public function zRange(string $key, int $start, int $stop, bool $withScores = false): array
     {
         $redis = $this->conn(); if (!$redis) return [];
-        try { return $redis->zRange($this->prefix . $key, $start, $stop, $withScores); } finally { $this->release(); }
+        try {
+            $raw = $redis->zRange($this->prefix . $key, $start, $stop, $withScores);
+            return is_array($raw) ? $raw : [];
+        } finally { $this->release(); }
     }
 
     /**
@@ -503,7 +581,10 @@ class RedisDriver implements CacheInterface
     public function zRevRange(string $key, int $start, int $stop, bool $withScores = false): array
     {
         $redis = $this->conn(); if (!$redis) return [];
-        try { return $redis->zRevRange($this->prefix . $key, $start, $stop, $withScores); } finally { $this->release(); }
+        try {
+            $raw = $redis->zRevRange($this->prefix . $key, $start, $stop, $withScores);
+            return is_array($raw) ? $raw : [];
+        } finally { $this->release(); }
     }
 
     /**
@@ -563,7 +644,10 @@ class RedisDriver implements CacheInterface
     public function bitCount(string $key): int
     {
         $redis = $this->conn(); if (!$redis) return 0;
-        try { return $redis->bitCount($this->prefix . $key); } finally { $this->release(); }
+        try {
+            $n = $redis->bitCount($this->prefix . $key);
+            return is_int($n) ? $n : 0;
+        } finally { $this->release(); }
     }
 
     // ==================== HyperLogLog ====================
@@ -591,8 +675,13 @@ class RedisDriver implements CacheInterface
      */
     public function pfCount(string ...$keys): int
     {
+        if (empty($keys)) return 0;
         $redis = $this->conn(); if (!$redis) return 0;
-        try { $pf = array_map(function($k) { return $this->prefix . $k; }, $keys); return $redis->pfCount(...$pf); } finally { $this->release(); }
+        try {
+            $pf = array_map(function($k) { return $this->prefix . $k; }, $keys);
+            $n = $redis->pfCount(count($pf) === 1 ? $pf[0] : $pf);
+            return is_int($n) ? $n : 0;
+        } finally { $this->release(); }
     }
 
     // ==================== 分布式锁 ====================
@@ -656,22 +745,6 @@ class RedisDriver implements CacheInterface
     // 上线前审计修复（I-08）：移除 RedisDriver::eval 死代码（全仓无调用点），
     // 收窄任意 Lua 脚本执行面（Redis eval 是危险原语，按需再加）。
 
-    /**
-     * 按前缀批量清键：用 SCAN 游标（每跳 count 100）匹配 `<实例前缀><$prefix>星号` 的键，
-     * 命中即成批 DEL，累加返回**删除的键数**。
-     * 刻意用 SCAN 而不是 KEYS：KEYS 是 O(N) 阻塞命令，会卡住整个实例（大库上等同拒绝服务），
-     * 别把它换回去。
-     * ⚠ 边界与风险：
-     *  - $prefix 是被拼进 **glob 模式**的，含 `*`、`?`、方括号的入参会扩大匹配范围 ⇒
-     *    调用方只能传字面前缀，用户可控值必须先过滤，否则一次调用能删穿别人的键；
-     *  - 只在本实例 `$this->prefix`（cachepre）命名空间内生效，不会跨前缀误删；
-     *  - 键量大时仍要跑多轮 SCAN（非原子），期间新写入的同前缀键可能被删也可能漏删；
-     *  - 连接不可用返回 0，与「确实没有匹配键」同形，调用方分不出失败。
-     * ⚠ 当前全仓**无调用点**（后台清缓存走 MultiLayerCache/StaticCache 一侧），保留作运维入口；
-     *    接进自动流程前请先确认上面的 glob 与无原子性两点。
-     * @param string $prefix 待清理的键前缀（不含实例前缀；须是字面串，勿含 glob 通配符）
-     * @return int 实际删除的键数；连接不可用为 0
-     */
-    // ==================== 集群支持 ====================
+// ==================== 集群支持 ====================
 
     }

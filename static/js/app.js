@@ -289,8 +289,10 @@ body.on('keyup', 'form', function (e) {
 });
 
 var jkeyword = $('input[name="keyword"]');
-body.on('click', '#search', function () {
+body.on('click', '#search', function (e) {
     var jthis = $(this);
+    if (jthis.closest('form').length) return;
+    if (e && e.preventDefault) e.preventDefault();
     var jkw = jthis.closest('.input-group').find('input[name="keyword"]').first();
     if (!jkw.length) jkw = $('input[name="keyword"]').first();
     var keyword = jkw.val();

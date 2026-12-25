@@ -27,8 +27,8 @@ switch ($action) {
             }
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['code'=>0,'data'=>$data], JSON_UNESCAPED_UNICODE);
-        } catch (\RuntimeException $e) {
-            message(1, xn_h($e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage()));
+        } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
+            message(1, $e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage());
         }
         exit;
 
@@ -40,7 +40,7 @@ switch ($action) {
         break;
     case 'rank':
         if ('POST' != $method) message(-1, lang('method_error'));
-        \App\Service\Admin\CategoryManageService::rank($uid);
+        FALSE === \App\Service\Admin\CategoryManageService::rank($uid) and message(-1, lang('save_failed'));
         message(0, lang('save_successfully'));
         break;
     case 'create':
@@ -55,7 +55,11 @@ switch ($action) {
             extract(\App\Service\Admin\CategoryManageService::editPage($_cid, $catelist, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/cate_post.html');
         } elseif ('POST' == $method) {
-            \App\Service\Admin\CategoryManageService::update($uid);
+            try {
+                \App\Service\Admin\CategoryManageService::update($uid);
+            } catch (\DomainException $e) {
+                message(1, $e->getMessage());
+            }
             message(0, lang('edit_successfully'));
         }
         break;

@@ -21,17 +21,18 @@
                                 </tr>
                             </thead>
                             <tbody class="arrlist">
+                                <?php $_roAttr = (1 == intval($gid)) ? '' : ' disabled'; ?>
                                 <?php foreach($grouplist as $_gid=>$_group) { ?>
                                 <tr align="center" rowid="<?php echo $_gid; ?>">
-                                    <td><input type="text" class="form-control form-control-sm" name="_gid[<?php echo $_gid;?>]" value="<?php echo $_group['gid']; ?>" style="width:60px;"></td>
-                                    <td><input type="text" class="form-control form-control-sm" name="name[<?php echo $_gid;?>]" value="<?php echo htmlspecialchars((string)$_group['name'], ENT_QUOTES, 'UTF-8', false); ?>" style="width:120px;"></td>
-                                    <td class="text-start" style="white-space:nowrap;">
+                                    <td><input type="text" class="form-control form-control-sm" name="_gid[<?php echo $_gid;?>]" value="<?php echo $_group['gid']; ?>" style="width:60px;" readonly title="已有用户组的 ID 不能修改"<?php echo $_roAttr; ?>></td>
+                                    <td><input type="text" class="form-control form-control-sm" name="name[<?php echo $_gid;?>]" value="<?php echo htmlspecialchars((string)$_group['name'], ENT_QUOTES, 'UTF-8', false); ?>" style="width:120px;"<?php echo $_roAttr; ?>></td>
+                                    <td class="text-start">
                                         <?php foreach(array('managevod'=>'视频','manageart'=>'文章','managecate'=>'分类','manageuser'=>'用户','managecreateuser'=>'建用户','manageupdateuser'=>'改用户','managedeleteuser'=>'删用户','manageupdategroup'=>'编辑组','managegroup'=>'组管理','managecontent'=>'内容','managelink'=>'链接','managehot'=>'热词','manageapi'=>'采集','manageset'=>'设置','managetmpl'=>'模板','managead'=>'广告','manageplugin'=>'插件') as $_pk=>$_pl){ ?>
-                                        <label class="me-1" style="font-size:11px;"><input type="checkbox" name="<?php echo $_pk;?>[<?php echo $_gid;?>]" value="1" <?php echo empty($_group[$_pk]) ? '' : 'checked'; ?>> <?php echo $_pl;?></label>
+                                        <label class="me-1" style="font-size:11px;white-space:nowrap;"><input type="checkbox" name="<?php echo $_pk;?>[<?php echo $_gid;?>]" value="1" <?php echo empty($_group[$_pk]) ? '' : 'checked'; ?><?php echo $_roAttr; ?>> <?php echo $_pl;?></label>
                                         <?php } ?>
                                     </td>
                                     <td><a class="btn btn-sm btn-primary row_edit">编辑</a></td>
-                                    <td><?php if(!in_array($_gid, $system_group)) { ?><a class="btn btn-sm btn-danger row_delete">删除</a><?php } ?></td>
+                                    <td><?php if(1 == intval($gid) && !in_array($_gid, $system_group)) { ?><a class="btn btn-sm btn-danger row_delete">删除</a><?php } ?></td>
                                 </tr>
                                 <?php } ?>
                             </tbody>
@@ -82,7 +83,7 @@ $('a.row_add').on('click', function() {
     var jgid = jclone.find('input[name^="_gid"]');
     var jname = jclone.find('input[name^="name"]');
     var rowid = ++maxgid;
-    jgid.val(rowid);
+    jgid.val(rowid).prop('readonly', false).removeAttr('title');
     jgid.attr('name', '_gid[' + rowid + ']');
     jname.attr('name', 'name[' + rowid + ']');
     // 权限复选框随行改名并默认不勾选（此前克隆行沿用旧 gid 键名：勾选写错组/取消勾选会清空源组权限，上线前修复）
@@ -94,6 +95,7 @@ $('a.row_add').on('click', function() {
     });
     jclone.attr('rowid', rowid);
     jname.val('');
+    jclone.find('td').last().html('<a class="btn btn-sm btn-danger row_delete">删除</a>');
     return false;
 });
 </script>

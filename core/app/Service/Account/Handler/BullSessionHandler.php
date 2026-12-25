@@ -5,7 +5,7 @@ class BullSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
     /** @param string $savePath @param string $sessionName */
     public function open($savePath, $sessionName): bool
     {
-        return sess_open($savePath, $sessionName);
+        return \App\Service\Account\SessionService::open($savePath, $sessionName);
     }
     /**
      * SessionHandlerInterface::close 契约实现 —— 转过程函数 sess_close()
@@ -14,28 +14,28 @@ class BullSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
      */
     public function close(): bool
     {
-        return sess_close();
+        return \App\Service\Account\SessionService::close();
     }
     #[\ReturnTypeWillChange]
     /** @param string $id */
     public function read($id): string
     {
-        return sess_read($id);
+        return \App\Service\Account\SessionService::read($id);
     }
     /** @param string $id @param string $data */
     public function write($id, $data): bool
     {
-        return sess_write($id, $data);
+        return \App\Service\Account\SessionService::write($id, $data);
     }
     /** @param string $id */
     public function destroy($id): bool
     {
-        return sess_destroy($id);
+        return \App\Service\Account\SessionService::destroy($id);
     }
     /** @param int $maxlifetime */
     public function gc($maxlifetime): int
     {
-        $r = sess_gc($maxlifetime);
+        $r = \App\Service\Account\SessionService::gc($maxlifetime);
         return is_int($r) ? $r : 0;
     }
 
@@ -46,7 +46,7 @@ class BullSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             return false;
         }
         try {
-            $arr = session_read($id);
+            $arr = \App\Repository\RepositoryFactory::table('session', 'sid')->findOne(array('sid' => $id));
             return is_array($arr) && !empty($arr);
         } catch (\Throwable $e) {
             return false;

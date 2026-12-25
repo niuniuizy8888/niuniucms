@@ -49,14 +49,13 @@ class RecycleManageService
                 $row['title'] = $data['row']['name'] ?? '';
             }
         }
-        bull_token_set($uid, 'admin_recycle');
         return array(
             'input' => array('type' => $type, 'page' => $page),
             'arrlist' => $arrlist,
             // ⚠ 分页链接已修：原传字符串字面量 "url('recycle-list')" ⇒ 链接 href 全是字面文本、不可点；
             //   现走 url() 真值并带 type 筛选与 {page} 占位（ArtManageService 同款形态）。
             'pagination' => pagination(url('recycle-list', array('type' => $type, 'page' => '{page}'), TRUE), $total, $page, $pagesize),
-            'safe_token' => bull_token_get($uid, 'admin_recycle'),
+            'safe_token' => bull_token_set($uid, 'admin_recycle'),
             'header' => array('title' => '回收站'),
         );
     }
@@ -71,18 +70,22 @@ class RecycleManageService
      * @param int $uid 当前管理员 uid（签名已声明）
      * @return void 正常路径由 message() exit，不会返回
      */
-    public static function restore(int $uid)
+    public static function restore(int $uid, bool $tokenVerified = false): array
     {
-        // 发布前检查修复（E-4）：admin_param_text 第二参为默认值——原误传 64
-        $safe_token = admin_param_text('safe_token', '');
-        admin_bull_token_guard($uid, 'admin_recycle', $safe_token);
+        if (!$tokenVerified) {
+            $safe_token = admin_param_text('safe_token', '');
+            admin_bull_token_guard($uid, 'admin_recycle', $safe_token);
+        }
         $id = admin_param_int('id');
         $result = \App\Service\Content\RecycleService::restore($id);
         admin_audit_log('recycle_restore', array('id' => $id, 'result' => $result));
         // 只有 code 严格等于 1 才算成功（勿写成 !$code 之类的反向判断，底层从不返回 0）
         $ok = is_array($result) && 1 === (int)($result['code'] ?? -1);
         $msg = is_array($result) ? (string)($result['msg'] ?? '') : '';
-        message($ok ? 0 : -1, $ok ? jump($msg ?: '已恢复', url('recycle-list', array(), TRUE), 2) : ($msg ?: '恢复失败'));
+        return array(
+            'code' => $ok ? 0 : -1,
+            'message' => $ok ? jump($msg ?: '已恢复', url('recycle-list', array(), TRUE), 2) : ($msg ?: '恢复失败'),
+        );
     }
 
     /**
@@ -95,16 +98,18 @@ class RecycleManageService
      * @param int $uid 当前管理员 uid（签名已声明）
      * @return void
      */
-    public static function purge(int $uid)
+    public static function purge(int $uid, bool $tokenVerified = false): array
     {
-        $safe_token = admin_param_text('safe_token', '');
-        admin_bull_token_guard($uid, 'admin_recycle', $safe_token);
+        if (!$tokenVerified) {
+            $safe_token = admin_param_text('safe_token', '');
+            admin_bull_token_guard($uid, 'admin_recycle', $safe_token);
+        }
         $id = admin_param_int('id');
         $done = \App\Service\Content\RecycleService::purge($id);
         admin_audit_log('recycle_purge', array('id' => $id, 'result' => $done));
         if ($id > 0 && !$done) {
-            message(-1, '回收记录不存在或删除失败');
+            return array('code' => -1, 'message' => '回收记录不存在或删除失败');
         }
-        message(0, jump(lang('delete_successfully'), url('recycle-list', array(), TRUE), 2));
+        return array('code' => 0, 'message' => jump(lang('delete_successfully'), url('recycle-list', array(), TRUE), 2));
     }
 }

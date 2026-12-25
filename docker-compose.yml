@@ -1,4 +1,4 @@
-# NiuNiuCMS: PHP 8.5 + nginx + MySQL 8
+# NiuNiuCMS: PHP 8.5 + nginx + MySQL 8 + Redis
 #   cp .env.example .env && docker compose up -d --build
 #   http://127.0.0.1:8080/install.php
 
@@ -14,6 +14,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8080:80"
     environment:
@@ -22,6 +24,12 @@ services:
       NN_DB_NAME: ${NN_DB_NAME:-nncms}
       NN_DB_USER: ${NN_DB_USER:-nncms}
       NN_DB_PASSWORD: ${NN_DB_PASSWORD:?Set NN_DB_PASSWORD in .env}
+      # 缓存与会话的 Redis 层改连下面的 redis 服务（不改写 config.php；删掉这三行即恢复配置文件里的地址）
+      NN_REDIS_HOST: redis
+      NN_REDIS_PORT: "6379"
+      NN_REDIS_PASSWORD: ${NN_REDIS_PASSWORD:-}
+      # 安装令牌：留空等于不设置（见 .env.example）
+      NNCMS_INSTALL_TOKEN: ${NNCMS_INSTALL_TOKEN:-}
       TZ: Asia/Shanghai
     volumes: &app_volumes
       - nncms_data:/var/www/nncms/data
@@ -41,8 +49,14 @@ services:
         condition: service_started
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       NN_ROLE: worker
+      # 必须与 app 连同一个 Redis：worker 采集后清缓存，app 才能看到
+      NN_REDIS_HOST: redis
+      NN_REDIS_PORT: "6379"
+      NN_REDIS_PASSWORD: ${NN_REDIS_PASSWORD:-}
       TZ: Asia/Shanghai
     volumes: *app_volumes
     healthcheck:
@@ -71,6 +85,29 @@ services:
     networks:
       - nncms_net
 
+  # 只在内部网络可见，不映射端口。整页缓存、热数据缓存、匿名会话放这里；
+  # 内存满时按最近最少使用淘汰（数据本身都能从 MySQL 重建），每 5 分钟落一次快照，重启后不必全部冷启动
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    container_name: nncms-redis
+    environment:
+      NN_REDIS_PASSWORD: ${NN_REDIS_PASSWORD:-}
+      NN_REDIS_MAXMEMORY: ${NN_REDIS_MAXMEMORY:-256mb}
+    command:
+      - sh
+      - -c
+      - exec redis-server --save 300 10 --appendonly no --maxmemory "$$NN_REDIS_MAXMEMORY" --maxmemory-policy allkeys-lru $${NN_REDIS_PASSWORD:+--requirepass "$$NN_REDIS_PASSWORD"}
+    volumes:
+      - nncms_redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$NN_REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks:
+      - nncms_net
+
 volumes:
   nncms_data:
   nncms_runtime:
@@ -78,6 +115,7 @@ volumes:
   nncms_plugins:
   nncms_template:
   nncms_mysql:
+  nncms_redis:
 
 networks:
   nncms_net:

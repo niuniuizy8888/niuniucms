@@ -24,37 +24,6 @@ function array_filter_empty($arr)
     }
     return $arr;
 }
-/*
-*/
-function array_addslashes(&$var)
-{
-    if (is_array($var)) {
-        foreach ($var as $k => &$v) {
-            array_addslashes($v);
-        }
-    } else {
-        $var = isset($var) ? $var : '';
-        $var = addslashes($var);
-    }
-    return $var;
-}
-/**
- * 递归去转义 slashes（array_addslashes 的逆操作）：**引用形参就地修改**，同时返回同一 $var，
- * 两种用法皆可。非数组叶子直接 stripslashes。
- * @param mixed $var 数组或标量（必须传变量，不能传字面量——引用形参）
- * @return mixed 修改后的同一值
- */
-function array_stripslashes(&$var)
-{
-    if (is_array($var)) {
-        foreach ($var as $k => &$v) {
-            array_stripslashes($v);
-        }
-    } else {
-        $var = stripslashes($var);
-    }
-    return $var;
-}
 /**
  * 递归 HTML 转义：**引用形参就地修改**并返回。⚠ 手写 str_replace 仅处理 4 个字符
  * （& → &amp;、" → &quot;、< → &lt;、> → &gt;）——**不转义单引号**，与 htmlspecialchars(ENT_QUOTES) 集合不同；且对已含
@@ -73,22 +42,6 @@ function array_htmlspecialchars(&$var)
     } else {
         // NULL/数字先转字符串：PHP 8.1+ 向 str_replace 传 NULL 弃用（结果与原来一致：NULL ⇒ ''）
         $var = str_replace(array('&', '"', '<', '>'), array('&amp;', '&quot;', '&lt;', '&gt;'), (string)$var);
-    }
-    return $var;
-}
-/**
- * 递归 trim 首尾空白：**引用形参就地修改**并返回（叶子对非字符串值 trim 会触发类型强转）。
- * @param mixed $var 数组或标量（引用形参，须传变量）
- * @return mixed 修改后的同一值
- */
-function array_trim(&$var)
-{
-    if (is_array($var)) {
-        foreach ($var as $k => &$v) {
-            array_trim($v);
-        }
-    } else {
-        $var = trim($var);
     }
     return $var;
 }
@@ -383,13 +336,11 @@ function array_change_key($arrlist, $key = NULL)
  * */
 function array2_sort_key($array1, $array2, $key = '')
 {
-    if (empty($array1) || empty($array2)) return NULL;
+    if (empty($array1) || empty($array2)) return array();
     $arr = array();
     foreach ($array2 as $k => $v) {
-        if (isset($v[$key]) && $v[$key] == $array1[$v[$key]][$key]) {
+        if (isset($v[$key], $array1[$v[$key]][$key]) && $v[$key] == $array1[$v[$key]][$key]) {
             $arr[$v[$key]] = $array1[$v[$key]];
-        } else {
-            $arr[] = $v;
         }
     }
     return $arr;

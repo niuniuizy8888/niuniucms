@@ -33,10 +33,8 @@ jform.on('submit', function() {
         jsubmit.button('reset');
         if(code == 0) {
             $.alert(message);
-            /* 服务端 SetManageService::upgrade 返回 jump($msg, url('set-upgrade'), 3)，跳转脚本由
-               misc.php::message() 白名单提取到 res.jump_script；$.xpost 已透传完整响应。
-               这里执行它，修复"升级成功却停在原页"（原实现丢弃了服务端跳转意图）。 */
-            if (res && res.jump_script) { $('body').append(res.jump_script); }
+            var navUrl = (res && res.jump_url && window.nnSafeNav) ? window.nnSafeNav(String(res.jump_url)) : '';
+            if (navUrl) { setTimeout(function() { window.location.href = navUrl; }, 2500); }
         }
         else { $.alert(message || '升级失败'); }
     });

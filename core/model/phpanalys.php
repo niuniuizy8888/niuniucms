@@ -9,7 +9,7 @@
  * @param int $num 遗留形参：实现未使用，改它无效
  * @return string 逗号分隔的关键词串（可空串）
  */
-function get_tag($content = "", $num = 3)
+function get_tag($content = "", $num = null)
 {
     global $conf;
     $content = (string)$content;
@@ -37,6 +37,7 @@ function get_tag($content = "", $num = 3)
     }
     $pa->SetSource($content);
     $pa->StartAnalysis(true);
-    return $pa->GetFinallyKeywords($conf['tag_num'] ?? 5);
+    $limit = ($num !== null && (int)$num > 0) ? (int)$num : (int)($conf['tag_num'] ?? 5);
+    return $pa->GetFinallyKeywords($limit);
 }
     

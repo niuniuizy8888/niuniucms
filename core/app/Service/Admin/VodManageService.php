@@ -3,11 +3,15 @@ namespace App\Service\Admin;
 
 class VodManageService
 {
+    /** 发布状态，名称与编辑页一致；前台只放行 0 */
+    const STATUS_NAMES = array(0 => '通过', 1 => '待审核', 2 => '草稿');
+    private const STATUS_ACTIONS = array('publish' => 0, 'pending' => 1, 'draft' => 2);
+
     /**
      * 后台视频列表页数据组装（列表/筛选/分页 + 下发批量与海报两个场景的 safe_token 指纹）
      *
-     * $filters 键：cid、page、pagesize、sticky（-1 不筛 / 0 仅未推荐 / 1 仅推荐）、range（today|7d|30d 按 create_date 圈定）。
-     * 无过滤或仅按 cid 时走索引快速路径（countByCid/indexIds，首页且无 sticky/range 筛选时置顶行前置合并）；
+     * $filters 键：cid、page、pagesize、sticky（-1 不筛 / 0 仅未推荐 / 1 仅推荐）、status（-1 不筛 / 见 STATUS_NAMES）、range（today|7d|30d 按 create_date 圈定）。
+     * 计数与分页都查 vod 主表；首页且无 sticky/status/range 筛选时置顶行前置合并；
      * 混挂其他条件时退化为 count + findPageByCond 常规条件查询。
      * cid 指定但分类不存在时 message(1, cate_not_exists) 直接终止。
      *
@@ -18,15 +22,16 @@ class VodManageService
      */
     public static function listPage(array $filters, int $uid): array
     {
-        $catelist = cate_list_cache();
+        $catelist = \App\Service\Content\CateService::listCache();
         $cid = intval($filters['cid'] ?? 0);
         $page = intval($filters['page'] ?? 1);
         $pagesize = intval($filters['pagesize'] ?? 20);
         $sticky = intval($filters['sticky'] ?? -1);
+        $status = intval($filters['status'] ?? -1);
         $range = (string)($filters['range'] ?? '');
         in_array($range, array('', 'today', '7d', '30d'), TRUE) or $range = '';
 
-        $extra = array('page' => '{page}', 'cid' => $cid, 'pagesize' => $pagesize, 'sticky' => $sticky, 'range' => $range);
+        $extra = array('page' => '{page}', 'cid' => $cid, 'pagesize' => $pagesize, 'sticky' => $sticky, 'status' => $status, 'range' => $range);
         $cond = array();
         $cate = array();
         if ($cid) {
@@ -39,34 +44,22 @@ class VodManageService
         } elseif ($sticky == 0) {
             $cond['sticky'] = 0;
         }
+        $status >= 0 and $cond['status'] = $status;
         if ($range) {
             $start = self::rangeStart($range);
             $start and $cond['create_date'] = array('>=' => $start, '<' => time() + 1);
         }
 
-        $use_index = empty($cond) || (1 == count($cond) && isset($cond['cid']));
-        if ($use_index) {
-            if ($cid) {
-                $n = \App\Service\Content\VideoService::countByCid($cid);
-                $vidlist = $n ? \App\Service\Content\VideoService::listIndexByCid($cid, $page, $pagesize) : NULL;
-            } else {
-                $n = \App\Service\Content\VideoService::indexCount();
-                $vidlist = $n ? \App\Service\Content\VideoService::indexIds($page, $pagesize, TRUE) : NULL;
+        // 一律查主表：vod_vid 索引只收录已发布影片，后台必须能看到未发布的
+        $n = intval(\App\Service\Content\VideoService::count($cond));
+        $videolist = $n ? \App\Service\Content\VideoService::findPageByCond($cond, $page, $pagesize, array('vid' => -1), TRUE) : NULL;
+        if ($n && 1 == $page && $sticky < 0 && $status < 0 && !$range) {
+            $stickylist = $cid ? \App\Service\Content\VideoService::stickyListMap($cid) : \App\Service\Content\VideoService::stickyIndexMap();
+            $stickyvids = $stickylist ? arrlist_values($stickylist, 'vid') : array();
+            if ($stickyvids) {
+                $top = \App\Service\Content\VideoService::find($stickyvids, count($stickyvids), TRUE, TRUE);
+                $videolist = (array)array2_sort_key($top, $stickylist, 'vid') + (array)$videolist;
             }
-            if (1 == $page && $sticky < 0 && !$range) {
-                $stickylist = $cid ? \App\Service\Content\VideoService::stickyListMap($cid) : \App\Service\Content\VideoService::stickyIndexMap();
-                $vidlist = (array)$stickylist + (array)$vidlist;
-            }
-            if (empty($vidlist)) {
-                $videolist = NULL;
-            } else {
-                $vidarr = arrlist_values($vidlist, 'vid');
-                $videolist = \App\Service\Content\VideoService::find($vidarr, count($vidlist), TRUE, TRUE);
-                $videolist = array2_sort_key($videolist, $vidlist, 'vid');
-            }
-        } else {
-            $n = \App\Service\Content\VideoService::count($cond);
-            $videolist = $n ? \App\Service\Content\VideoService::findPageByCond($cond, $page, $pagesize, array('vid' => -1), TRUE) : NULL;
         }
         $videolist and $videolist = self::attachPlayFrom($videolist);
 
@@ -77,8 +70,8 @@ class VodManageService
             'cid' => $cid,
             'cate' => $cate,
             'videolist' => $videolist,
-            'columnlist' => category_list($catelist),
-            'filter' => array('sticky' => $sticky, 'pagesize' => $pagesize, 'range' => $range),
+            'columnlist' => \App\Service\Content\CateService::contentOptions((array)$catelist, 0),
+            'filter' => array('sticky' => $sticky, 'status' => $status, 'pagesize' => $pagesize, 'range' => $range),
             'pagination' => pagination(url('vod-list', $extra, TRUE), $n, $page, $pagesize),
             'safe_token' => bull_token_set($uid, 'admin_vod_batch'),
             'poster_token' => bull_token_set($uid, 'admin_vod_poster'), // 海报更新按钮（此前从未下发致功能恒失败）
@@ -95,9 +88,10 @@ class VodManageService
      */
     public static function searchPage(string $keyword, int $uid, array $filters = array()): array
     {
-        $catelist = cate_list_cache();
+        $catelist = \App\Service\Content\CateService::listCache();
         $cid = intval($filters['cid'] ?? 0);
         $sticky = intval($filters['sticky'] ?? -1);
+        $status = intval($filters['status'] ?? -1);
         $range = (string)($filters['range'] ?? '');
         in_array($range, array('', 'today', '7d', '30d'), TRUE) or $range = '';
         $page = max(1, intval($filters['page'] ?? 1));
@@ -114,9 +108,10 @@ class VodManageService
             } elseif (0 == $sticky) {
                 $cond['sticky'] = 0;
             }
+            $status >= 0 and $cond['status'] = $status;
             $start = self::rangeStart($range);
             $start and $cond['create_date'] = array('>=' => $start, '<' => time() + 1);
-            $cond['name'] = array('LIKE' => $keyword); // applyCond 内部 like_escape + %kw%
+            $cond['name'] = array('LIKE' => htmlspecialchars($keyword, ENT_QUOTES, 'UTF-8')); // 标题入库时已转义 // applyCond 内部 like_escape + %kw%
             $n = intval(\App\Service\Content\VideoService::count($cond));
             $videolist = $n ? (array)\App\Service\Content\VideoService::findPageByCond($cond, $page, $pagesize, array('vid' => -1), TRUE) : array();
             // 纯数字：首页额外前置 vid 精确命中（片名不含该数字时也能按 ID 搜到；须同样满足筛选条件）
@@ -126,13 +121,14 @@ class VodManageService
                     && !($cid && intval($video['cid'] ?? 0) !== $cid)
                     && !(1 == $sticky && intval($video['sticky'] ?? 0) <= 0)
                     && !(0 == $sticky && intval($video['sticky'] ?? 0) > 0)
+                    && !($status >= 0 && intval($video['status'] ?? 0) !== $status)
                     && !($start && intval($video['create_date'] ?? 0) < $start)) {
                     $videolist = array($video['vid'] => $video) + $videolist;
                 }
             }
             $videolist = $videolist ? self::attachPlayFrom($videolist) : NULL;
             // 关键词占位：pagination() 会对整串 xn_urldecode 且不转义 href，关键词须在其后再以 rawurlencode 回填（防链接断裂/XSS）
-            $extra = array('keyword' => 'NNKWPH', 'page' => '{page}', 'cid' => $cid, 'pagesize' => $pagesize, 'sticky' => $sticky, 'range' => $range);
+            $extra = array('keyword' => 'NNKWPH', 'page' => '{page}', 'cid' => $cid, 'pagesize' => $pagesize, 'sticky' => $sticky, 'status' => $status, 'range' => $range);
             $n > $pagesize and $pagination = str_replace('NNKWPH', rawurlencode($keyword), pagination(url('vod-list', $extra, TRUE), $n, $page, $pagesize));
         }
         return array(
@@ -142,8 +138,8 @@ class VodManageService
             'cid' => $cid,
             'keyword' => $keyword,
             'videolist' => $videolist,
-            'columnlist' => category_list($catelist),
-            'filter' => array('sticky' => $sticky, 'pagesize' => $pagesize, 'range' => $range),
+            'columnlist' => \App\Service\Content\CateService::contentOptions((array)$catelist, 0),
+            'filter' => array('sticky' => $sticky, 'status' => $status, 'pagesize' => $pagesize, 'range' => $range),
             'pagination' => $pagination,
             'safe_token' => bull_token_set($uid, 'admin_vod_batch'),
             'poster_token' => bull_token_set($uid, 'admin_vod_poster'), // 海报更新按钮（此前从未下发致功能恒失败）
@@ -212,7 +208,7 @@ class VodManageService
     /**
      * 批量操作入口：verifyBatchToken + admin_param_ids('ids')（≤500）后按 batch_action 分发：
      * delete（同 deleteAction 语义）、sticky_on（0 条生效即 message -1「数据不存在」）、
-     * sticky_off（恒回成功，done 为请求条数，见 stickyBatch）；未知动作 message(-1)。
+     * sticky_off（恒回成功，done 为请求条数，见 stickyBatch）、publish/pending/draft（改发布状态）；未知动作 message(-1)。
      * @param int $uid 当前管理员 uid
      * @return array {code:0, message}（失败路径 message 终止）
      */
@@ -238,6 +234,19 @@ class VodManageService
                 $done = self::stickyBatch($ids, FALSE);
                 admin_audit_log('vod_batch_sticky_off', array('count' => $done, 'ids' => implode(',', $ids)));
                 return array('code' => 0, 'message' => "已取消推荐 {$done} 条");
+            case 'publish':
+            case 'pending':
+            case 'draft':
+                $status = self::STATUS_ACTIONS[$batchAction];
+                try {
+                    $done = \App\Service\Content\VideoService::setStatus($ids, $status);
+                } catch (\Throwable $e) {
+                    xn_log('vod batch status: ' . $e->getMessage(), 'error');
+                    return array('code' => -1, 'message' => '保存失败，请重试；本次修改已回滚');
+                }
+                if (!$done) return array('code' => -1, 'message' => '数据不存在');
+                admin_audit_log('vod_batch_status', array('status' => $status, 'count' => $done, 'ids' => implode(',', $ids)));
+                return array('code' => 0, 'message' => "已将 {$done} 部视频设为「" . self::STATUS_NAMES[$status] . '」');
             default:
                 message(-1, '不支持的批量操作');
         }
@@ -259,7 +268,9 @@ class VodManageService
 
         switch ($sticky) {
             case 0:
-                self::stickySet($vid, 0);
+                if (FALSE === self::stickySet($vid, 0)) {
+                    return array('code' => -1, 'message' => lang('video_not_exists'));
+                }
                 admin_audit_log('vod_sticky_off', array('vid' => $vid));
                 return array('code' => 0, 'message' => jump('取消推荐成功', url('vod-list', array(), TRUE), 3));
             case 1:
@@ -319,6 +330,8 @@ class VodManageService
      */
     public static function duplicatePage(int $uid): array
     {
+        // 老站的影片名是前缀索引，分组查重用不上，先在线换成完整索引（只做一次，见 ContentSchema::ensureNameIndex）
+        \App\Service\System\ContentSchema::ensureNameIndex();
         return array(
             'header' => array(
                 'title' => lang('vod_page'),
@@ -349,9 +362,12 @@ class VodManageService
                 $groups = urldecode($groups);
                 $groups = json_decode($groups, true);
                 !is_array($groups) and message(-1, '参数格式错误: ' . json_last_error_msg());
-                $successCount = self::duplicateBatchMerge($action, $groups);
-                admin_audit_log('vod_duplicate_' . $action, array('count' => $successCount));
-                return array('code' => 0, 'message' => jump("成功合并 $successCount 组视频", url('vod-duplicate', array(), TRUE), 2));
+                $result = self::duplicateBatchMerge($action, $groups);
+                $failed = count($result['errors']);
+                admin_audit_log('vod_duplicate_' . $action, array('count' => $result['merged'], 'failed' => $failed));
+                $why = implode('；', array_slice($result['errors'], 0, 5)) . ($failed > 5 ? '；等' : '');
+                if (0 === $result['merged']) return array('code' => -1, 'message' => $failed ? "没有合并：$why" : '没有可合并的视频，请刷新后重试');
+                return array('code' => 0, 'message' => jump("成功合并 {$result['merged']} 组视频" . ($failed ? "，另有 $failed 组没有合并：$why" : ''), url('vod-duplicate', array(), TRUE), $failed ? 8 : 2));
             case 'delete_max':
             case 'delete_min':
                 $groupVid = param('group_vid');
@@ -372,32 +388,31 @@ class VodManageService
     }
 
     /**
-     * 按组批量合并重复视频：每 group['vids'] 为 "vid,vid,…" 逗号串（intval 后去 0 依赖下游）；
-     * batch_merge_max 以最大 vid 为合并目标、batch_merge_min 以最小 vid 为目标，其余作为源交
-     * VideoService::mergeVideos（聚合 play_* 四列后写回目标、成功才 deleteAll 源视频；目标不存在或源无播放地址时该组失败）。
-     * 组内无 vids 键、mergeVideos 返回假值均计入失败但不中断。
+     * 按组批量合并重复视频：batch_merge_max 以最大 vid 为目标，batch_merge_min 以最小 vid 为目标。
+     * 某组不能合并时跳过该组并记下原因，不影响其他组。
      * @param string $action batch_merge_max|batch_merge_min
-     * @param array $groups 组数组，每项含 vids 逗号串（调用方已 json_decode/校验为数组）
-     * @return int 合并成功的组数
+     * @param array $groups 组数组，每项含 vids 逗号串
+     * @return array{merged:int, errors:string[]}
      */
-    public static function duplicateBatchMerge(string $action, array $groups): int
+    public static function duplicateBatchMerge(string $action, array $groups): array
     {
-        $success_count = 0;
+        $merged = 0;
+        $errors = array();
         foreach ($groups as $group) {
             if (!is_array($group) || !isset($group['vids']) || !is_string($group['vids'])) continue;
-            $vids = array_values(array_unique(array_filter(array_map('intval', explode(',', $group['vids'])), static function ($v) {
-                return $v > 0;
-            })));
+            $vids = array_values(array_unique(array_filter(array_map('intval', explode(',', $group['vids'])), static fn($v) => $v > 0)));
             if (count($vids) < 2) continue;
-            $target_vid = ('batch_merge_max' == $action) ? max($vids) : min($vids);
-            $source_vids = array_values(array_filter($vids, function ($vid) use ($target_vid) {
-                return $vid != $target_vid;
-            }));
-            if (\App\Service\Content\VideoService::mergeVideos($target_vid, $source_vids)) {
-                $success_count++;
+            $target = 'batch_merge_max' === $action ? max($vids) : min($vids);
+            try {
+                \App\Service\Content\VideoService::mergeVideos($target, array_values(array_diff($vids, array($target))));
+                $merged++;
+            } catch (\RuntimeException $e) {
+                $row = \App\Service\Content\VideoService::read($target);
+                // 片名入库时已转义，而提示框按纯文本显示（会再转义一次）：这里还原成原文
+                $errors[] = '《' . html_entity_decode((string)($row['name'] ?? $target), ENT_QUOTES, 'UTF-8') . '》' . $e->getMessage();
             }
         }
-        return $success_count;
+        return array('merged' => $merged, 'errors' => $errors);
     }
 
     /**

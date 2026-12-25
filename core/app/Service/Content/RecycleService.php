@@ -142,7 +142,7 @@ class RecycleService
         if (self::TYPE_ART === $row['type']) {
             $ok = self::restoreArt($data);
         } elseif (self::TYPE_VOD === $row['type']) {
-            $ok = self::restoreVod($data);
+            $ok = self::restoreVod($data, (int)($row['create_date'] ?? 0));
         }
         if (!$ok) {
             return array('code' => -1, 'msg' => '恢复失败（主键可能已存在）');
@@ -197,7 +197,11 @@ class RecycleService
         $res = \App\Repository\RepositoryFactory::art()->insert($row);
         $ok = (false !== $res);
         if ($ok) {
-            \App\Repository\RepositoryFactory::artAid()->replace(array('aid' => $aid, 'cid' => intval($row['cid'] ?? 0)));
+            $acid = intval($row['cid'] ?? 0);
+            \App\Repository\RepositoryFactory::artAid()->replace(array('aid' => $aid, 'cid' => $acid));
+            if ($acid > 0) {
+                CateService::update($acid, array('arts' => ArtService::countByCid($acid)));
+            }
             // 重建文章专用绑定及共享标签计数，不改动同号视频的标签。
             ArticleTagService::sync($aid, ArticleTagService::map((string)($row['tag'] ?? '')));
             content_cache_delete('art_', $aid);
@@ -222,7 +226,7 @@ class RecycleService
         ArticleTagService::ensureNames(ArticleTagService::map($tagJson));
         // 取恢复后的标签集合。
         $existing = array();
-        $rows = tag_find_by_tagids($tagids, 1, count($tagids));
+        $rows = \App\Service\Content\TagService::findByTagIds($tagids, 1, count($tagids));
         foreach ((array)$rows as $r) {
             $existing[intval($r['tagid'])] = true;
         }
@@ -238,7 +242,7 @@ class RecycleService
             $videoarr[] = array('tagid' => $tid, 'vid' => $id);
             $inc[] = $tid;
         }
-        !empty($videoarr) and tag_video_big_insert($videoarr);
+        !empty($videoarr) and \App\Repository\RepositoryFactory::tagVideo()->bigInsert($videoarr, NULL, TRUE);
         ArticleTagService::recount($tagids);
     }
 
@@ -247,9 +251,10 @@ class RecycleService
      * 防重复恢复：若目标 vid 在 vod 主表已存在直接返回 false（不覆盖现有内容）。
      * ⚠ 无事务包裹——主行 insert 成功后，关联/标签/缓存清理若失败不回滚（与 restoreArt 同型部分恢复风险）。
      * @param array $data 快照：['row'=>vod 整行(含原 vid/tag JSON)]
+     * @param int $deletedAt 进回收站的时间（判断是否 1.0.4 留下的采集片）
      * @return bool 主行重建是否成功（vid 非法或已存在=FALSE）
      */
-    private static function restoreVod(array $data): bool
+    private static function restoreVod(array $data, int $deletedAt): bool
     {
         $row = $data['row'];
         $vid = intval($row['vid'] ?? 0);
@@ -257,15 +262,21 @@ class RecycleService
         if (\App\Repository\RepositoryFactory::vod()->findOne(array('vid' => $vid))) {
             return false;
         }
+        if (\App\Service\System\ContentSchema::legacyCollected($row, $deletedAt)) $row['status'] = 0;
         // 重建主行（保持原 vid）与 vod_vid 关联：MySQL 显式主键插入 lastInsertId()=0，用 false !== 判成功
         $res = \App\Repository\RepositoryFactory::vod()->insert($row);
         $ok = (false !== $res);
         if ($ok) {
             \App\Service\Front\TypeService::bumpFacets();
-            \App\Repository\RepositoryFactory::vodVid()->replace(array('vid' => $vid, 'cid' => intval($row['cid'] ?? 0)));
+            $vcid = intval($row['cid'] ?? 0);
+            $published = 0 === intval($row['status'] ?? 0);
+            $published and \App\Repository\RepositoryFactory::vodVid()->replace(array('vid' => $vid, 'cid' => $vcid)); // 索引只收录已发布影片
+            if ($vcid > 0) {
+                CateService::update($vcid, array('videos' => VideoService::countByCid($vcid)));
+            }
             if (intval($row['sticky'] ?? 0) > 0) {
                 \App\Repository\RepositoryFactory::stickyVod()->replace(array(
-                    'cid' => intval($row['cid'] ?? 0),
+                    'cid' => $vcid,
                     'vid' => $vid,
                     'sticky' => intval($row['sticky']),
                     'create_date' => intval($row['create_date'] ?? time()),
@@ -274,6 +285,9 @@ class RecycleService
             }
             // 重建视频绑定，再按视频和文章索引重算共享标签计数。
             self::rebindTags($vid, (string)($row['tag'] ?? ''));
+            if ($published && !empty(_SERVER('conf')['es_on'])) {
+                \App\Service\System\ElasticService::insertOne($vid, (string)($row['name'] ?? ''));
+            }
             content_cache_delete('vod_', $vid);
             cache_delete('sticky_video_list');
             cache_delete('runtime'); // 计数缓存失效（键错配修复）

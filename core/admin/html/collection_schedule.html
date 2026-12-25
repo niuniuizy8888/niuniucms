@@ -1,3 +1,4 @@
+<?php /* 命令内含采集令牌，撤销权限后仍可调用 api.php，故仅超级管理员输出 */ if (1 === intval($gid ?? 0)) { ?>
 <div class="modal fade" id="scheduleModal" tabindex="-1" aria-labelledby="scheduleTitle"><div class="modal-dialog modal-lg modal-dialog-centered"><div class="modal-content">
  <div class="modal-header"><h5 class="modal-title" id="scheduleTitle">定时采集</h5><button type="button" class="cw-close" data-bs-dismiss="modal" aria-label="关闭定时采集" title="关闭"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
  <div class="modal-body">
@@ -29,3 +30,4 @@ document.getElementById('scheduleHours').addEventListener('change',command);
 document.getElementById('copySchedule').addEventListener('click',function(){command();var field=document.getElementById('scheduleCommand'),result=document.getElementById('copyScheduleResult');function fallback(){field.select();result.textContent='请按 Ctrl+C 复制';}if(!navigator.clipboard){fallback();return;}navigator.clipboard.writeText(field.value).then(function(){result.textContent='已复制，请替换宝塔中的旧命令';}).catch(fallback);});
 })();
 </script>
+<?php } ?>

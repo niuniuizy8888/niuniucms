@@ -16,7 +16,7 @@ class ArtManageService
      */
     public static function listPage(array $filters, int $uid): array
     {
-        $catelist = cate_list_cache();
+        $catelist = \App\Service\Content\CateService::listCache();
         $catelists = arrlist_cond_orderby($catelist, array('model' => 1), array(), 1, 200);
         $cid = intval($filters['cid'] ?? 0);
         $page = intval($filters['page'] ?? 1);
@@ -73,7 +73,7 @@ class ArtManageService
             'cid' => $cid,
             'cate' => $cate,
             'artlist' => $artlist,
-            'columnlist' => category_list($catelists),
+            'columnlist' => \App\Service\Content\CateService::contentOptions($catelists, 1),
             'filter' => array('pagesize' => $pagesize, 'range' => $range),
             'pagination' => pagination(url('art-list', $extra, TRUE), $n, $page, $pagesize),
             'safe_token' => bull_token_set($uid, 'admin_art_batch'),
@@ -82,7 +82,7 @@ class ArtManageService
 
     /**
      * 后台文章搜索页装配：纯数字 keyword 按 aid 直读单条（read()），否则
-     * ArtService::findByKeyword——底层是前导通配 LIKE '%kw%'（必然全表扫，CLAUDE.md「开发约定·N+1 红线」已裁定；
+     * ArtService::findByKeyword——底层是前导通配 LIKE '%kw%'（全表扫描；
      * vod 才有 ngram FULLTEXT opt-in 通道，art 无）。keyword 为空 ⇒ 不查询，artlist=NULL。
      * 返回结构与 listPage 同款；第 2 轮 U-5 起条件下推 SQL 并真分页（命中 > pagesize 时 pagination 非空）。
      * @param string $keyword 已清洗的关键词
@@ -91,7 +91,7 @@ class ArtManageService
      */
     public static function searchPage(string $keyword, int $uid, array $filters = array()): array
     {
-        $catelist = cate_list_cache();
+        $catelist = \App\Service\Content\CateService::listCache();
         $catelists = arrlist_cond_orderby($catelist, array('model' => 1), array(), 1, 200);
         $cid = intval($filters['cid'] ?? 0);
         $range = (string)($filters['range'] ?? '');
@@ -107,7 +107,7 @@ class ArtManageService
             $cond = array();
             $cid and $cond['cid'] = $cid;
             $start and $cond['create_date'] = array('>=' => $start, '<' => $now + 1);
-            $cond['name'] = array('LIKE' => $keyword);
+            $cond['name'] = array('LIKE' => htmlspecialchars($keyword, ENT_QUOTES, 'UTF-8')); // 标题入库时已转义
             $n = intval(\App\Service\Content\ArtService::count($cond));
             $artlist = $n ? (array)\App\Service\Content\ArtService::findPageByCond($cond, $page, $pagesize) : array();
             // 纯数字：首页额外前置 aid 精确命中（须同样满足筛选条件）
@@ -131,7 +131,7 @@ class ArtManageService
             'cid' => $cid,
             'keyword' => $keyword,
             'artlist' => $artlist,
-            'columnlist' => category_list($catelists),
+            'columnlist' => \App\Service\Content\CateService::contentOptions($catelists, 1),
             'filter' => array('pagesize' => $pagesize, 'range' => $range),
             'pagination' => $pagination,
             'safe_token' => bull_token_set($uid, 'admin_art_batch'),

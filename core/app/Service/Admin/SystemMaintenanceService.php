@@ -44,6 +44,25 @@ class SystemMaintenanceService
     }
 
     /**
+     * 升级失败的返回值。$finishError 非空 = 新程序文件已就位、只是收尾没完成：须清数据与整页缓存，避免新代码读旧缓存；
+     * 空串 = 部署前中止或已回滚，缓存仍与现有程序匹配，不动。
+     * @return array{success:bool, msg:string}
+     */
+    public static function upgradeFailure(string $finishError): array
+    {
+        if ('' !== $finishError) {
+            cache_truncate();
+            function_exists('page_cache_bump') and page_cache_bump(TRUE);
+            return array('success' => false, 'msg' => $finishError);
+        }
+        // 注：失败原因不止"下载/解压"——站点内存在非 www 属主/不可写文件时，
+        // 升级会**预检中止或覆盖不完整**（旧实现静默跳过＝升级假成功）。文案里给出排查方向，
+        // 细节见 runtime/log 的 upgrade_error（xn_log 恒落盘通道）。
+        return array('success' => false, 'msg' => '升级失败：更新包下载/解压失败，或站点内有文件不可写（属主/权限）导致覆盖不完整'
+            . '——详见 runtime/log 下的 upgrade_error，可执行 chown -R www:www 站点根后重试');
+    }
+
+    /**
      * 系统升级执行体（门禁在 SetManageService::upgrade：CSRF 场景 'admin_set_upgrade' + manageset；
      * 版本由该层以 cloudVersionFresh() 现查后传入）。
      * 升级包地址只认云端 down_path 并经 cloudUrl() 归一（旧键名不再兜底）；cloud_api 未配置 =
@@ -58,22 +77,17 @@ class SystemMaintenanceService
         global $runtime;
         $down_meta = \App\Service\System\CloudOpsService::codes();
         if (!is_array($down_meta)) {
-            message(-1, '未配置云端地址（cloud_api），无法获取升级包');
+            return array('success' => false, 'msg' => '未配置云端地址（cloud_api），无法获取升级包');
         }
-        // 升级包地址**只认 API.md §0.1 的 `down_path`**（`cloud_api` 为唯一源）。
-        // 旧官方键名（upgrade/down/down_url/package/zip）已随官方云端一并退出，不再兜底。
-        // 走 cloudUrl() 归一是必须的：商店下发的绝对 URL 用商店自己的 site_url，不归一会指向不可达主机。
         $down_path = (!empty($down_meta['down_path']) && is_string($down_meta['down_path']))
             ? \App\Service\System\CloudOpsService::cloudUrl($down_meta['down_path'])
             : '';
-        empty($down_path) and message(-1, '未获取到升级包地址（商店 api.php 未提供 down_path）');
+        if ('' === $down_path) {
+            return array('success' => false, 'msg' => '未获取到升级包地址（商店 api.php 未提供 down_path）');
+        }
         $r = \App\Service\System\CloudOpsService::updateDown($down_path, $cloud_version);
         if (false === $r) {
-            // 注：失败原因不止"下载/解压"——站点内存在非 www 属主/不可写文件时，
-            // 升级会**预检中止或覆盖不完整**（旧实现静默跳过＝升级假成功）。文案里给出排查方向，
-            // 细节见 runtime/log 的 upgrade_error（xn_log 恒落盘通道）。
-            return array('success' => false, 'msg' => '升级失败：更新包下载/解压失败，或站点内有文件不可写（属主/权限）导致覆盖不完整'
-                . '——详见 runtime/log 下的 upgrade_error，可执行 chown -R www:www 站点根后重试');
+            return self::upgradeFailure(\App\Service\System\CloudOpsService::upgradeFinishError());
         }
         cache_truncate();
         function_exists('page_cache_bump') and page_cache_bump(TRUE);
@@ -89,7 +103,7 @@ class SystemMaintenanceService
         $cfgFile = \nncms_runtime_path('config.php');
         if (is_file($cfgFile)) {
             $cfgSrc = (string)@file_get_contents($cfgFile);
-            if (preg_match("#^[ \t]*'version'[ \t]*=>[ \t]*'([0-9]+(?:\.[0-9]+){1,3})'#m", $cfgSrc, $mV)) {
+            if (preg_match("#^[ \t]*'version'[ \t]*=>[ \t]*'([0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?)'#m", $cfgSrc, $mV)) {
                 $applied = $mV[1];
             }
         }
@@ -121,14 +135,31 @@ class SystemMaintenanceService
             'tag_id' => 'id', 'vod' => 'vid', 'vod_sticky' => 'vid', 'vod_vid' => 'vid',
             'vod_top' => 'vid', 'vod_top_ip' => 'id', 'art_top' => 'aid', 'art_top_ip' => 'id',
         );
+        // 关联业务表：同步清空以防新入库视频/文章复用自增 ID 后挂接旧弹幕、点赞、收藏、回收站或旧批次回滚记录
+        $optionalTables = array(
+            'tag_art' => 'id', 'danmu' => 'id', 'like' => 'id', 'favorites' => 'id',
+            'recycle' => 'id', 'api_import_batch' => 'id', 'api_import_batch_item' => 'id',
+            'vod_origin' => 'vid', 'vod_category_guard' => 'vid',
+        );
         $failed = array();
         foreach ($clearTables as $_table => $_pk) {
             // ⚠ 不再忽略返回值：PdoDriver::truncate 修正后可如实报失败，而这是破坏性最高的入口，
             //   静默"清空成功"会让运营以为站点已清空、实际残留半截数据（比失败本身更坏）。
             false === \App\Repository\RepositoryFactory::table($_table, $_pk)->truncate() and $failed[] = $_table;
         }
+        $db = _SERVER('db');
+        $tablepre = is_object($db) && isset($db->tablepre) ? (string)$db->tablepre : '';
+        foreach ($optionalTables as $_table => $_pk) {
+            if (!function_exists('db_find_table') || db_find_table($tablepre . $_table)) {
+                false === \App\Repository\RepositoryFactory::table($_table, $_pk)->truncate() and $failed[] = $_table;
+            }
+        }
 
-        config_runtime_set_values(array('tg' => '', 'email' => '', 'agg' => ''));
+        config_runtime_set_values(array('tg' => '', 'email' => ''));
+        // 统计代码只存物理 config.php（不允许经 runtime_conf 覆盖）
+        if ('' !== (string)($conf['agg'] ?? '') && FALSE === file_replace_var(\nncms_runtime_path_w('config.php'), array('agg' => ''))) {
+            xn_log('clear data: agg not cleared, config.php is not writable', 'error');
+        }
         $conf['vodplayer'] = array();
         $conf['api'] = array();
         $conf['bind'] = array();
@@ -214,64 +245,46 @@ class SystemMaintenanceService
     }
 
     /**
-     * 全量视频名批量灌入 ES：LIMIT 分页（每页 100）扫描 vod 的 vid/name 两列（显式列清单，
-     * 避开 play_url 大字段），逐页 ElasticService::bulkInsert 并按响应 items 的 HTTP 状态计数。
-     * 深分页 OFFSET 形态（技术债 #12），量大时靠 set_time_limit(0) 续命；
-     * 失败条目只计数不重试，审计 es_bulk 记 total/success/failed 三口径。
-     * @param object $db 数据库连接对象（仅取其 tablepre 拼表名；调用点传路由层 $_SERVER['db']）
-     * @return array{success:true, msg:string} msg 为多行统计文本；success 恒 true（failed>0 也如此，看 msg 区分）
+     * 把全部已发布影片的 vid 与片名分批写入 ES（按 vid 续读，每批 100 条）。
+     * 没有得到「已写入」回执的一律算失败（包括整批没有响应的），只要有失败就不报成功。
+     * @param object $db 未使用，保留以兼容调用方
+     * @return array{success:bool, msg:string}
      */
     public static function esBulkImport($db): array
     {
         set_time_limit(0);
         $page_size = 100;
-        $page = 1;
-        $total_success = 0;
-        $total_failed = 0;
-        $tablepre = $db->tablepre;
-        $t_vod = $tablepre . 'vod';
-        $countRow = \App\Repository\RepositoryFactory::vod()->builder()->select(array('COUNT(*) AS total'))->first();
-        $total = intval(array_value($countRow, 'total', 0));
-        while (true) {
-            $offset = ($page - 1) * $page_size;
-            $rows = \App\Repository\RepositoryFactory::vod()->builder()->select(array('vid', 'name'))->limit($page_size, $offset)->get();
-            if (empty($rows) || !is_array($rows)) {
-                break;
-            }
-            $bulk_data = array();
+        $last = $total = $saved = 0;
+        // 与前台同一口径：老站内容升级没跑完时，1.0.4 的采集片（状态值 1）也要导入
+        \App\Service\System\ContentSchema::ensure();
+        $statuses = \App\Service\Content\ContentVisibilityService::videoStatuses();
+        do {
+            $rows = \App\Repository\RepositoryFactory::vod()->builder()->select(array('vid', 'name'))
+                ->whereIn('status', $statuses)->where('vid', '>', $last)->orderBy('vid', 'ASC')->limit($page_size)->get();
+            if (false === $rows) return array('success' => false, 'msg' => '影片读取失败，ES 批量写入已中断，请查看日志后重试');
+            $docs = array();
             foreach ($rows as $row) {
-                $vid = intval(array_value($row, 'vid', 0));
-                $name = trim((string)array_value($row, 'name', ''));
-                if ($vid > 0 && $name) {
-                    $bulk_data[] = array('vid' => $vid, 'name' => $name);
+                $last = intval($row['vid']);
+                $name = trim((string)$row['name']);
+                if ('' !== $name) $docs[] = array('vid' => $last, 'name' => $name);
+            }
+            if ($docs) {
+                $total += count($docs);
+                $result = \App\Service\System\ElasticService::bulkInsert($docs);
+                foreach ((array)($result['items'] ?? array()) as $item) {
+                    $status = intval($item['index']['status'] ?? 0);
+                    if ($status >= 200 && $status < 300) $saved++;
                 }
             }
-            if (!empty($bulk_data)) {
-                $result = \App\Service\System\ElasticService::bulkInsert($bulk_data);
-                $success = 0;
-                $failed = 0;
-                if (!empty($result['items']) && is_array($result['items'])) {
-                    foreach ($result['items'] as $item) {
-                        if (isset($item['index']['status']) && $item['index']['status'] >= 200 && $item['index']['status'] < 300) {
-                            $success++;
-                        } else {
-                            $failed++;
-                        }
-                    }
-                }
-                $total_success += $success;
-                $total_failed += $failed;
-            }
-            $page++;
-            if (count($rows) < $page_size) {
-                break;
-            }
-        }
-        admin_audit_log('es_bulk', array('total' => $total, 'success' => $total_success, 'failed' => $total_failed));
-        if ($total > 0 && $total_success === 0 && $total_failed === 0) {
+        } while (count($rows) === $page_size);
+        $failed = $total - $saved;
+        admin_audit_log('es_bulk', array('total' => $total, 'success' => $saved, 'failed' => $failed));
+        if ($total > 0 && 0 === $saved) {
             return array('success' => false, 'msg' => 'ES 批量写入失败：无法连接 ES 服务或索引不可用，请先检查连接状态并确认已创建索引');
         }
-        $msg = "批量写入完成！总数据量：{$total}，成功：{$total_success}，失败：{$total_failed}";
-        return array('success' => true, 'msg' => $msg);
+        $msg = "总数据量：{$total}，成功：{$saved}，失败：{$failed}";
+        return $failed > 0
+            ? array('success' => false, 'msg' => "批量写入没有全部完成，{$msg}。请检查 ES 服务后重新执行，已写入的会覆盖更新")
+            : array('success' => true, 'msg' => "批量写入完成！{$msg}");
     }
 }

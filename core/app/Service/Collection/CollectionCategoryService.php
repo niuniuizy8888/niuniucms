@@ -130,6 +130,15 @@ class CollectionCategoryService
         return $index['ids'][$id] ?? 0;
     }
 
+    /** 该条目有旧绑定但尚待站长确认；用于和「主动不绑定」的分类区分提示。 */
+    public static function bindingPending(array $index, array $item): bool
+    {
+        $name = $item['type_name'] ?? '';
+        $id = $item['type_id'] ?? null;
+        return (is_string($name) && isset($index['pending'][$name]))
+            || ((is_int($id) || is_string($id)) && isset($index['pendingIds'][$id]));
+    }
+
     public static function usesVideoIds(array $bindings): bool
     {
         foreach ($bindings as $entry) if (is_array($entry)) return true;

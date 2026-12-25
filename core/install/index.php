@@ -25,7 +25,7 @@ define('NNCMS_LEGACY_MARK', is_file(APP_PATH . 'config/config.php') ? 'config/co
 // 安装锁：新位置 data/install.lock（回退 core/config/install.lock / core/install.lock）
 define('NNCMS_INSTALL_LOCK', nncms_runtime_path('install.lock'));
 define('NNCMS_INSTALL_LOCK_LEGACY', APP_PATH . 'core/install.lock');
-define('NNCMS_INSTALL_CFG_EXISTS', is_file(nncms_runtime_path('config.php')) || is_file(APP_PATH . 'data/config.php') || is_file(APP_PATH . 'core/config/config.php'));
+define('NNCMS_INSTALL_CFG_EXISTS', is_file(nncms_runtime_path('config.php')));
 define('DEBUG', (is_file(NNCMS_INSTALL_LOCK) || is_file(NNCMS_INSTALL_LOCK_LEGACY) || NNCMS_INSTALL_CFG_EXISTS || '' !== NNCMS_LEGACY_MARK) ? 0 : 2);
 define('MESSAGE_HTM_PATH', INSTALL_PATH . 'html/message.html');
 $conf = (include APP_PATH . 'core/config/config.default.php');
@@ -43,8 +43,8 @@ include APP_PATH . 'core/model/addons.php';
 include APP_PATH . 'core/model/user.php';
 $lang=include APP_PATH . 'core/lang/zh_cn.php';
 $_SERVER['lang'] = $lang;
-(is_file(NNCMS_INSTALL_LOCK) || is_file(NNCMS_INSTALL_LOCK_LEGACY)) AND message(0, jump($lang['already_installed'], '../'));
-NNCMS_INSTALL_CFG_EXISTS AND message(0, jump($lang['installed_tips'], '../'));
+(is_file(NNCMS_INSTALL_LOCK) || is_file(NNCMS_INSTALL_LOCK_LEGACY)) AND message(0, jump($lang['already_installed'], './'));
+NNCMS_INSTALL_CFG_EXISTS AND message(0, jump($lang['installed_tips'], './'));
 if ('' !== NNCMS_LEGACY_MARK) {
     http_response_code(403);
     message(-1, '检测到旧版牛牛CMS 的数据（' . NNCMS_LEGACY_MARK . '），这是一个待升级的站点，安装向导已禁用。请上传并运行 upgrade.php 完成升级；如确实要全新安装，请先删除旧版的 config/、install/ 目录与根目录 install.lock。');
@@ -80,15 +80,41 @@ if (empty($action)) {
         !$pdo_mysql_support AND message(-1, lang('evn_not_support_php_mysql')); 
         // 跳过环境检测页直达本步时同样拦截（必需扩展 / 可写目录 / 核心文件）
         ($precheck = install_precheck_error()) AND message(-1, $precheck);
+        $install_csrf = install_csrf_token((string)$conf['auth_key']);
+        $install_token_required = install_token_required();
+        $install_token_from_env = trim((string)getenv('NNCMS_INSTALL_TOKEN')) !== '';
+        if ($install_token_required && !$install_token_from_env) {
+            if ('' === install_ensure_token()) {
+                message(-1, '无法在 runtime/ 目录生成一次性安装令牌，请确认 runtime/ 目录可写后刷新重试。');
+            }
+        }
         include INSTALL_PATH . "html/database.html";
     } else {
+        // 安全加固：全环境（含本机/局域网）一律校验同源头（Sec-Fetch-Site / Origin）与安装表单 CSRF 令牌，阻断外部恶意网页跨站自动提交抢装
+        install_assert_same_origin();
+        $submittedCsrf = trim((string)param('install_csrf', '', FALSE));
+        if (!install_verify_csrf($submittedCsrf, (string)$conf['auth_key'])) {
+            message(-1, '安装表单安全校验已过期或无效，请返回上一步刷新安装页面后重新提交。');
+        }
+        // 安全加固：公网访问（或显式配置 NNCMS_INSTALL_TOKEN）时强制一次性安装令牌，防未装窗口期被抢装/探测内网
+        if (install_token_required()) {
+            $tokIpKey = function_exists('ip_rate_bucket') ? ip_rate_bucket() : (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+            if (class_exists('\App\Service\System\ThrottleService') && !\App\Service\System\ThrottleService::check('install_token', $tokIpKey, 10, 300)) {
+                message(-1, '安装令牌校验过于频繁，请5分钟后再试。');
+            }
+            $expectedInstallToken = install_ensure_token();
+            $submittedInstallToken = trim((string)param('install_token', '', FALSE));
+            if ($expectedInstallToken === '' || $submittedInstallToken === '' || !hash_equals($expectedInstallToken, $submittedInstallToken)) {
+                message('install_token', '公网安装须填写有效的一次性安装令牌（请登录服务器查看 runtime/install_token.php 第 2 行）。');
+            }
+        }
         $type = 'pdo_mysql';
         $engine = param('engine');
         $host = trim((string)param('host', '', FALSE));
-        $name = param('name');
+        $name = trim((string)param('name'));
         $user = trim((string)param('user', '', FALSE));
         $password = (string)param('password', '', FALSE);
-        $tablepre = param('tablepre');
+        $tablepre = trim((string)param('tablepre'));
         $force = param('force');
         $adminemail = param('adminemail');
         $adminuser = param('adminuser');
@@ -98,16 +124,35 @@ if (empty($action)) {
         empty($host) AND message('host', lang('dbhost_is_empty'));
         empty($name) AND message('name', lang('dbname_is_empty'));
         empty($user) AND message('user', lang('dbuser_is_empty'));
-        empty($adminpassRaw) AND message('adminpass', lang('adminuser_is_empty'));
+        empty($adminuser) AND message('adminuser', lang('adminuser_is_empty'));
+        empty($adminpassRaw) AND message('adminpass', lang('adminpass_is_empty'));
         $adminpassrepeatRaw !== $adminpassRaw and message('adminpassrepeat', lang('password_incorrect'));
-        empty($adminemail) AND message('adminemail', lang('adminpass_is_empty'));
-        // 主机格式白名单（支持域名、IPv4、[IPv6] 及可选 :port），阻断 PDO DSN 分号参数注入
+        empty($adminemail) AND message('adminemail', lang('email_is_empty'));
+        !is_email($adminemail, $emailErr) AND message('adminemail', $emailErr ?: lang('email_format_mismatch'));
+        // 主机格式白名单（支持域名、IPv4、[IPv6] 及可选 :port），并在写入 config 与建库前完成 host/port 拆分
         if (!preg_match('/^(?:[A-Za-z0-9.-]{1,253}|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/D', $host)) {
             message('host', '数据库主机格式不合法：仅允许域名、IPv4 或 [IPv6] 及可选端口');
         }
+        $dsnHost = $host;
+        $port = 3306;
+        if (preg_match('/^\[([0-9a-fA-F:]+)\](?::([0-9]{1,5}))?$/D', $host, $hm)) {
+            $dsnHost = $hm[1];
+            if (isset($hm[2]) && $hm[2] !== '') $port = (int)$hm[2];
+        } elseif (preg_match('/^([A-Za-z0-9.-]+):([0-9]{1,5})$/D', $host, $hm)) {
+            $dsnHost = $hm[1];
+            $port = (int)$hm[2];
+        }
+        if ($port < 1 || $port > 65535) {
+            message('host', '数据库端口不合法（范围 1-65535）');
+        }
+        if (!in_array(strtolower((string)$engine), array('innodb', 'myisam'), TRUE)) {
+            $engine = 'innodb';
+        } else {
+            $engine = strtolower((string)$engine);
+        }
         // 管理员用户名/密码强度校验（按原始密码长度校验，防止 HTML 实体膨胀绕过 12 位下限）
-        if (!preg_match('#^[a-zA-Z0-9_]{2,32}$#', $adminuser)) {
-            message('adminuser', '管理员用户名不合法：仅允许字母、数字、下划线，长度 2-32');
+        if (!preg_match('#^[a-zA-Z0-9_]{2,16}$#', $adminuser)) {
+            message('adminuser', '管理员用户名不合法：仅允许字母、数字、下划线，长度 2-16');
         }
         if (strlen($adminpassRaw) < 12) { // 安全审查 L-5：6 → 12
             message('adminpass', '管理员密码至少 12 位');
@@ -119,15 +164,15 @@ if (empty($action)) {
         if ($installMutexFp === false || !@flock($installMutexFp, LOCK_EX | LOCK_NB)) {
             message(-1, '安装程序正在执行中，请勿重复提交。');
         }
-        register_shutdown_function(static function () use ($installMutexFp, $installMutexFile) {
+        register_shutdown_function(static function () use ($installMutexFp) {
             if (is_resource($installMutexFp)) {
                 @flock($installMutexFp, LOCK_UN);
                 @fclose($installMutexFp);
             }
-            @unlink($installMutexFile);
+            // 保留 0 字节 .install.mutex 节点不 unlink，避免 POSIX flock 在 unlink/重建不同 inode 时失去排他性
         });
         if (is_file($installLockTarget) || is_file(NNCMS_INSTALL_LOCK_LEGACY) || is_file(nncms_runtime_path('config.php'))) {
-            message(0, jump($lang['already_installed'], '../'));
+            message(0, jump($lang['already_installed'], './'));
         }
         // POST 直达时同样拦截缺少 pdo_mysql 的环境（GET 页已拦截，防绕过）
         !extension_loaded('pdo_mysql') AND message(-1, lang('evn_not_support_php_mysql'));
@@ -143,42 +188,24 @@ if (empty($action)) {
         if (!_db_is_valid_database_name($name)) {
             message('name', '数据库名称不合法：仅允许字母、数字、下划线，可数字开头，例如 38_123_cms');
         }
-        ini_set('mysql.connect_timeout', 5);
         ini_set('default_socket_timeout', 5);
         $conf['db']['type'] = $type;
-        $conf['db']['mysql']['master']['host'] = $host;
-        $conf['db']['mysql']['master']['name'] = $name;
-        $conf['db']['mysql']['master']['user'] = $user;
-        $conf['db']['mysql']['master']['password'] = $password;
-        $conf['db']['mysql']['master']['tablepre'] = $tablepre;
-        $conf['db']['mysql']['master']['engine'] = $engine;
-        $conf['db']['pdo_mysql']['master']['host'] = $host;
+        $conf['db']['pdo_mysql']['master']['host'] = $dsnHost;
+        $conf['db']['pdo_mysql']['master']['port'] = $port;
         $conf['db']['pdo_mysql']['master']['name'] = $name;
         $conf['db']['pdo_mysql']['master']['user'] = $user;
         $conf['db']['pdo_mysql']['master']['password'] = $password;
         $conf['db']['pdo_mysql']['master']['tablepre'] = $tablepre;
         $conf['db']['pdo_mysql']['master']['engine'] = $engine;
-        $pre = preg_replace('#[^a-zA-Z0-9_.\-]#', '', ($_SERVER['HTTP_HOST'] ?? 'localhost')) . '_';
+        // 每次安装用不同前缀：同域名重装时，Redis/Memcached/APCu 里旧站的设置不会被新站读到并写回新库
+        $pre = preg_replace('#[^a-zA-Z0-9_.\-]#', '', ($_SERVER['HTTP_HOST'] ?? 'localhost')) . '_' . bin2hex(random_bytes(3)) . '_';
         $conf['cache']['memcached']['cachepre'] = $pre;
-        $conf['cache']['yac']['cachepre'] = $pre;
         $conf['cache']['mysql']['cachepre'] = $pre;
         $_SERVER['db'] = $db = db_new($conf['db']);
         $r = db_connect($db);
         if (!$r) {
             if (1049 == $errno) {
-                // 库不存在：自动建库（支持 IPv4/域名/[IPv6]:port，严格校验端口范围防 DSN 注入）
-                $dsnHost = $host;
-                $port = 3306;
-                if (preg_match('/^\[([0-9a-fA-F:]+)\](?::([0-9]{1,5}))?$/D', $host, $hm)) {
-                    $dsnHost = $hm[1];
-                    if (isset($hm[2]) && $hm[2] !== '') $port = (int)$hm[2];
-                } elseif (preg_match('/^([A-Za-z0-9.-]+):([0-9]{1,5})$/D', $host, $hm)) {
-                    $dsnHost = $hm[1];
-                    $port = (int)$hm[2];
-                }
-                if ($port < 1 || $port > 65535) {
-                    message('host', '数据库端口不合法（范围 1-65535）');
-                }
+                // 库不存在：自动建库（复用前面已拆分校验的 $dsnHost / $port）
                 $created = FALSE;
                 try {
                     $attr = array(PDO::ATTR_TIMEOUT => 5);
@@ -192,22 +219,28 @@ if (empty($action)) {
                     $error = isset($link) ? $link->errorInfo() : array();
                     $errno = $error[1] ?? $errno;
                     $errstr = $error[2] ?? $errstr;
-                    message(-1, "$errstr (errno: $errno)");
+                    message(-1, install_db_error_message($errno, $errstr, $dsnHost, $port));
                 }
                 // 建库成功后重建站点连接（修复：原 $db 指向尚不存在的库，
                 // 建库后未重连导致后续 install.sql 全部执行失败）
                 $_SERVER['db'] = $db = db_new($conf['db']);
                 $db and $r = db_connect($db);
                 if (!$r) {
-                    message(-1, "$errstr (errno: $errno)");
+                    message(-1, install_db_error_message($errno, $errstr, $dsnHost, $port));
                 }
             } else {
-                message(-1, "$errstr (errno: $errno)");
+                message(-1, install_db_error_message($errno, $errstr, $dsnHost, $port));
             }
         } 
-        if (!@copy(APP_PATH . 'core/config/config.default.php', ($cfgFile = nncms_runtime_path_w('config.php'))) || !is_file($cfgFile)) {
+        $cfgFile = nncms_runtime_path_w('config.php');
+        $cfgTmpFile = $cfgFile . '.installing.' . getmypid() . '.php';
+        register_shutdown_function(static function () use ($cfgTmpFile) {
+            if (is_file($cfgTmpFile)) @unlink($cfgTmpFile);
+        });
+        if (!@copy(APP_PATH . 'core/config/config.default.php', $cfgTmpFile) || !is_file($cfgTmpFile)) {
             message(-1, '无法写入配置文件（' . $cfgFile . '）：请确认 data/ 或 core/config/ 对运行 PHP 的用户可写后重试。');
         }
+        $report = param('report', 0);
         $replace = array();
         $replace['db'] = $conf['db'];
         // 添加多层缓存配置（最快优先顺序）
@@ -215,97 +248,86 @@ if (empty($action)) {
             'enable' => true,
             'layers' => array(
                 array('driver' => 'static'),
-                array('driver' => 'apcu',    'config' => array('cachepre' => $pre)),
-                array('driver' => 'yac',     'config' => array('cachepre' => $pre)),
-                array('driver' => 'redis',   'config' => array('host' => '127.0.0.1', 'port' => 6379, 'cachepre' => $pre)),
-                array('driver' => 'memcached','config' => array('servers' => array(array('host' => '127.0.0.1', 'port' => 11211)))),
-                array('driver' => 'mysql',   'config' => array('cachepre' => $pre)),
+                array('driver' => 'apcu',      'config' => array('cachepre' => $pre)),
+                array('driver' => 'redis',     'config' => array('host' => '127.0.0.1', 'port' => 6379, 'cachepre' => $pre)),
+                array('driver' => 'memcached', 'config' => array('servers' => array(array('host' => '127.0.0.1', 'port' => 11211)), 'cachepre' => $pre)),
+                array('driver' => 'mysql',     'config' => array('cachepre' => $pre)),
             ),
         );
         $replace['cache'] = $conf['cache'];
         $replace['cookie_pre'] = $tablepre;
         $rand = xn_rand(64);
         $replace['auth_key'] = $rand;
-        // M-2 part2：为新装站生成专用随机商店令牌（与 auth_key 解耦），落盘并用于安装上报，
-        // 商店按 installs.token 认这枚值（^[A-Za-z0-9]{16,64}$，老站点回退派生 token 仍可用）。
         $storeReportToken = bin2hex(random_bytes(16));
         $replace['store_report_token'] = $storeReportToken;
         $replace['installed'] = 1;
+        $replace['install_report'] = !empty($report) ? 1 : 0;
         $replace['cms_lang'] = 'zh_cn';
-        // 后台入口名：**保持出厂默认 `admin.php`**，不做自动随机改名。
-        // 历史沿革：旧实现安装成功时把 admin.php 随机改名并回写 admin_entry（当时入口文件对 admin.php
-        // 自身返回 403，属"强制先改名才可用"的配套动作）。现改为「入口默认可直接访问 + 建议改名」：
-        //   · 出厂 config.default.php 的 admin_entry 就是 admin.php，与包内文件一致 ⇒ 开箱即用；
-        //   · 安全加固由登录限流、写操作场景令牌、未登录改写登录页三道纵深承担；
-        //   · 仍想隐去入口名的站点，安装后手工把入口文件改成随机名并同步 admin_entry 即可
-        //     （升级时的入口同步见 CloudOpsService::syncAdminEntry()，它按 admin_entry 覆盖对应文件）。
-        // 显式写一次 admin_entry，避免与会随机改名的历史包产生混淆。
         $replace['admin_entry'] = 'admin.php';
         $conf['admin_entry'] = 'admin.php'; // done.html 展示实际入口名
-        // 安全审查 M-3：新安装显式写入出站内网拦截=1（config.default 已同口径；显式写一次防模板被改）
         $replace['outbound_block_private'] = 1;
         $replace['admin_bind_ip'] = 0;
+        $_installRawHost = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+        $_installHost = $_installRawHost;
+        if (preg_match('/^\[([^\]]+)\](?::\d+)?$/', $_installHost, $_ihm)) {
+            $_installHost = $_ihm[1];
+        } elseif (substr_count($_installHost, ':') === 1 && preg_match('/^([^:]+):\d+$/', $_installHost, $_ihm)) {
+            $_installHost = $_ihm[1];
+        }
+        $_installHost = strtolower(rtrim($_installHost, '.'));
+        if ($_installHost !== ''
+            && $_installHost !== 'localhost'
+            && filter_var($_installHost, FILTER_VALIDATE_IP) === false
+            && str_contains($_installHost, '.')
+            && preg_match('/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/', $_installHost)
+        ) {
+            $replace['site_host'] = $_installHost;
+            if (str_starts_with($_installHost, 'www.') && substr_count($_installHost, '.') >= 2) {
+                $replace['allowed_hosts'] = $_installHost . ',' . substr($_installHost, 4);
+            }
+        }
         if (function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare(trim((string)($_SERVER['REMOTE_ADDR'] ?? '')))
             && !empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
             $replace['cdn_on'] = 1;
         }
-        if (!file_replace_var($cfgFile, $replace)) {
-            @unlink($cfgFile);
-            message(-1, '写入配置文件失败（' . (isset($cfgFile)?$cfgFile:nncms_runtime_path_w('config.php')) . '）：请确认目录可写后重试。');
+        if (!file_replace_var($cfgTmpFile, $replace)) {
+            @unlink($cfgTmpFile);
+            message(-1, '写入配置文件失败（' . $cfgFile . '）：请确认目录可写后重试。');
         }
-        // 回读校验 auth_key 确实落盘（64 位）：写入"成功"但内容未替换（模板格式被改/opcache 旧值）时站点会
-        // 长期依赖回退密钥，安装阶段就拦下
-        clearstatcache(TRUE, $cfgFile);
-        function_exists('opcache_invalidate') && @opcache_invalidate($cfgFile, TRUE);
-        $writtenConf = call_user_func(function ($f) { return @include $f; }, $cfgFile); // 隔离作用域，避免 config 顶部变量污染向导
+        clearstatcache(TRUE, $cfgTmpFile);
+        function_exists('opcache_invalidate') && @opcache_invalidate($cfgTmpFile, TRUE);
+        $writtenConf = call_user_func(function ($f) { return @include $f; }, $cfgTmpFile);
         if (!is_array($writtenConf) || !isset($writtenConf['auth_key']) || $writtenConf['auth_key'] !== $rand || 64 !== strlen((string)$writtenConf['auth_key'])) {
-            @unlink($cfgFile);
-            message(-1, '写入配置文件 core/config/config.php 后校验失败（auth_key 未写入）：请确认该文件可写且未被安全软件拦截后重新安装。');
+            @unlink($cfgTmpFile);
+            message(-1, '写入配置文件 ' . $cfgFile . ' 后校验失败（auth_key 未写入）：请确认该文件可写且未被安全软件拦截后重新安装。');
         }
         unset($writtenConf);
         $conf['auth_key'] = $rand;
-        // 安装完成后移除仓库自带的独立数据库配置（config/database.php 会整体覆盖写盘配置），确保安装填写的驱动/凭据生效
-        $dbConfigFile = APP_PATH . 'core/config/database.php';
+        $dbConfigFile = nncms_runtime_path('database.php');
         is_file($dbConfigFile) and @rename($dbConfigFile, $dbConfigFile . '.installed.bak');
-        $conf['cache']['mysql']['db'] = $db;  
+        $conf['cache']['mysql']['db'] = $db;
         $_SERVER['cache'] = $cache = !empty($conf['cache']) ? cache_new($conf['cache']) : NULL;
-        install_sql_file($tablepre, INSTALL_PATH . 'install.sql', $engine); 
-        // 管理员密码
+        // 先完成导库与覆盖默认管理员密码，再将临时 config 原子切换为正式 config.php 并写 install.lock，杜绝中途异常导致半成品 302 死循环
+        install_sql_file($tablepre, INSTALL_PATH . 'install.sql', $engine, $cfgTmpFile);
         $password = password_hash_custom($adminpass);
         $update = array('username' => $adminuser, 'email' => $adminemail, 'password' => $password, 'salt' => '', 'create_date' => $time);
         $r = db_update('user', array('uid' => 1), $update);
         if (!$r) {
-            // 覆盖失败将保留 install.sql 内置默认 admin 凭据（公开已知散列），必须阻断上线
-            message(-1, '管理员账号写入失败（请检查数据库权限）。默认凭据未被覆盖，安装已中止：请删除 ' . nncms_runtime_path('config.php') . ' 后重新安装');
+            @unlink($cfgTmpFile);
+            message(-1, '管理员账号写入失败（请检查数据库权限）。默认凭据未被覆盖，安装已中止，请修正数据库权限后重试安装');
         }
-        // 安装信息上报：安全审查 M-2 起表单**默认不勾选**（database.html，用户主动勾选才提交 report=1）；
-        // 未勾选则 POST 不携带该字段（param 默认 0）；勾选即上报机器通道 token 至云端登记——
-        // 该 token 可调用本站 api.php（cron/rsync 采集、replace/store_push 批量改写 vod 播放/图片域名）；
-        // 云端异步采集依赖该登记，不上报则无法使用云端异步采集（云端 token 校验天然拦截）；
-        // 上报失败静默不阻塞安装；以用户显式勾选为准，不再受 install_report_on 配置/IP 过滤限制
-        $report = param('report', 0);
-        $replace = array();
-        $replace['install_report'] = !empty($report) ? 1 : 0;
         if (!empty($report)) {
-            // 上报地址（B3）：只用 config.default 的 cloud_api（商店服务端，域名派生自 $nn_cloud_host）
             $defaults = include APP_PATH . 'core/config/config.default.php';
             $cloudApi = isset($defaults['cloud_api']) ? rtrim(trim((string)$defaults['cloud_api']), '/') : '';
-            // token=api_wire_token('api') 派生值（md5(auth_key|nncms-api-token|api)）：云端 rsync 回调/
-            // 替换推送回带该 token，CMS api.php 走主放行路径校验（auth_key 本体不再上报）
             $post = array(
-                'token' => $storeReportToken, // M-2 part2：上报专用随机令牌（非 auth_key 派生）
+                'token' => $storeReportToken,
                 'host' => _SERVER('HTTP_HOST'),
                 'domain' => _SERVER('REQUEST_SCHEME').'://'._SERVER('HTTP_HOST'),
                 'serverip' =>_SERVER('SERVER_ADDR'),
                 'cms_version' => isset($defaults['version']) ? (string)$defaults['version'] : '',
                 'php_version' => PHP_VERSION,
-                // 站点名（安装向导无站点名输入，取出厂默认 sitename，后台改名不会回写云端）
                 'sitename' => isset($defaults['sitename']) ? (string)$defaults['sitename'] : '',
-                );
-            // 上报地址：只用 config.default 的 cloud_api（域名派生自 $nn_cloud_host）。
-            // 【已移除】旧的 `http://example.com/?cmsinstall.html` 回退：该官方云端已停用，
-            // 且是明文 HTTP，保留回退只会把安装信息发到一个不再服务的地址（fail-closed 更安全）。
-            // cloud_api 留空 ⇒ 直接跳过上报，不产生任何出网请求。
+            );
             $reportUrl = '' !== $cloudApi ? $cloudApi . '/index.php?api=install' : '';
             if ('' !== $reportUrl) {
                 $json = https_request($reportUrl, $post, '', 500, 1, 8 * 1048576, 'cloud');
@@ -313,28 +335,25 @@ if (empty($action)) {
                 xn_log('install report skipped: cloud_api is empty', 'install_report');
             }
         }
+        $cfgPlaced = @rename($cfgTmpFile, $cfgFile);
+        if (!$cfgPlaced) {
+            $cfgPlaced = @copy($cfgTmpFile, $cfgFile);
+            @unlink($cfgTmpFile);
+        }
+        if (!$cfgPlaced || !is_file($cfgFile)) {
+            @unlink($cfgTmpFile);
+            message(-1, '写入配置文件 ' . $cfgFile . ' 失败：请确认该文件对运行 PHP 的用户（如 www）可写。');
+        }
+        clearstatcache(TRUE, $cfgFile);
+        function_exists('opcache_invalidate') && @opcache_invalidate($cfgFile, TRUE);
         $lockWritePath = nncms_runtime_path_w('install.lock');
         if (FALSE === @file_put_contents($lockWritePath, 'install_time:' . date('Y-m-d H:i:s'), LOCK_EX)) {
-            message(-1, '无法写入 install.lock（' . $lockWritePath . '）：请确认 data/ 或 core/config/ 可写。数据库与配置已写入，修正权限后手动创建该文件即可完成安装。');
+            @unlink($cfgFile);
+            message(-1, '无法写入 install.lock（' . $lockWritePath . '）：已回滚 config.php 避免重定向死循环，请确认 data/ 或 core/config/ 可写后重新提交安装。');
         }
-        // 生成8位随机后台目录名
-        /*$admin_path = strtolower(xn_rand(8));
-        // 重命名后台目录（兼容交付包目录 x9m2k7qa 与开发/常规形态目录 admin）
-        $old_dir_name = is_dir(APP_PATH . 'x9m2k7qa') ? 'x9m2k7qa' : (is_dir(APP_PATH . 'admin') ? 'admin' : '');
-        $old_admin_path = APP_PATH . $old_dir_name;
-        $new_admin_path = APP_PATH . $admin_path;
-        if ($old_dir_name && is_dir($old_admin_path) && !is_dir($new_admin_path)) {
-            if (!@rename($old_admin_path, $new_admin_path)) {
-                // 重命名失败（权限/占用）：回滚 install.lock 让安装可重试，并明确报错
-                @unlink(NNCMS_INSTALL_LOCK);
-                message(-1, '后台目录重命名失败（请检查目录权限）。注意：安装配置已写入，重试前需先删除 config/config.php');
-            }
-        }
-        // 将新的 admin 路径写入配置
-        $replace = array();
-        $replace['admin_path'] = $admin_path;*/
-        if (!file_replace_var($cfgFile, $replace)) {
-            message(-1, '写入配置文件 core/config/config.php 失败：请确认该文件对运行 PHP 的用户（如 www）可写。');
+        function_exists('ensure_dir_deny_htaccess') && ensure_dir_deny_htaccess(dirname($lockWritePath));
+        foreach (array(APP_PATH . 'runtime/install_token.php', APP_PATH . 'runtime/install_token.txt') as $tokFile) {
+            is_file($tokFile) and @unlink($tokFile);
         }
         // 独立安装完成页（成功走专用完成页，风格与安装向导一致；失败仍走 message.html）
         include INSTALL_PATH . 'html/done.html';
@@ -419,6 +438,7 @@ function install_ext_list()
         array('name' => 'json',       'tip' => '',                              'msg' => 'json ' . $req,      'ok' => function_exists('json_encode'), 'must' => TRUE),
         array('name' => 'openssl',    'tip' => 'function_openssl_not_exists',   'msg' => 'openssl ' . $req,   'ok' => extension_loaded('openssl'),    'must' => TRUE),
         array('name' => 'filter',     'tip' => '',                              'msg' => 'filter ' . $req,    'ok' => function_exists('filter_var'),  'must' => TRUE),
+        array('name' => 'dom',        'tip' => '',                              'msg' => '（推荐）dom 未安装：文章富文本净化将降级使用内置白名单解析器', 'ok' => class_exists('\DOMDocument'), 'must' => FALSE),
         array('name' => 'curl',       'tip' => 'function_curl_not_exists',      'msg' => '（可选）curl 未安装：采集、云端服务与在线升级不可用', 'ok' => extension_loaded('curl'), 'must' => FALSE),
         array('name' => 'gd',         'tip' => 'function_gd_not_exists',        'msg' => '（可选）gd 未安装：图片缩略功能不可用', 'ok' => extension_loaded('gd'), 'must' => FALSE),
         array('name' => 'zip',        'tip' => 'function_zip_not_exists',       'msg' => '（可选）zip 未安装：模板/插件下载安装与在线升级不可用', 'ok' => class_exists('ZipArchive'), 'must' => FALSE),
@@ -545,7 +565,7 @@ function install_precheck_error()
  * @param string $engine   目标存储引擎，白名单 myisam/innodb，其余归一为 innodb
  * @return void
  */
-function install_sql_file($tablepre, $sqlfile, $engine = 'innodb')
+function install_sql_file($tablepre, $sqlfile, $engine = 'innodb', $cfgFileOnFail = '')
 {
     global $errno, $errstr;
     // 引擎白名单（表单 radio 值 myisam/innodb），替换 install.sql 内的 ENGINE=。
@@ -560,11 +580,21 @@ function install_sql_file($tablepre, $sqlfile, $engine = 'innodb')
     $s = str_replace("`niuniucms_", "`$tablepre", $s);
     $s = str_replace('ENGINE=MyISAM', 'ENGINE=' . $engine, $s);
     $s = str_replace('ENGINE=InnoDB', 'ENGINE=' . $engine, $s);
+    if ('MYISAM' === $engine) {
+        // MyISAM 单个索引上限 1000 B，utf8mb4 的 varchar(255) 完整索引 1020 B 会报 1071，影片名索引改回前缀
+        $s = str_replace('KEY `idx_name` (`name`)', 'KEY `idx_name` (`name`(191))', $s);
+    }
     $arr = explode(";\n", $s);
     foreach ($arr as $sql) {
         $sql = trim($sql);
         if (empty($sql)) continue;
-        FALSE === db_exec($sql) AND message(-1, "sql: $sql, errno: $errno, errstr: $errstr");
+        if (FALSE === db_exec($sql)) {
+            if ($cfgFileOnFail !== '' && is_file($cfgFileOnFail)) @unlink($cfgFileOnFail);
+            if (function_exists('xn_log')) {
+                xn_log('install_sql_file failed errno=' . $errno . ' errstr=' . $errstr . ' sql=' . substr($sql, 0, 200), 'install_error');
+            }
+            message(-1, '初始化数据表失败（详细原因已记录到 runtime/log/），请检查数据库权限与版本后重试。');
+        }
     }
 }
 
@@ -578,5 +608,176 @@ function install_sql_file($tablepre, $sqlfile, $engine = 'innodb')
  */
 function _db_is_valid_database_name($name): bool
 {
-    return is_string($name) && preg_match('#^[A-Za-z0-9_]+$#', $name);
+    return is_string($name) && (bool)preg_match('#^[A-Za-z0-9_]+$#D', $name);
+}
+
+/** 判断 IP 是否为本机回环或私网地址 */
+function install_ip_is_private(string $addr): bool
+{
+    $norm = function_exists('ip_strip_optional_port') ? ip_strip_optional_port($addr) : trim($addr);
+    if ($norm === '' || false === filter_var($norm, FILTER_VALIDATE_IP)) return false;
+    if (preg_match('/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i', $norm, $m)) {
+        $norm = $m[1];
+    }
+    return function_exists('ip_in_cidr_list') && ip_in_cidr_list($norm, array(
+        '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
+        '::1/128', 'fc00::/7', 'fe80::/10',
+    ));
+}
+
+/** 判断当前安装请求是否来自本机/局域网（任何反代转发头出现公网或异常不可解析地址一律 fail-closed 按公网处理） */
+function install_is_local_request(): bool
+{
+    $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    if (!install_ip_is_private($remote)) {
+        return false;
+    }
+    foreach (array('HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_X_CLIENT_IP', 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR') as $hdr) {
+        if (empty($_SERVER[$hdr]) || !is_string($_SERVER[$hdr])) continue;
+        foreach (explode(',', $_SERVER[$hdr]) as $part) {
+            $trimmed = trim($part);
+            if ($trimmed === '') continue;
+            $cand = function_exists('ip_strip_optional_port') ? ip_strip_optional_port($trimmed) : $trimmed;
+            if ($cand === '' || !install_ip_is_private($cand)) {
+                return false;
+            }
+        }
+    }
+    if (!empty($_SERVER['HTTP_FORWARDED']) && is_string($_SERVER['HTTP_FORWARDED'])) {
+        if (!preg_match_all('/(?:^|[;,\s])for\s*=\s*("[^"]+"|[^\s;,]+)/i', $_SERVER['HTTP_FORWARDED'], $fm) || empty($fm[1])) {
+            return false;
+        }
+        foreach ($fm[1] as $rawFor) {
+            $cand = function_exists('ip_strip_optional_port') ? ip_strip_optional_port($rawFor) : trim($rawFor, "\"' ");
+            if ($cand === '' || !install_ip_is_private($cand)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** 生成安装表单无状态 CSRF 令牌（绑定机器临时密钥与 UTC 日期，免除未配置 PHP 会话环境的 Cookie 依赖） */
+function install_csrf_token(string $authKey, int $dayOffset = 0): string
+{
+    $day = gmdate('Y-m-d', time() + ($dayOffset * 86400));
+    return substr(hash_hmac('sha256', 'nncms_install_csrf|' . $day, $authKey), 0, 32);
+}
+
+/** 校验安装表单 CSRF 令牌（兼容跨 UTC 零点前后的当日与前一日窗口） */
+function install_verify_csrf(string $submitted, string $authKey): bool
+{
+    if ($submitted === '' || $authKey === '') return false;
+    return hash_equals(install_csrf_token($authKey, 0), $submitted)
+        || hash_equals(install_csrf_token($authKey, -1), $submitted);
+}
+
+/** 阻断浏览器跨站自动提交安装请求（Sec-Fetch-Site: cross-site 与异源 Origin） */
+function install_assert_same_origin(): void
+{
+    $secSite = strtolower(trim((string)($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '')));
+    if ($secSite === 'cross-site') {
+        http_response_code(403);
+        message(-1, '拒绝跨站安装请求（Sec-Fetch-Site），请直接在浏览器打开本站安装页面提交。');
+    }
+    if (!empty($_SERVER['HTTP_ORIGIN']) && is_string($_SERVER['HTTP_ORIGIN'])) {
+        $origin = trim($_SERVER['HTTP_ORIGIN']);
+        if (strtolower($origin) === 'null') {
+            http_response_code(403);
+            message(-1, '拒绝匿名来源（Origin: null）跨站安装请求。');
+        }
+        $op = @parse_url($origin);
+        $oScheme = is_array($op) && !empty($op['scheme']) ? strtolower((string)$op['scheme']) : '';
+        $oHost = is_array($op) && !empty($op['host']) ? strtolower((string)$op['host']) : '';
+        if (!in_array($oScheme, array('http', 'https'), true) || $oHost === '') {
+            http_response_code(403);
+            message(-1, '拒绝跨站安装请求（Origin 格式不合法）。');
+        }
+        if (str_contains($oHost, ':') && $oHost[0] !== '[') {
+            $oHost = '[' . $oHost . ']';
+        }
+        $oHasExplicitPort = is_array($op) && !empty($op['port']);
+        $oPort = $oHasExplicitPort ? (int)$op['port'] : ($oScheme === 'https' ? 443 : 80);
+
+        $reqRaw = strtolower(trim((string)($_SERVER['HTTP_HOST'] ?? '')));
+        $reqHostOnly = '';
+        $reqPortExplicit = 0;
+        if (preg_match('/^(\[[0-9a-f:]+\])(?::(\d+))?$/', $reqRaw, $rm)) {
+            $reqHostOnly = $rm[1];
+            $reqPortExplicit = isset($rm[2]) && $rm[2] !== '' ? (int)$rm[2] : 0;
+        } elseif (preg_match('/^([^:]+)(?::(\d+))?$/', $reqRaw, $rm)) {
+            $reqHostOnly = $rm[1];
+            $reqPortExplicit = isset($rm[2]) && $rm[2] !== '' ? (int)$rm[2] : 0;
+        }
+        $isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+            || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
+            || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443;
+        $reqPort = $reqPortExplicit > 0 ? $reqPortExplicit : ($isHttps ? 443 : 80);
+        // 主机名必须完全一致；若任一侧带显式端口（或非 CDN HTTPS->HTTP 代理回源默认端口），有效端口也必须严格一致
+        $portMatches = ($oPort === $reqPort) || (!$oHasExplicitPort && $reqPortExplicit === 0 && in_array($oPort, array(80, 443), true));
+        if ($reqHostOnly === '' || $oHost !== $reqHostOnly || !$portMatches) {
+            http_response_code(403);
+            message(-1, '拒绝跨站安装请求（Origin 与当前站点不一致）。');
+        }
+    }
+}
+
+/** 是否必须校验一次性安装令牌（显式配置 NNCMS_INSTALL_TOKEN 或公网访问时开启） */
+function install_token_required(): bool
+{
+    if (trim((string)getenv('NNCMS_INSTALL_TOKEN')) !== '') {
+        return true;
+    }
+    return !install_is_local_request();
+}
+
+/**
+ * 读取或生成一次性安装令牌（优先环境变量 NNCMS_INSTALL_TOKEN，否则读写带 PHP 退出哨兵的 runtime/install_token.php）。
+ * 即使 Nginx/Caddy/IIS 尚未配置 runtime/ 目录禁止规则，HTTP 直访 .php 也会被 PHP-FPM 执行 exit() 输出空体，杜绝明文泄漏。
+ */
+function install_ensure_token(): string
+{
+    $envTok = trim((string)getenv('NNCMS_INSTALL_TOKEN'));
+    if ($envTok !== '') {
+        return $envTok;
+    }
+    $path = APP_PATH . 'runtime/install_token.php';
+    if (is_file($path)) {
+        $raw = (string)@file_get_contents($path);
+        $existing = trim((string)preg_replace('/^<\?php\b.*?\?>\s*/is', '', $raw));
+        if (preg_match('/^[A-Za-z0-9_-]{16,128}$/', $existing)) {
+            return $existing;
+        }
+    }
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, TRUE);
+    }
+    function_exists('ensure_dir_deny_htaccess') && ensure_dir_deny_htaccess($dir);
+    $token = bin2hex(random_bytes(16));
+    $payload = "<?php exit('Access Denied'); ?>\n" . $token . "\n";
+    if (false === @file_put_contents($path, $payload, LOCK_EX)) {
+        return '';
+    }
+    @chmod($path, 0600);
+    // 清理旧版明文遗留文件（若存在）
+    $legacyTxt = APP_PATH . 'runtime/install_token.txt';
+    is_file($legacyTxt) and @unlink($legacyTxt);
+    return $token;
+}
+
+/** 脱敏数据库连接错误：原始 $errno/$errstr 仅记入 runtime/log/，前端不泄露内网端口探测差异 */
+function install_db_error_message($errno, $errstr, string $host, int $port): string
+{
+    if (function_exists('xn_log')) {
+        xn_log('install db connect failed host=' . $host . ':' . $port . ' errno=' . (string)$errno . ' errstr=' . (string)$errstr, 'install_error');
+    }
+    $code = intval($errno);
+    if ($code === 1045) {
+        return '数据库连接失败：账号或密码错误，或当前来源无权登录（详细原因已记录到 runtime/log/）。';
+    }
+    if ($code === 1044) {
+        return '数据库连接失败：当前账号缺少建库或访问权限，请在面板中先创建数据库并授权（详细原因已记录到 runtime/log/）。';
+    }
+    return '数据库连接失败：请检查数据库地址、端口及服务状态后重试（详细原因已记录到 runtime/log/）。';
 }

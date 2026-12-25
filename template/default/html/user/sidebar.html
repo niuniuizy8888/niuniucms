@@ -56,10 +56,13 @@
                  </li>
                  {/if}
                  <li>
-                     <a class="side-menu__item has-link" href="{$user_logout}">
-                         <i class="side-menu__icon fe fe-log-out"></i>
-                         <span class="side-menu__label">退出登录</span>
-                     </a>
+                     <form method="post" action="{$user_logout}" class="m-0">
+                         <input type="hidden" name="safe_token" value="{$user_logout_token}">
+                         <button type="submit" class="side-menu__item has-link" style="width:100%;background:transparent;border:0;cursor:pointer;text-align:left;">
+                             <i class="side-menu__icon fe fe-log-out"></i>
+                             <span class="side-menu__label">退出登录</span>
+                         </button>
+                     </form>
                  </li>
              </ul>
          </div>

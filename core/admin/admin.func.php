@@ -8,18 +8,7 @@ define('XN_ADMIN_BIND_IP', intval(array_value($conf, 'admin_bind_ip', 0)));
 function admin_cookie_opt(int $expires): array
 {
     global $conf;
-    $https = function_exists('http_is_https')
-        ? http_is_https(is_array($conf) ? $conf : null, false)
-        : (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off' && (string)$_SERVER['HTTPS'] !== '0');
-    $opt = [
-        'expires' => $expires,
-        'path' => $conf['cookie_path'],
-        'secure' => $https,
-        'httponly' => true,
-        'samesite' => 'Lax',
-    ];
-    if (!empty($conf['cookie_domain'])) $opt['domain'] = $conf['cookie_domain'];
-    return $opt;
+    return \App\Service\Account\SessionService::cookieOptions($expires, is_array($conf) ? $conf : null);
 }
 /**
  * 归一化后台 IP 绑定键：
@@ -27,11 +16,12 @@ function admin_cookie_opt(int $expires): array
  * - admin_bind_ip=2：严格单 IP 绑定；
  * - admin_bind_ip=0：调用方不使用本返回值参与签名（兼容 Cloudflare / 多线 CDN / IPv4↔IPv6 双栈切换）。
  */
-function admin_bind_ip_key(): string
+function admin_bind_ip_key(?int $bindModeOverride = null): string
 {
+    $mode = $bindModeOverride !== null ? $bindModeOverride : intval(XN_ADMIN_BIND_IP);
     $raw = (string)(_SERVER('ip') ?: (function_exists('ip') ? ip() : ''));
     if (function_exists('ip_bind_subnet')) {
-        return ip_bind_subnet($raw, intval(XN_ADMIN_BIND_IP) >= 2);
+        return ip_bind_subnet($raw, $mode >= 2);
     }
     if ($raw !== '' && filter_var($raw, FILTER_VALIDATE_IP)) {
         $bin = @inet_pton($raw);
@@ -128,16 +118,17 @@ function admin_token_check(): void
 /**
  * 设置后台登录Token（有效期7200秒）
  */
-function admin_token_set(int $uid = 0): void
+function admin_token_set(int $uid = 0, ?int $bindModeOverride = null): void
 {
     global $time, $useragent, $conf;
     // S-7：未显式传 uid（续签路径）时从会话读取；uid 不可用/用户不存在则不发令牌（fail-closed）
     if ($uid < 1) $uid = intval(_SESSION('uid'));
     $user = $uid > 0 ? user_read($uid) : array();
     if (empty($user) || empty($user['password'])) return;
-    $bindIp = admin_bind_ip_key();
+    $mode = $bindModeOverride !== null ? $bindModeOverride : intval(XN_ADMIN_BIND_IP);
+    $bindIp = admin_bind_ip_key($mode);
     $useragent_md5 = md5($useragent);
-    $key = md5((XN_ADMIN_BIND_IP ? $bindIp : '') . $useragent_md5 . xn_key());
+    $key = md5(($mode ? $bindIp : '') . $useragent_md5 . xn_key());
     $s = "$bindIp\t$time\t$uid\t" . md5($user['password']);
     $admin_token = xn_encrypt($s, $key);
     setcookie($conf['cookie_pre'] . 'admin_token', $admin_token, admin_cookie_opt($time + 7200));
@@ -176,7 +167,7 @@ function admin_param_int(string $key, int $default = 0, ?int $min = null, ?int $
  * 安全获取文本参数（自动去空白/控制字符/截断）
  * @param string $key 参数名
  * @param string $default 默认值
- * @param int $max 最大长度
+ * @param int $max 最大长度（字符数，0=不限）
  * @param bool $decode 是否进行URL解码
  * @return string 过滤后的文本
  */
@@ -187,7 +178,9 @@ function admin_param_text(string $key, string $default = '', int $max = 255, boo
     $val = trim((string)$val);
     $val = str_replace(["\0", "\r", "\n", "\t"], '', $val);
     if ($max > 0) {
-        $val = function_exists('mb_strcut') ? mb_strcut($val, 0, $max, 'UTF-8') : substr($val, 0, $max);
+        // 按字符计，与数据库 varchar(N) 同口径；按字节截会把中文砍到三分之一
+        // 没有 mbstring 扩展时退回按字节截，不能让后台表单直接报错
+        $val = function_exists('mb_substr') ? mb_substr($val, 0, $max, 'UTF-8') : substr($val, 0, $max);
     }
     return $val;
 }
@@ -240,6 +233,15 @@ function admin_param_ids(string $key = 'ids'): array
     return $ids;
 }
 /**
+ * 后台页面里的图片/外链地址（已转义）：接受 http(s) 与站内地址，其他协议返回空串。
+ * 存量数据可能早于入库校验，点开 `javascript:` 地址等于在后台执行脚本。
+ */
+function admin_link_url($url): string
+{
+    return xn_url_scheme_ok($url) ? xn_h($url) : '';
+}
+
+/**
  * 写入后台操作审计日志
  * @param string $action 操作名称
  * @param array $data 附加数据
@@ -273,6 +275,72 @@ function admin_audit_log(string $action, array $data = [], string $file = 'admin
 function admin_require_bull_token(int $uid, string $scene): void
 {
     admin_bull_token_guard($uid, $scene, param('safe_token'));
+}
+
+/**
+ * 后台写请求的来源检查（safe_token 之外再加一层）：只要不是 GET/HEAD/OPTIONS，
+ * 浏览器标明跨站（Sec-Fetch-Site: cross-site）或带了外站 Origin 就拒绝。
+ * Origin 的主机名可以是本次访问的主机、site_host / allowed_hosts 里登记的主机，
+ * 或受信代理（开了 cdn_on 且直连 IP 在 cdn_trusted_ips 内，口径同 http_is_https）传来的 X-Forwarded-Host。
+ * 只比主机名不比端口：反代常用 `proxy_set_header Host $host`，$host 不带端口，比端口会把非标准端口的站锁在后台外；
+ * 同主机其他端口的服务本来就能收到本站 Cookie（Cookie 不按端口隔离），比端口挡不住它。
+ * 没有 Origin 的非浏览器请求照旧放行，仍由 safe_token 把关。
+ */
+function admin_same_origin_ok(): bool
+{
+    $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if (in_array($method, array('GET', 'HEAD', 'OPTIONS'), true)) return true;
+    if ('cross-site' === strtolower(trim((string)($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '')))) return false;
+    $origin = trim((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
+    if ('' === $origin) return true;
+    $p = @parse_url($origin);
+    $scheme = is_array($p) ? strtolower((string)($p['scheme'] ?? '')) : '';
+    $oHost = is_array($p) ? strtolower(trim((string)($p['host'] ?? ''), '[]')) : '';
+    if (!in_array($scheme, array('http', 'https'), true) || '' === $oHost) return false; // 含 Origin: null
+    $hostName = static function ($h): string {
+        $h = strtolower(trim((string)$h));
+        if (preg_match('/^\[([^\]]+)\](?::\d+)?$/', $h, $m)) return $m[1];
+        if (1 === substr_count($h, ':') && preg_match('/^([^:]+):\d+$/', $h, $m)) return $m[1];
+        return rtrim($h, '.');
+    };
+    $allowed = array($hostName($_SERVER['HTTP_HOST'] ?? ''));
+    $conf = _SERVER('conf');
+    $fwd = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? '');
+    $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    if ('' !== $fwd && '' !== $remote && is_array($conf) && !empty($conf['cdn_on'])
+        && function_exists('cdn_trusted_proxy_rules') && ip_in_cidr_list($remote, cdn_trusted_proxy_rules($conf))) {
+        $allowed[] = $hostName(explode(',', $fwd)[0]);
+    }
+    if (is_array($conf)) {
+        $cfg = array((string)($conf['site_host'] ?? ''));
+        $ah = $conf['allowed_hosts'] ?? '';
+        $cfg = array_merge($cfg, is_array($ah) ? $ah : (preg_split('/[\s,]+/', (string)$ah, -1, PREG_SPLIT_NO_EMPTY) ?: array()));
+        foreach ($cfg as $h) {
+            $h = preg_replace('#^https?://#i', '', trim((string)$h));
+            '' !== $h and $allowed[] = $hostName(explode('/', $h)[0]);
+        }
+    }
+    return in_array($oHost, array_filter($allowed), true);
+}
+
+/**
+ * 来源检查不过时 403 终止；每个 IP 每分钟最多记一条日志，避免被刷屏。
+ */
+function admin_assert_same_origin(): void
+{
+    if (admin_same_origin_ok()) return;
+    $ip = function_exists('ip_rate_bucket') ? ip_rate_bucket() : (string)($_SERVER['REMOTE_ADDR'] ?? '');
+    if (!class_exists('\App\Service\System\ThrottleService') || \App\Service\System\ThrottleService::check('admin_origin_log', $ip, 1, 60)) {
+        xn_log(xn_json_encode(array(
+            'action' => 'admin_cross_origin_blocked',
+            'origin' => mb_substr((string)($_SERVER['HTTP_ORIGIN'] ?? ''), 0, 200),
+            'sec_fetch_site' => mb_substr((string)($_SERVER['HTTP_SEC_FETCH_SITE'] ?? ''), 0, 20),
+            'host' => mb_substr((string)($_SERVER['HTTP_HOST'] ?? ''), 0, 200),
+            'route' => param(0, '') . '/' . param(1, ''),
+        )), 'admin_audit');
+    }
+    http_response_code(403);
+    message(-1, '拒绝跨站提交：请在本站后台页面内操作。若通过反向代理或其他域名访问后台，请把该域名填进 site_host 或 allowed_hosts。');
 }
 
 /**

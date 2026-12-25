@@ -71,9 +71,12 @@
                     <span class="transition-all duration-200 text-[var(--text-primary)] group-hover:text-[var(--color-primary)]">{$lang.admin_page}</span>
                 </a>
 
-                <a class="flex items-center cursor-pointer header-tab group relative px-3 py-1 whitespace-nowrap" href="{$user_logout}" title="">
-                    <span class="transition-all duration-200 text-[var(--text-primary)] group-hover:text-[var(--color-primary)]">{$lang.logout}</span>
-                </a>
+                <form method="post" action="{$user_logout}" class="inline-flex m-0">
+                    <input type="hidden" name="safe_token" value="{$user_logout_token}">
+                    <button type="submit" class="flex items-center cursor-pointer header-tab group relative px-3 py-1 whitespace-nowrap bg-transparent border-0">
+                        <span class="transition-all duration-200 text-[var(--text-primary)] group-hover:text-[var(--color-primary)]">{$lang.logout}</span>
+                    </button>
+                </form>
                 {/if}
             </div>
         </div>
@@ -85,7 +88,7 @@
 <!-- 移动端侧边栏 -->
 <div id="mobileSidebar" class="fixed inset-0 z-50 hidden">
     <div class="fixed inset-0 bg-black/80 backdrop-blur-sm transition-opacity duration-300" id="sidebarOverlay"></div>
-    <div class="fixed top-0 left-0 h-full w-72 bg-[var(--bg-surface)] shadow-2xl transform transition-transform duration-300 ease-out -translate-x-full" id="sidebarContent">
+    <div class="fixed top-0 left-0 h-full w-72 bg-[var(--bg-surface)] shadow-2xl transform transition-transform duration-300 ease-out -translate-x-full" id="sidebarContent" role="dialog" aria-modal="true" aria-label="导航菜单">
         <div class="p-4 border-b border-[var(--border-subtle)] flex justify-between items-center">
             <div class="text-lg font-bold text-[var(--text-primary)]">导航菜单</div>
             <button id="closeSidebarBtn" type="button" aria-label="关闭导航菜单" class="nn-tap w-8 h-8 flex items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-overlay)] transition-all duration-200">
@@ -127,12 +130,15 @@
                     </a>
                 </li>
                 <li>
-                    <a href="{$user_logout}" class="flex items-center gap-3 py-2.5 px-3 rounded-lg hover:bg-[var(--bg-overlay)] transition-colors duration-200 text-[var(--text-primary)]">
-                        <svg aria-hidden="true" focusable="false" data-prefix="fas" data-icon="sign-out-alt" class="svg-inline--fa fa-sign-out-alt" role="img" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" style="width: 18px; height: 18px; color: var(--text-tertiary);">
-                            <path fill="currentColor" d="M471.6 21.7c-21.9-21.9-57.3-21.9-79.2 0L256 127.9l-136.4-106.2c-21.9-21.9-57.3-21.9-79.2 0-21.9 21.9-21.9 57.3 0 79.2l152.4 117.8L96 480c0 17.7 14.3 32 32 32h352c17.7 0 32-14.3 32-32V118.9l152.4-117.8c21.9-21.9 21.9-57.3 0-79.2z"></path>
-                        </svg>
-                        {$lang.logout}
-                    </a>
+                    <form method="post" action="{$user_logout}" class="m-0">
+                        <input type="hidden" name="safe_token" value="{$user_logout_token}">
+                        <button type="submit" class="w-full flex items-center gap-3 py-2.5 px-3 rounded-lg hover:bg-[var(--bg-overlay)] transition-colors duration-200 text-[var(--text-primary)] bg-transparent border-0 text-left cursor-pointer">
+                            <svg aria-hidden="true" focusable="false" data-prefix="fas" data-icon="sign-out-alt" class="svg-inline--fa fa-sign-out-alt" role="img" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" style="width: 18px; height: 18px; color: var(--text-tertiary);">
+                                <path fill="currentColor" d="M471.6 21.7c-21.9-21.9-57.3-21.9-79.2 0L256 127.9l-136.4-106.2c-21.9-21.9-57.3-21.9-79.2 0-21.9 21.9-21.9 57.3 0 79.2l152.4 117.8L96 480c0 17.7 14.3 32 32 32h352c17.7 0 32-14.3 32-32V118.9l152.4-117.8c21.9-21.9 21.9-57.3 0-79.2z"></path>
+                            </svg>
+                            {$lang.logout}
+                        </button>
+                    </form>
                 </li>
                 {/if}
             </ul>

@@ -642,7 +642,7 @@ img {
    ⇒ 单页多出 53.8KB 重复标记。图标改由本规则内联 data-URI 提供：
    ①零新增请求（随 27KB 的 theme.css 一起来，HTTP 缓存粒度不变）；
    ②currentColor 语义保留（图标 fill 走 color，与原先 style="color: var(--bg-base)" 一致）；
-   ③与主题资产 images/play.svg 无耦合：该文件在 .skills/ui_promtp.md §10.2 登记为
+   ③与主题资产 images/play.svg 无耦合：该文件作为
       「新建主题可用资产」，默认模板从未引用它（同类未引用 svg 共 19 个，属既有资产台账），
       故保留原位，不动其他主题的可用资产清单。 */
 .video-card-play {

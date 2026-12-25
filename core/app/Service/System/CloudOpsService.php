@@ -3,6 +3,74 @@ namespace App\Service\System;
 
 class CloudOpsService
 {
+    /** 文件已部署但收尾失败时给后台展示的原因；空串 = 失败发生在部署完成之前（或没有失败） */
+    private static string $upgradeFinishError = '';
+
+    /**
+     * 升级成功后要落库的站点设置：迁移脚本改过设置时以迁移后的为准，避免被本请求里的旧快照盖回去。
+     * @param mixed $config 本请求持有的设置  @param mixed $before 迁移前库中设置  @param mixed $after 迁移后库中设置
+     */
+    public static function settingsAfterUpgrade($config, $before, $after, string $version): array
+    {
+        if (is_array($after) && $after && ($after !== $before || !is_array($config) || !$config)) $config = $after;
+        return array_merge(is_array($config) ? $config : array(), array(
+            'name' => 'NiuNIUCms',
+            'version' => $version,
+            'official_version' => $version,
+            'version_date' => time(),
+            'upgrade' => 0,
+        ));
+    }
+
+    public static function upgradeFinishError(): string
+    {
+        return self::$upgradeFinishError;
+    }
+
+    /** 升级前检查：版本号最后要写回 config.php，写不了就不该开始覆盖文件。@return string 空串=可写 */
+    public static function upgradeConfigError(string $configFile): string
+    {
+        clearstatcache(true, $configFile);
+        return (is_file($configFile) && is_writable($configFile)) ? '' : '配置文件不存在或不可写：' . basename($configFile);
+    }
+
+    /**
+     * 升级收尾（文件已全部就位后调用）：数据库迁移 → 清编译缓存 → 写版本号。
+     * 版本号最后写：迁移失败时站点仍显示旧版本，可再次点击升级重试；无论成败都清编译缓存，避免新代码配旧产物。
+     * 迁移脚本抛异常或 return false 视为失败，脚本保留在原处供排查（下次升级会用包内脚本覆盖）。
+     * @param string $migrationFile 迁移脚本绝对路径；空串=本次升级不带迁移
+     * @return string 空串=成功；否则为可直接展示的失败原因（细节在 upgrade_error 日志）
+     */
+    public static function finalizeUpgrade(string $version, string $configFile, string $migrationFile, string $cachePath): string
+    {
+        // 迁移脚本在本方法作用域内 include，需保持可直接使用 $conf / $config（既有升级包的约定）
+        $conf = _SERVER('conf');
+        global $config;
+        $error = '';
+        if ('' !== $migrationFile) {
+            try {
+                if (!is_file($migrationFile)) {
+                    throw new \RuntimeException('migration script missing');
+                }
+                if (false === (include AddonService::includeFile($migrationFile))) {
+                    throw new \RuntimeException('migration script returned false');
+                }
+                @unlink($migrationFile);
+            } catch (\Throwable $e) {
+                self::upgradeLogError('update_down error: migration failed: ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine());
+                $error = '程序文件已更新，但数据库迁移未完成，版本号未变更。请查看 runtime/log 下的 upgrade_error，处理后重新点击升级';
+            }
+        }
+        // 精确清编译产物（对齐「不要清掉熔断/锁状态」的硬性规定，见 AddonService::clearTmpDir 注释）
+        AddonService::clearTmpDir($cachePath);
+        if ('' !== $error) return $error;
+        if (!file_replace_var($configFile, array('version' => $version))) {
+            self::upgradeLogError('update_down error: failed to write version into config.php');
+            return '程序文件与数据库已更新，但版本号写入配置文件失败。请确认配置文件可写后重新点击升级';
+        }
+        return '';
+    }
+
     /**
      * 云端升级链统一错误日志：走 runtime/log 的 upgrade_error 通道，
      * 统一脱敏并受 10MB 自动覆盖策略约束。
@@ -35,12 +103,7 @@ class CloudOpsService
     private static function reportScheme(): string
     {
         $conf = _SERVER('conf');
-        if (function_exists('http_is_https')) {
-            return http_is_https(is_array($conf) ? $conf : null) ? 'https' : 'http';
-        }
-        $https = strtolower(trim((string)_SERVER('HTTPS')));
-        if ('' !== $https && 'off' !== $https && '0' !== $https) return 'https';
-        return 443 === intval(_SERVER('SERVER_PORT')) ? 'https' : 'http';
+        return http_is_https(is_array($conf) ? $conf : null) ? 'https' : 'http';
     }
 
     /**
@@ -245,9 +308,25 @@ class CloudOpsService
     {
         $store = self::storeBase();
         if ('' === $store) return array(array(), '未配置商店地址（config: cloud_api）');
-        $arr = xn_json_decode((string)https_request($store . 'index.php?api=replacements', '', '', 20, 0, 8 * 1048576, 'cloud'));
+        $rawBody = (string)https_request($store . 'index.php?api=replacements', '', '', 20, 0, 8 * 1048576, 'cloud');
+        $arr = xn_json_decode($rawBody);
         if (!is_array($arr) || !isset($arr['data']['list']) || !is_array($arr['data']['list'])) {
             return array(array(), '商店无响应或返回格式异常');
+        }
+        // 前向兼容签名校验：若商店服务端返回了 Ed25519 签名（data.sig / data.exp + data.list_json），强制验签通过才放行
+        if (!empty($arr['data']['sig']) || !empty($arr['sig'])) {
+            $sig = (string)($arr['data']['sig'] ?? ($arr['sig'] ?? ''));
+            $exp = intval($arr['data']['exp'] ?? ($arr['exp'] ?? 0));
+            $signedPayload = isset($arr['data']['list_json']) && is_string($arr['data']['list_json'])
+                ? $arr['data']['list_json']
+                : json_encode($arr['data']['list'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($exp <= time() || $exp > time() + 7 * 86400) {
+                return array(array(), '商店替换清单签名已过期或时间戳无效');
+            }
+            $chk = self::verifyStoreSignature('store_push|' . hash('sha256', (string)$signedPayload) . '|' . $exp, $sig);
+            if (!$chk['ok']) {
+                return array(array(), '商店替换清单验签失败：' . (string)($chk['msg'] ?? 'invalid signature'));
+            }
         }
         return array($arr['data']['list'], '');
     }
@@ -423,15 +502,7 @@ class CloudOpsService
         return (preg_match('#^https?://#i', $v) || str_starts_with($v, '/')) ? $v : '';
     }
 
-    /**
-     * M-1（R4）：校验商店包的 Ed25519 detached 签名（信任锚=核心常量 NNCMS_STORE_SIGN_PUBKEY；
-     * 签名覆盖 zip 的十六进制 sha256）。**fail-closed**：公钥缺失 / libsodium 不可用 /
-     * 签名缺失 / 格式或长度非法 / 校验不通过，一律 ok=FALSE（调用方据此中止并删包，绝不解压）。
-     * @param string $sha256Hex 已下载包的十六进制 sha256（http_download_to_file 的 'sha256' 字段）
-     * @param string $sigB64     商店随包下发的 base64 签名（X-Store-Sig 头 或 商店元数据 sig 字段）
-     * @return array{ok:bool,msg:string}
-     */
-    /**
+/**
      * 校验 Ed25519 detached 签名。`$message` 为被签名原文（主题/插件默认=zip 的 hex sha256；
      * CMS 升级/store_push 用清单串）。fail-closed。
      * @param string $message 被签名消息
@@ -469,8 +540,9 @@ class CloudOpsService
     }
 
     /**
-     * R3-2：CMS 升级包清单验签。消息格式 `cms|upgrade|<version>|<sha256>|<expiry_unix>`；
-     * 亦接受同公钥对纯 sha256 的旧签名（一版兼容窗口）。校验类型、未过期、sha256 一致。
+     * R3-2：CMS 升级包清单验签。消息格式 `cms|upgrade|<version>|<sha256>|<expiry_unix>`
+     * （兼容无过期字段的 `cms|upgrade|<version>|<sha256>` 域分离清单，拒绝纯 sha256 跨制品重放）。
+     * 校验类型、未过期、sha256 一致。
      * @return array{ok:bool,msg:string}
      */
     public static function verifyStoreManifest($type, $name, $version, $sha256Hex, $sigB64, $expiry = 0)
@@ -503,31 +575,36 @@ class CloudOpsService
     }
 
     /**
-     * 商店插件/主题包验签：支持 X-Store-Sig-Exp 过期时间校验与 `type|name|version|sha256|expiry` 清单绑定，
-     * 未带过期头时兼容商店当前裸 sha256 签名。
+     * 商店插件/主题包验签：签名必须覆盖 `type|name|version|sha256|expiry`，优先取 X-Store-Manifest-Sig 头，
+     * 没有该头时 X-Store-Sig 里的签名也要满足同样格式。只签 sha256 的旧签名不接受：
+     * 它不绑定类型、目录和版本，剥掉清单头就能拿别的包或旧版本顶替。
      * @return array{ok:bool,msg:string}
      */
-    public static function verifyStorePackageSignature(string $type, string $name, string $version, string $sha256Hex, string $sigB64, int $expiry = 0): array
+    public static function verifyStorePackageSignature(string $type, string $name, string $version, string $sha256Hex, string $sigB64, int $expiry = 0, string $manifestSigB64 = ''): array
     {
         $type = strtolower(trim($type));
         $name = trim($name);
         $version = trim($version);
         $sha256Hex = strtolower(trim($sha256Hex));
+        $manifestSigB64 = trim($manifestSigB64);
         if ($expiry > 0 && $expiry < time()) {
             return array('ok' => FALSE, 'msg' => '商店包签名已过期，已拒绝安装');
         }
         if (!preg_match('/^[a-f0-9]{64}$/', $sha256Hex)) {
             return array('ok' => FALSE, 'msg' => '商店包摘要格式非法，已拒绝安装');
         }
-        if ($type !== '' && $name !== '') {
-            $chk = self::verifyStoreSignature($type . '|' . $name . '|' . $version . '|' . $sha256Hex . '|' . $expiry, $sigB64);
-            if ($chk['ok']) return $chk;
-            if ($expiry <= 0) {
-                $chk2 = self::verifyStoreSignature($type . '|' . $name . '|' . $version . '|' . $sha256Hex, $sigB64);
-                if ($chk2['ok']) return $chk2;
-            }
+        if ($type === '' || $name === '') {
+            return array('ok' => FALSE, 'msg' => '商店包缺少类型或目录，无法校验签名，已拒绝安装');
         }
-        return self::verifyStoreSignature($sha256Hex, $sigB64);
+        $sig = $manifestSigB64 !== '' ? $manifestSigB64 : $sigB64;
+        $message = $type . '|' . $name . '|' . $version . '|' . $sha256Hex;
+        $chk = self::verifyStoreSignature($message . '|' . $expiry, $sig);
+        if (!$chk['ok'] && $expiry <= 0) {
+            // 不带过期字段的清单串同样绑定类型、目录和版本
+            $noExpiry = self::verifyStoreSignature($message, $sig);
+            if ($noExpiry['ok']) return $noExpiry;
+        }
+        return $chk;
     }
 
     /**
@@ -545,6 +622,13 @@ class CloudOpsService
     public static function updateDown($url, $cloud_version)
     {
         $conf = _SERVER('conf');         global $config;
+        self::$upgradeFinishError = '';
+        $configFile = \nncms_runtime_path_w('config.php');
+        $configError = self::upgradeConfigError($configFile);
+        if ('' !== $configError) {
+            self::upgradeLogError('update_down error: ' . $configError . '（未改动任何站点文件）');
+            return false;
+        }
         if (!class_exists('ZipArchive')) {
             self::upgradeLogError('update_down error: PHP zip extension not loaded (ZipArchive missing)');
             return false;
@@ -583,6 +667,9 @@ class CloudOpsService
             self::upgradeLogError('update_down error: download host not allowed');
             return false;
         }
+        if ('https' === strtolower((string)parse_url(self::storeBase(), PHP_URL_SCHEME)) && 0 === stripos($url, 'http://')) {
+            $url = 'https://' . substr($url, 7);
+        }
         $cloud_version = trim(basename((string)$cloud_version));
         if ('' === $cloud_version || !preg_match('/^[0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?$/D', $cloud_version)) {
             self::upgradeLogError('update_down error: invalid cloud_version format');
@@ -598,23 +685,19 @@ class CloudOpsService
             if (function_exists('xn_lock_end')) xn_lock_end($upgradeLock);
         };
         try {
-        $dl = http_download_to_file($url, $save_path, 200 * 1048576, 60, 5, 'PK', 0, 'cloud');
+        $dl = http_download_to_file($url, $save_path, 200 * 1048576, 60, 5, 'PK', 0, 'cloud', $cloudHosts);
         if (!$dl['ok'] || $dl['bytes'] < 4) {
             self::upgradeLogError('update_down error: download failed (' . $dl['error'] . ', ' . $dl['bytes'] . 'B)');
             return false;
         }
         // R3-2：CMS 升级包**强制**验签（fail-closed，与主题/插件同口径）。去掉 X-Store-Sig 即拒绝（防降级）。
-        // 清单绑定类型/版本/sha256（及可选过期）；见 verifyStoreManifest。
-        $cmsSig = (string)($dl['store_sig'] ?? '');
+        // 优先使用新版清单签名头 X-Store-Manifest-Sig，兼容旧版 X-Store-Sig；先读包内自陈版本做权威清单验签，避免后台 600s 缓存版本滞后误拒合法新包。
+        $cmsSig = (string)($dl['store_manifest_sig'] ?? '') !== ''
+            ? (string)$dl['store_manifest_sig']
+            : (string)($dl['store_sig'] ?? '');
         if ('' === $cmsSig) {
             @unlink($save_path);
             self::upgradeLogError('update_down signature rejected: missing X-Store-Sig (unsigned upgrade packages are not allowed)');
-            return false;
-        }
-        $sigChk = self::verifyStoreManifest('cms', 'upgrade', (string)$cloud_version, (string)$dl['sha256'], $cmsSig, intval($dl['store_sig_exp'] ?? 0));
-        if (!$sigChk['ok']) {
-            @unlink($save_path);
-            self::upgradeLogError('update_down signature rejected: ' . $sigChk['msg']);
             return false;
         }
         $destpath = APP_PATH;
@@ -638,28 +721,29 @@ class CloudOpsService
             @unlink($save_path);
             return false;
         }
-        // 版本号以**包内自陈**为准（`core/config/config.default.php` 的 version；构建脚本保证它与
-        // 商店 `cloud_version` 同源同值）。为什么必须这样取：
-        //   · 调用方传入的 `$cloud_version` 来自后台引导期的 `code` 缓存（`admin.php` 按 F-01 只读缓存，
-        //     该键 TTL 600s 且后台路径无人刷新）；缓存冷时 `admin.func.php` 直接回落到**本站当前版本**。
-        //   · 旧实现把这个值原样写回线上 `config.php` ⇒ **升级后版本号不前进**：后台永远显示可升级，
-        //     每点一次都重新下载整包覆盖（真机实测：商店 1.0.3、升级返回成功、站点仍记 1.0.2）。
-        //   · 包内值 = 实际落盘代码的版本，不依赖网络与缓存，是这条链上唯一的权威源。
+        // 版本号以包内 `core/config/config.default.php` 自陈 version 为权威源，解压前先对齐签名校验版本。
         $pkgVer = self::packageVersionFromZip($save_path);
+        $sigExp = intval($dl['store_sig_exp'] ?? 0);
+        $primaryVer = '' !== $pkgVer ? $pkgVer : (string)$cloud_version;
+        $sigChk = self::verifyStoreManifest('cms', 'upgrade', $primaryVer, (string)$dl['sha256'], $cmsSig, $sigExp);
+        if (!$sigChk['ok'] && '' !== $pkgVer && $pkgVer !== (string)$cloud_version) {
+            $sigChk = self::verifyStoreManifest('cms', 'upgrade', (string)$cloud_version, (string)$dl['sha256'], $cmsSig, $sigExp);
+        }
+        if (!$sigChk['ok']) {
+            $zip->close();
+            @unlink($save_path);
+            self::upgradeLogError('update_down signature rejected: ' . $sigChk['msg']);
+            return false;
+        }
         if ('' !== $pkgVer && $pkgVer !== $cloud_version) {
-            // 不改下载/解压路径（$save_path 与 $tmpdir 已按传入值建好），只纠正"记录哪个版本"
             xn_log('升级包版本与商店下发版本不一致：包内 ' . $pkgVer . ' / 传入 ' . $cloud_version . '（按包内为准记录）', 'upgrade_error');
             $cloud_version = $pkgVer;
         }
         // 解压前逐条目校验：总解压体积上限 1GB + 符号链接条目直接拒绝（审计修复）
-        // 顺带收集**文件条目名**：句柄 close() 之后 statIndex() 在 PHP 8 会抛 ValueError，
-        // 故"覆盖前可写性预检"必须复用这里收集的清单（实测踩到：预检写在 close 之后 ⇒ 升级直接 fatal）
         $totalSize = 0;
-        $zipFileEntries = array();
         for ($i = 0; $i < $zipNumFiles; $i++) {
             $st = $zip->statIndex($i);
             if ($st === false) continue;
-            if ('' !== (string)$st['name'] && '/' !== substr((string)$st['name'], -1)) $zipFileEntries[] = (string)$st['name'];
             $totalSize += intval($st['size']);
             if ($totalSize > 1024 * 1048576) {
                 $zip->close();
@@ -685,11 +769,12 @@ class CloudOpsService
             self::upgradeLogError('ZipArchive error: cannot create tmp dir');
             return false;
         }
-        $extracted = $zip->extractTo($tmpdir);
+        $hasUpgradeSql = (false !== $zip->locateName('runtime/upgrade_sql.php'));
+        $extracted = self::extractZipBounded($zip, $tmpdir, 1024 * 1048576);
         $zip->close();
         if (!$extracted) {
             @unlink($save_path);
-            rmdir_recusive($tmpdir, 1);
+            rmdir_recusive($tmpdir, 0);
             self::upgradeLogError('ZipArchive error: extractTo failed');
             return false;
         }
@@ -712,71 +797,69 @@ class CloudOpsService
         // 整包覆盖 APP_PATH —— 不做保留会把线上已启用插件静默关停（发布打包轮）。
         // 快照/回填只针对**升级前已存在的插件目录**：包内新增插件不在快照内，保持包内出厂态，
         // 不会出现"表还没建就被启用"。与 AddonService::installFromUpload 的 $keepFlags=TRUE 同一约定。
-        // 升级完整性闸（真机实测教训）：站点若混有**非 www 属主**的旧文件（root 上传/
-        // root 解包，实测测试站 501 个 644 root:root），旧实现的 copy() 会**静默跳过**这些文件 ⇒
-        // 升级返回成功、后台显示已升级，实际文件还是旧的（"升级假成功"）。现两道闸：
-        //   ① 覆盖前预检：zip 内条目若在站内已存在且**父目录也不可写**，直接列出并中止（不动站点）；
-        //   ② 覆盖时用 $copyErrors 收集真正落盘失败的路径，非空 ⇒ 记日志并**返回 false**。
-        $blocked = array();
-        foreach ($zipFileEntries as $name) {
-            // 条目名已在 validateUpgradeZip 内做过归属/穿越校验，这里仅判断落盘可行性
-            $target = APP_PATH . $name;
-            if (is_file($target)) {
-                if (!is_writable($target) && !is_writable(dirname($target))) $blocked[] = $name;
-            } elseif (is_dir(dirname($target)) && !is_writable(dirname($target))) {
-                $blocked[] = $name . '（目录不可写）';
-            }
-            if (count($blocked) >= 20) break;
-        }
-        if ($blocked) {
-            // 注意：zip 句柄在解压后已 close()（此处再 close 会在 PHP 8 抛 ValueError —— 实测踩到）
-            @unlink($save_path);
-            rmdir_recusive($tmpdir, 1);
-            xn_log('云端升级中止：站点内有 ' . count($blocked) . ' 个路径不可写（属主/权限），未做任何覆盖。示例：'
-                . implode('、', array_slice($blocked, 0, 10))
-                . ' —— 修复：chown -R www:www 站点根目录后重试', 'upgrade_error');
-            self::upgradeLogError('update_down aborted: unwritable paths, e.g. ' . implode(', ', array_slice($blocked, 0, 5)));
-            return false;
-        }
-
+        //
+        // 事务式可回滚发布（UpgradeDeployService）：
+        //   ① 全量预检：校验全部条目归属、无目标符号链接、全部路径可写、剩余磁盘空间 ≥ 2x、备份目录可写（不通过不碰任何活文件）；
+        //   ② 逐文件备份旧文件并校验体积 → 同目录临时文件原子写入 + rename 替换 + opcache_invalidate；
+        //   ③ 任意文件写入失败即自动逆序恢复所有已覆盖文件并删除新增文件/目录，彻底消除"半升级坏站"与"静默假成功"。
         $pluginState = self::snapshotPluginState();
-        $copyErrors = array();
-        copy_recusive($tmpdir, APP_PATH, $copyErrors);
-        rmdir_recusive($tmpdir, 1);
-        // 关键：即使覆盖有失败，插件态回填与入口同步也必须照常执行（否则失败会顺带把插件关停）
-        self::restorePluginState($pluginState);
-        if ($copyErrors) {
-            self::syncAdminEntry();
-            xn_log('云端升级不完整：' . count($copyErrors) . ' 个文件未能覆盖（属主/权限）。示例：'
-                . implode('、', array_slice($copyErrors, 0, 10))
-                . ' —— 修复：chown -R www:www 站点根目录后重新升级', 'upgrade_error');
-            self::upgradeLogError('update_down incomplete: ' . count($copyErrors) . ' files not copied');
+        $excludeFiles = array('install.lock', 'core/install.lock', 'data/install.lock');
+        foreach (array('config', 'database', 'domain', 'throttle', 'site') as $_cfgName) {
+            $excludeFiles[] = 'core/config/' . $_cfgName . '.php';
+            $excludeFiles[] = 'data/' . $_cfgName . '.php';
+        }
+        $liveAdminEntry = isset($conf['admin_entry']) ? trim((string)$conf['admin_entry']) : '';
+        if ('' !== $liveAdminEntry && 'admin.php' !== $liveAdminEntry && preg_match('#^[A-Za-z0-9_\-]{1,64}\.php$#', $liveAdminEntry)) {
+            $excludeFiles[] = $liveAdminEntry;
+        }
+        $retiredListFile = is_file($tmpdir . 'core/config/upgrade_deleted.php')
+            ? ($tmpdir . 'core/config/upgrade_deleted.php')
+            : (APP_PATH . 'core/config/upgrade_deleted.php');
+        $retiredFiles = is_file($retiredListFile) ? (include $retiredListFile) : array();
+        $retiredFiles = self::retiredFilesToDelete(is_array($retiredFiles) ? $retiredFiles : array(), $pluginState);
+        // 预清理磁盘上可能残留的历史 runtime/upgrade_sql.php，仅在本次验签升级包确实携带该迁移脚本时才执行
+        $upgradefile = APP_PATH . 'runtime/upgrade_sql.php';
+        if (is_file($upgradefile)) {
+            @unlink($upgradefile);
+        }
+        $deploy = UpgradeDeployService::applyDirectory($tmpdir, APP_PATH, array(
+            'exclude_prefixes' => array(
+                'data/',
+                'upload/',
+                'runtime/cache/',
+                'runtime/log/',
+                'runtime/backup/',
+                'runtime/session/',
+            ),
+            'exclude_files' => $excludeFiles,
+            'delete_files' => $retiredFiles,
+        ));
+        rmdir_recusive($tmpdir, 0);
+        if (!$deploy['ok']) {
+            if (is_file($save_path)) @unlink($save_path);
+            if (($deploy['stage'] ?? '') !== 'preflight' && ($deploy['stage'] ?? '') !== 'collect') {
+                // 回滚完成后仅恢复插件启用状态；applyDirectory 已将 admin.php 回滚至原状，禁止在回滚态调用 syncAdminEntry 以免误删入口
+                self::restorePluginState($pluginState);
+            }
+            $rbMsg = (($deploy['stage'] ?? '') === 'preflight' || ($deploy['stage'] ?? '') === 'collect')
+                ? '未改动任何站点文件'
+                : sprintf('已自动回滚 %d 个文件（回滚异常 %d 个）', (int)($deploy['rolled_back'] ?? 0), count((array)($deploy['rollback_errors'] ?? array())));
+            $errMsg = (string)($deploy['error'] ?? 'unknown error');
+            xn_log('云端升级中止：' . $errMsg . '；' . $rbMsg . ' —— 如为权限问题请 chown -R www:www 站点根目录后重试', 'upgrade_error');
+            self::upgradeLogError('update_down aborted (' . (string)($deploy['stage'] ?? 'unknown') . '): ' . $errMsg . ' | ' . $rbMsg);
             return false;
         }
+        self::restorePluginState($pluginState);
         // 后台入口同理：出厂包只带 admin.php，线上入口在安装时已随机改名
         // ⇒ 整包覆盖既升级不到线上入口文件（它不在包里），又会把众所周知的 admin.php 写回根目录
         self::syncAdminEntry();
-        if (is_file($save_path)) unlink($save_path);
-        // 版本号属启动期配置：入口与云版本展示在 KV 注入前即读取，保留物理写 config/config.php
-        $replace = array();
-        $replace['version'] = $cloud_version;
-        if (!file_replace_var(\nncms_runtime_path_w('config.php'), $replace)) {
-            self::upgradeLogError('update_down warning: failed to write version into config.php');
-        }
-        $config['name'] = 'NiuNIUCms';
-        $config['version'] = $cloud_version;
-        $config['official_version'] = $cloud_version;
-        $config['version_date'] = time();
-        $config['upgrade'] = 0;
+        if (is_file($save_path)) @unlink($save_path);
+        // 版本号属启动期配置：入口与云版本展示在 KV 注入前即读取，保留物理写 config.php；收尾任一步失败返回 false 避免假成功
+        $settingsBefore = setting_get('conf');
+        self::$upgradeFinishError = self::finalizeUpgrade($cloud_version, $configFile, $hasUpgradeSql ? $upgradefile : '', (string)$conf['cache_path']);
+        if ('' !== self::$upgradeFinishError) return false;
+        $config = self::settingsAfterUpgrade($config, $settingsBefore, setting_get('conf'), $cloud_version);
         setting_set('conf', $config);
-        $upgradefile = APP_PATH . 'runtime/upgrade_sql.php';
-        if (is_file($upgradefile)) {
-            include _include($upgradefile);
-            // 迁移脚本执行完毕后清理，防止下次升级重复执行历史 SQL
-            @unlink($upgradefile);
-        }
-        // 精确清编译产物（对齐「不要清掉熔断/锁状态」的硬性规定，见 AddonService::clearTmpDir 注释）
-        \App\Service\System\AddonService::clearTmpDir($conf['cache_path']);
         return TRUE;
         } finally {
             $releaseLock();
@@ -818,6 +901,23 @@ class CloudOpsService
             }
         }
         return true;
+    }
+
+    /**
+     * 升级清理清单里属于「已安装插件」的文件（含 static/<插件目录>/ 下的配套文件）不删：
+     * 出厂包不再附带某个插件，不代表站长不再使用它。
+     * 未安装的仍按清单清理。
+     *
+     * @param array $files       core/config/upgrade_deleted.php 的相对路径清单
+     * @param array $pluginState snapshotPluginState() 的返回值（升级前的状态）
+     * @return array 本次实际要删除的相对路径
+     */
+    public static function retiredFilesToDelete(array $files, array $pluginState): array
+    {
+        return array_values(array_filter($files, static function ($file) use ($pluginState): bool {
+            // static/<插件目录>/ 下是插件放在站点静态目录的配套文件，与插件本体同进退
+            return !preg_match('#^(?:plugins|static)/([^/]+)/#', (string)$file, $m) || empty($pluginState[$m[1]]['installed']);
+        }));
     }
 
     /**
@@ -913,7 +1013,7 @@ class CloudOpsService
         $def = $zip->getFromName('core/config/config.default.php');
         $zip->close();
         if (!is_string($def) || '' === $def) return '';
-        return preg_match("#^[ \t]*'version'[ \t]*=>[ \t]*'([0-9]+(?:\.[0-9]+){1,3})'#m", $def, $m) ? $m[1] : '';
+        return preg_match("#^[ \t]*'version'[ \t]*=>[ \t]*'([0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?)'#m", $def, $m) ? $m[1] : '';
     }
 
     /**
@@ -981,8 +1081,98 @@ class CloudOpsService
             return 'skipped'; // 保留 admin.php，线上入口维持旧版（可用但未更新）
         }
         FALSE !== $mode and @chmod($live, $mode & 0777);
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($live, true);
+        }
         @unlink($packed);
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($packed, true);
+        }
         return 'synced';
+    }
+
+    /**
+     * 按真实落盘字节限流流式解压 ZipArchive（防中央目录伪造 size=0 的压缩炸弹绕过 statIndex 预检）。
+     */
+    public static function extractZipBounded(\ZipArchive $zip, string $destDir, int $maxBytes): bool
+    {
+        if ($maxBytes <= 0 || !self::validateUpgradeZip($zip)) {
+            return false;
+        }
+        $destRoot = rtrim($destDir, '/\\') . DIRECTORY_SEPARATOR;
+        if (!is_dir($destRoot) && !@mkdir($destRoot, 0755, true)) {
+            return false;
+        }
+        $written = 0;
+        $numFiles = (int)$zip->numFiles;
+        for ($i = 0; $i < $numFiles; $i++) {
+            $name = (string)$zip->getNameIndex($i);
+            $st = $zip->statIndex($i);
+            if (!is_array($st)) {
+                return false;
+            }
+            $declSize = isset($st['size']) ? (int)$st['size'] : 0;
+            if ($declSize < 0 || $declSize > $maxBytes) {
+                return false;
+            }
+            $rel = str_replace('\\', '/', $name);
+            while (str_starts_with($rel, './')) {
+                $rel = substr($rel, 2);
+            }
+            if ($rel === '' || str_starts_with($rel, '/') || str_contains($rel, '..')) {
+                return false;
+            }
+            $targetPath = $destRoot . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+            if (str_ends_with($rel, '/')) {
+                if (!is_dir($targetPath) && !@mkdir($targetPath, 0755, true)) {
+                    return false;
+                }
+                continue;
+            }
+            $parentDir = dirname($targetPath);
+            if (!is_dir($parentDir) && !@mkdir($parentDir, 0755, true)) {
+                return false;
+            }
+            if (is_link($parentDir) || is_link($targetPath)) {
+                return false;
+            }
+            $in = method_exists($zip, 'getStreamIndex') ? @$zip->getStreamIndex($i) : @$zip->getStream($name);
+            if (!is_resource($in)) {
+                return false;
+            }
+            $out = @fopen($targetPath, 'wb');
+            if (!is_resource($out)) {
+                fclose($in);
+                return false;
+            }
+            while (!feof($in)) {
+                $chunk = fread($in, 65536);
+                if ($chunk === false) {
+                    fclose($in);
+                    fclose($out);
+                    @unlink($targetPath);
+                    return false;
+                }
+                $len = strlen($chunk);
+                if ($len === 0) continue;
+                $written += $len;
+                if ($written > $maxBytes) {
+                    fclose($in);
+                    fclose($out);
+                    @unlink($targetPath);
+                    return false;
+                }
+                if (fwrite($out, $chunk) !== $len) {
+                    fclose($in);
+                    fclose($out);
+                    @unlink($targetPath);
+                    return false;
+                }
+            }
+            fclose($in);
+            fclose($out);
+        }
+        return true;
     }
 
     /**

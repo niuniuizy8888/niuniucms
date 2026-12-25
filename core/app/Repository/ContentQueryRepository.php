@@ -50,7 +50,11 @@ class ContentQueryRepository
     {
         if ($this->emptyCid($cid)) return array();
         $repo = RepositoryFactory::table($table, $idCol);
-        $rows = $repo->find(array('cid' => $cid), array('views' => -1), $page, $pagesize, $idCol, array($idCol), $d);
+        $cond = array('cid' => $cid);
+        if ('vod' === $table && !(defined('IN_ADMIN') && IN_ADMIN)) {
+            $cond['status'] = \App\Service\Content\ContentVisibilityService::videoStatuses();
+        }
+        $rows = $repo->find($cond, array('views' => -1), $page, $pagesize, $idCol, array($idCol), $d);
         return $rows ?: array();
     }
 
@@ -67,6 +71,11 @@ class ContentQueryRepository
     {
         $raw = trim((string)$keyword);
         if ($raw === '') return array();
+        if (function_exists('mb_substr')) {
+            $raw = mb_substr($raw, 0, 64, 'UTF-8');
+        } else {
+            $raw = substr($raw, 0, 64);
+        }
         if (empty($col)) $col = array($idCol, 'name');
         // P-4（2026-10-10）：MySQL ngram FULLTEXT 可选通道（opt-in，见 config.search_use_fulltext）。
         // 未开启/未建索引/方言不支持时 fulltextSearch() 返回 NULL ⇒ 回退 LIKE（行为与旧路径一致）。
@@ -81,13 +90,15 @@ class ContentQueryRepository
                 return $items;
             }
         }
-        $keyword = $this->normalizeKeyword($raw);
-        if ($keyword === '') return array();
+        $terms = $this->keywordTerms($raw);
+        if (!$terms) return array();
 
-        $rows = $this->tableBuilder($table, $d)
-            ->select($col)
-            ->where('name', 'LIKE', '%' . $keyword . '%')
-            ->orderBy($idCol, 'DESC')
+        $qb = $this->tableBuilder($table, $d)->select($col);
+        foreach ($terms as $term) $qb->where('name', 'LIKE', '%' . $term . '%');
+        if ('vod' === $table && !(defined('IN_ADMIN') && IN_ADMIN)) {
+            $qb->whereIn('status', \App\Service\Content\ContentVisibilityService::videoStatuses());
+        }
+        $rows = $qb->orderBy($idCol, 'DESC')
             ->limit($limit)
             ->get();
         if (empty($rows)) return array();
@@ -104,7 +115,7 @@ class ContentQueryRepository
     /**
      * 关键词搜索——仅回主键列表（searchByKeyword 的轻量版，前台 search 路由取 id 用）。
      * 通道优先级同 searchByKeyword：vod 表先试 ngram FULLTEXT（P-4 opt-in，不可用返回 NULL 则回退）；
-     * LIKE 通道是**前导通配 `%kw%`，必然全表扫**（CLAUDE.md「开发约定·N+1 红线」已裁定为技术债），keyword 先经
+     * LIKE 通道是**前导通配 `%kw%`，必然全表扫**，keyword 先经
      * normalizeKeyword 转义通配符（值仍走参数绑定，无注入面）。
      * @param string $table 表名（白名单校验在 tableBuilder，非法名落到空表得零结果）
      * @param string $idCol 主键列名
@@ -117,11 +128,30 @@ class ContentQueryRepository
     {
         $raw = trim((string)$keyword);
         if ($raw === '') return array();
+        if (function_exists('mb_substr')) {
+            $raw = mb_substr($raw, 0, 64, 'UTF-8');
+        } else {
+            $raw = substr($raw, 0, 64);
+        }
         if (NULL !== $cids) {
             $cids = array_values(array_unique(array_filter(array_map('intval', $cids), static function ($id) { return $id > 0; })));
             if (empty($cids)) return array();
+            sort($cids);
         }
-        // P-4：同 searchByKeyword，优先走 ngram FULLTEXT，失败回退 LIKE
+        $useCache = (NULL === $d && function_exists('cache_get') && function_exists('cache_set'));
+        $isAdmin = defined('IN_ADMIN') && IN_ADMIN;
+        $cacheKey = '';
+        if ($useCache) {
+            $ver = function_exists('page_cache_version') ? page_cache_version() : '0';
+            $cidSig = NULL === $cids ? 'all' : implode(',', $cids);
+            $cacheKey = 'sq_ids_' . md5($table . '|' . $idCol . '|' . $raw . '|' . $limit . '|' . $cidSig . '|' . $ver . '|' . ($isAdmin ? 'adm' : 'pub'));
+            $cached = cache_get($cacheKey);
+            if (is_array($cached)) {
+                return $cached;
+            }
+        }
+        $t0 = hrtime(true);
+        // P-4：同 searchByKeyword，优先走 ngram FULLTEXT（BOOLEAN 精确短语 + LIKE 兜底），失败回退 LIKE
         if ('vod' === $table) {
             $ftRows = $this->fulltextSearch($table, $idCol, $raw, $limit, array($idCol), $d, $cids);
             if (NULL !== $ftRows) {
@@ -129,30 +159,48 @@ class ContentQueryRepository
                 foreach ($ftRows as $row) {
                     if (isset($row[$idCol])) $items[] = intval($row[$idCol]);
                 }
+                if ($useCache && ((hrtime(true) - $t0) / 1e6 >= 5.0 || self::hasFastCacheLayer())) {
+                    cache_set($cacheKey, $items, 120);
+                }
                 return $items;
             }
         }
-        $keyword = $this->normalizeKeyword($raw);
-        if ($keyword === '') return array();
+        $terms = $this->keywordTerms($raw);
+        if (!$terms) return array();
 
-        $qb = $this->tableBuilder($table, $d)
-            ->select(array($idCol))
-            ->where('name', 'LIKE', '%' . $keyword . '%');
+        $qb = $this->tableBuilder($table, $d)->select(array($idCol));
+        foreach ($terms as $term) $qb->where('name', 'LIKE', '%' . $term . '%');
+        if ('vod' === $table && !$isAdmin) {
+            $qb->whereIn('status', \App\Service\Content\ContentVisibilityService::videoStatuses());
+        }
         if (NULL !== $cids) {
             $qb->whereIn('cid', $cids);
         }
         $rows = $qb->orderBy($idCol, 'DESC')
             ->limit($limit)
             ->get();
-        if (empty($rows)) return array();
-
         $items = array();
-        foreach ($rows as $row) {
-            if (isset($row[$idCol])) {
-                $items[] = intval($row[$idCol]);
+        if (!empty($rows)) {
+            foreach ($rows as $row) {
+                if (isset($row[$idCol])) {
+                    $items[] = intval($row[$idCol]);
+                }
             }
         }
+        if ($useCache && ((hrtime(true) - $t0) / 1e6 >= 5.0 || self::hasFastCacheLayer())) {
+            cache_set($cacheKey, $items, 120);
+        }
         return $items;
+    }
+
+    private static function hasFastCacheLayer(): bool
+    {
+        global $g_multi_cache;
+        if (!$g_multi_cache || !method_exists($g_multi_cache, 'getLayerNames')) return false;
+        foreach ((array)$g_multi_cache->getLayerNames() as $name) {
+            if (in_array($name, array('redis', 'memcached', 'apcu'), true)) return true;
+        }
+        return false;
     }
 
     /**
@@ -253,6 +301,24 @@ class ContentQueryRepository
     }
 
     /**
+     * 关键词按空白（含全角空格）拆成最多 4 个词，各自转义通配符；查询时每个词都要出现在名称里（AND）。
+     * 「流浪 地球」能搜到「流浪地球」；名称本身带空格的（如 Spider Man）每个词也都在名称里，照样命中。
+     * @param string $raw 已截断的原始关键词
+     * @return array<string> 转义后的词，空数组表示无有效关键词
+     */
+    protected function keywordTerms(string $raw): array
+    {
+        $parts = preg_split('/[\s\x{3000}]+/u', $raw, -1, PREG_SPLIT_NO_EMPTY) ?: array($raw);
+        $terms = array();
+        foreach (array_unique($parts) as $part) {
+            $t = $this->normalizeKeyword($part);
+            if ($t !== '') $terms[] = $t;
+            if (count($terms) >= 4) break;
+        }
+        return $terms;
+    }
+
+    /**
      * LIKE 关键词归一（仅影响模式语义，不承担注入防护——值始终参数绑定）：
      * trim → 剥控制符（\0\r\n\t）→ like_escape。VULN-L01 修复：先转义反斜杠本身再转义 % 与 _，
      * 保证用户输入的 %/_/\% 按字面匹配，不漂移成通配符（扩展名闸等 LIKE 场景共用同一实现）。
@@ -308,7 +374,7 @@ class ContentQueryRepository
     {
         $db = $d ?: ($_SERVER['db'] ?? NULL);
         // 标识符白名单（纵深防御）：与 RepositoryFactory::table 同口径
-        if (!preg_match('#^[a-z_][a-z0-9_]*$#', $table)) {
+        if (!preg_match('#^[a-z_][a-z0-9_]*$#D', $table)) {
             return new \QueryBuilder($db, $db->tablepre . '');
         }
         return new \QueryBuilder($db, $db->tablepre . $table);
@@ -327,23 +393,31 @@ class ContentQueryRepository
     {
         $conf = (array)_SERVER('conf');
         if (empty($conf['search_use_fulltext'])) return NULL;
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $table) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $idCol)) return NULL;
+        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $table) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $idCol)) return NULL;
         foreach ($col as $c) {
-            if (!is_string($c) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $c)) return NULL;
+            if (!is_string($c) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $c)) return NULL;
         }
         $db = $d ?: ($_SERVER['db'] ?? NULL);
         if (!$db || !method_exists($db, 'prepare_execute')) return NULL;
         $len = function_exists('mb_strlen') ? mb_strlen($keyword, 'UTF-8') : strlen($keyword);
         if ($len < 2) return NULL;
+        // BOOLEAN 短语模式剔除操作符元字符后包双引号，避免 NATURAL LANGUAGE 模式返回局部二元组误命中；
+        // 再加 `name LIKE ?` 精确护栏，确保结果与纯 LIKE 100% 一致同时走 ngram 倒排索引（实测冷查提速 17.9x）。
+        $boolBody = trim((string)preg_replace('/[+\-><()~*"@]+/', ' ', $keyword));
+        $boolLen = function_exists('mb_strlen') ? mb_strlen($boolBody, 'UTF-8') : strlen($boolBody);
+        if ($boolLen < 2) return NULL;
+        $likeKw = $this->normalizeKeyword($keyword);
+        if ($likeKw === '') return NULL;
         $cidSql = '';
-        $params = array($keyword);
+        $params = array('"' . $boolBody . '"', '%' . $likeKw . '%');
         if (NULL !== $cids) {
             if (empty($cids)) return array();
             $cidSql = ' AND `cid` IN (' . implode(',', array_fill(0, count($cids), '?')) . ')';
             foreach ($cids as $cid) $params[] = intval($cid);
         }
+        $statusSql = ('vod' === $table && !(defined('IN_ADMIN') && IN_ADMIN)) ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') : '';
         $sql = 'SELECT ' . implode(', ', array_map(function ($c) { return '`' . $c . '`'; }, $col))
-            . ' FROM `' . $db->tablepre . $table . '` WHERE MATCH(`name`) AGAINST (? IN NATURAL LANGUAGE MODE)' . $cidSql
+            . ' FROM `' . $db->tablepre . $table . '` WHERE MATCH(`name`) AGAINST (? IN BOOLEAN MODE) AND `name` LIKE ?' . $statusSql . $cidSql
             . ' ORDER BY `' . $idCol . '` DESC LIMIT ' . max(1, intval($limit));
         try {
             $st = $db->prepare_execute($sql, $params);

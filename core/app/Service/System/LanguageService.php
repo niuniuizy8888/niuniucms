@@ -55,7 +55,7 @@ class LanguageService
      * 语言占位符替换：把文案里的 {key} 逐个 str_replace 成对应值（值先 (string) 归一）。
      * 纯字面替换——非 eval、不支持嵌套/表达式/默认值语法；键名来自调用方数组，不做白名单校验。
      * 只做**一次**替换，替换值里再出现 {other} 不会被继续展开（无递归展开风险）。
-     * 输出未转义：模板层 {$var} 是裸 echo（CLAUDE.md「安全红线·转义分层」），传进 $arr 的外部值需调用方自行转义。
+     * 输出未转义：模板层 {$var} 是裸 echo，传进 $arr 的外部值需调用方自行转义。
      * @param string $s   文案原文（签名已声明 string）
      * @param array  $arr 占位符替换表 array('length'=>5) ⇒ 文案中的 {length} 被换掉（签名已声明 array）；空数组直接返回原文
      * @return string 替换后的文案

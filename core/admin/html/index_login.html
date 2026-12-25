@@ -102,16 +102,27 @@
         jsubmit.button('reset');
         $.alert('未能取得当前登录会话的校验令牌，请重试。使用 CDN 时，请让实际后台入口及其所有参数直接回源，并透传会话 Cookie。');
     }
+    function safeLoginNav(url) {
+        if (typeof url !== 'string') return '';
+        var u = url.replace(/[\u0000-\u0020\u007f]+/g, '').replace(/\\/g, '/');
+        if (u === '' || u.indexOf('//') === 0) return '';
+        if (/^[a-z][a-z0-9+.\-]*:/i.test(u)) {
+            if (!/^https?:/i.test(u)) return '';
+            try {
+                var q = new URL(u, window.location.href);
+                if (q.origin !== window.location.origin) return '';
+                return q.pathname + q.search + q.hash;
+            } catch (e) { return ''; }
+        }
+        return u;
+    }
     function submitLogin(jsubmit) {
         $.xpost(jform.attr('action'), jform.serializeObject(), function(code, message, res) {
             if(code == 0) {
                 jsubmit.button(message);
-                /* 登录成功后的跳转：服务端 message(jump()) 把跳转脚本放在 res.jump_script
-                   （URL 已在 core/func/misc.php::message() 做站内白名单校验）。
-                   原实现无参调用 .location() 只是 reload 登录页 →「登录成功却回到登录表单」；
-                   有 jump_script 就执行它（$().append 会自动执行脚本），否则退回当前入口地址。 */
-                if (res && res.jump_script) {
-                    $('body').append(res.jump_script);
+                var navUrl = (res && res.jump_url) ? safeLoginNav(String(res.jump_url)) : '';
+                if (navUrl) {
+                    setTimeout(function() { window.location.href = navUrl; }, 1000);
                 } else {
                     jsubmit.delay(1000).location(window.location.pathname);
                 }

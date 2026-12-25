@@ -22,6 +22,65 @@ class AttachmentStorage
         return $c;
     }
 
+    /**
+     * 完整设置表单 → normalize()/save()/probe() 入参：浏览器不提交未勾选的复选框，缺失即为关闭。
+     * 仅用于超管提交的完整表单；局部更新（如非超管只改 local_url）不可调用，否则会把已存开关清零。
+     */
+    public static function fromForm(array $input): array
+    {
+        return $input + ['passive' => 0, 'tls' => 0, 'keep_local' => 0];
+    }
+
+    /**
+     * 更换 auth_key 之后调用：把用旧密钥加密的 FTP 凭据（当前设置、附件记录、附件任务）改用新密钥加密。
+     * 调用时新密钥须已生效；旧密钥只用于解密，不会留存。
+     * @return int 无法用旧密钥解开、需要人工重新保存的条数
+     */
+    public static function rekey(string $oldKey): int
+    {
+        if ($oldKey === '' || $oldKey === xn_key()) return 0;
+        $failed = 0; $done = [];
+        $convert = static function (string $cipher) use ($oldKey, &$done, &$failed): ?string {
+            $plain = xn_decrypt($cipher, $oldKey);
+            if ($plain === false || $plain === '') { $failed++; return null; }
+            // 同一套 FTP 设置会写进大量附件记录，相同明文只加密一次
+            return $done[hash('sha256', $plain)] ??= xn_encrypt($plain);
+        };
+        $saved = (array)kv_get(self::KEY);
+        if (!empty($saved['password'])) {
+            $new = $convert((string)$saved['password']);
+            if ($new !== null) { $saved['password'] = $new; kv_set(self::KEY, $saved); }
+        }
+        $db = _SERVER('db');
+        if (db_find_table($db->tablepre . 'attachments')) {
+            $table = AttachmentSchema::table('attachments'); $cursor = 0;
+            do {
+                $rows = AttachmentSchema::sql("SELECT id,profile FROM $table WHERE id>? AND profile<>'' ORDER BY id LIMIT 500", [$cursor])->fetchAll(\PDO::FETCH_ASSOC);
+                $groups = [];
+                foreach ($rows as $row) {
+                    $cursor = (int)$row['id'];
+                    $new = $convert((string)$row['profile']);
+                    if ($new !== null) $groups[$new][] = $cursor;
+                }
+                foreach ($groups as $new => $ids) {
+                    AttachmentSchema::sql("UPDATE $table SET profile=? WHERE id IN (" . implode(',', array_fill(0, count($ids), '?')) . ')', array_merge([$new], $ids));
+                }
+            } while (count($rows) === 500);
+        }
+        if (db_find_table($db->tablepre . 'attachment_jobs')) {
+            $table = AttachmentSchema::table('attachment_jobs');
+            foreach (AttachmentSchema::sql("SELECT id,options FROM $table")->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $options = json_decode((string)$row['options'], true);
+                if (!is_array($options) || empty($options['storage']) || !is_string($options['storage'])) continue;
+                $new = $convert($options['storage']);
+                if ($new === null) continue;
+                $options['storage'] = $new;
+                AttachmentSchema::sql("UPDATE $table SET options=? WHERE id=?", [json_encode($options), $row['id']]);
+            }
+        }
+        return $failed;
+    }
+
     public static function normalize(array $input): array
     {
         // 读取公开设置，避免 auth_key 轮换后旧密码解密失败把保存/切回本地彻底锁死
@@ -29,19 +88,26 @@ class AttachmentStorage
         $c = $rawStored;
         $c['password'] = '';
         foreach (['backend','local_url','host','user','directory','public_url'] as $k) if (isset($input[$k]) && is_scalar($input[$k])) $c[$k] = trim((string)$input[$k]);
-        foreach (['passive','tls','keep_local'] as $k) $c[$k] = !empty($input[$k]) ? 1 : 0;
-        $c['port'] = max(1, min(65535, (int)($input['port'] ?? 21)));
-        $c['timeout'] = max(5, min(60, (int)($input['timeout'] ?? 30)));
+        foreach (['passive','tls','keep_local'] as $k) {
+            if (array_key_exists($k, $input)) $c[$k] = !empty($input[$k]) ? 1 : 0;
+        }
+        $c['port'] = max(1, min(65535, (int)(array_key_exists('port', $input) ? $input['port'] : ($rawStored['port'] ?? 21))));
+        $c['timeout'] = max(5, min(60, (int)(array_key_exists('timeout', $input) ? $input['timeout'] : ($rawStored['timeout'] ?? 30))));
         $providedPass = (isset($input['password']) && is_string($input['password']) && $input['password'] !== '') ? $input['password'] : '';
         $sameFtpEndpoint = ($c['host'] === (string)($rawStored['host'] ?? '')
             && (int)$c['port'] === (int)($rawStored['port'] ?? 21)
             && $c['user'] === (string)($rawStored['user'] ?? ''));
         if ($providedPass !== '') {
             $c['password'] = $providedPass;
-        } elseif ($c['backend'] === 'ftp' && $rawStored['password'] !== '' && $sameFtpEndpoint) {
-            $dec = xn_decrypt($rawStored['password']);
-            if ($dec === false || $dec === '') throw new \RuntimeException('FTP 密码无法解密（可能已更换站点密钥），请重新输入密码后保存');
-            $c['password'] = $dec;
+        } elseif ($rawStored['password'] !== '' && $sameFtpEndpoint) {
+            if ($c['backend'] === 'ftp') {
+                $dec = xn_decrypt($rawStored['password']);
+                if ($dec === false || $dec === '') throw new \RuntimeException('FTP 密码无法解密（可能已更换站点密钥），请重新输入密码后保存');
+                $c['password'] = $dec;
+            } else {
+                // 切回本地或非超管仅更新 local_url 时原样保留已有加密 FTP 密码，不静默清空
+                $c['_keep_raw_password'] = (string)$rawStored['password'];
+            }
         }
         if (!in_array($c['backend'], ['local','ftp'], true)) throw new \InvalidArgumentException('请选择本地或 FTP 存储');
         foreach (['local_url','public_url'] as $k) {
@@ -61,7 +127,9 @@ class AttachmentStorage
         $previous = self::settings();
         $c = self::normalize($input);
         if (xn_key() === '') throw new \RuntimeException('站点密钥未配置');
-        $c['password'] = $c['password'] !== '' ? xn_encrypt($c['password']) : '';
+        $keepRawPass = (string)($c['_keep_raw_password'] ?? '');
+        unset($c['_keep_raw_password']);
+        $c['password'] = $c['password'] !== '' ? xn_encrypt($c['password']) : $keepRawPass;
         if ($previous['local_url'] !== '' && $previous['local_url'] !== $c['local_url']) $c['local_aliases'] = array_values(array_unique(array_merge($c['local_aliases'],[$previous['local_url']])));
         if (kv_set(self::KEY, $c) === false) throw new \RuntimeException('存储设置保存失败');
         // Content caches contain formatted image URLs, so invalidate them on domain changes too.
@@ -107,6 +175,7 @@ class AttachmentStorage
     public static function localPath(string $url): string
     {
         $url = html_entity_decode(trim($url), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        if (str_starts_with($url, '//') || str_starts_with($url, '\\\\')) return '';
         $path = ltrim($url, '/');
         if (!str_starts_with($path, 'upload/')) {
             $settings = self::settings();
@@ -139,7 +208,20 @@ class AttachmentStorage
         $size = is_file($file) ? filesize($file) : 0;
         $info = $size && $size <= self::MAX_BYTES ? @getimagesize($file) : false;
         $types = [IMAGETYPE_JPEG=>'jpg', IMAGETYPE_PNG=>'png', IMAGETYPE_GIF=>'gif', IMAGETYPE_WEBP=>'webp'];
-        if (!$info || !isset($types[$info[2]]) || $info[0] * $info[1] > 40000000) throw new \RuntimeException('图片格式无效、超过 8MB 或尺寸过大');
+        $mimes = [IMAGETYPE_JPEG=>'image/jpeg', IMAGETYPE_PNG=>'image/png', IMAGETYPE_GIF=>'image/gif', IMAGETYPE_WEBP=>'image/webp'];
+        if (!$info || !isset($types[$info[2]]) || $info[0] < 1 || $info[1] < 1 || $info[0] > 10000 || $info[1] > 10000 || ($info[0] * $info[1]) > 25000000) {
+            throw new \RuntimeException('图片格式无效、超过 8MB 或单边/像素尺寸超限');
+        }
+        if (function_exists('finfo_open')) {
+            $fi = @finfo_open(FILEINFO_MIME_TYPE);
+            if ($fi) {
+                $detMime = strtolower((string)@finfo_file($fi, $file));
+                unset($fi);
+                if ($detMime !== '' && $detMime !== $mimes[$info[2]]) {
+                    throw new \RuntimeException('图片真实 MIME 与文件头不一致');
+                }
+            }
+        }
         return ['bytes'=>$size, 'sha256'=>hash_file('sha256', $file), 'ext'=>$types[$info[2]]];
     }
 
@@ -147,10 +229,14 @@ class AttachmentStorage
     {
         $dir = APP_PATH . 'runtime/tmp';
         if (!is_dir($dir)) mkdir($dir, 0755, true);
+        if (function_exists('ensure_dir_deny_htaccess')) ensure_dir_deny_htaccess($dir);
         $file = tempnam($dir, 'image_');
         if ($file === false) throw new \RuntimeException('无法创建图片临时文件');
         return $file;
     }
+
+    /** 临时文件是 0600，落成正式图片后要让网站用户也能读（采集与网站可能是两个系统用户）。 */
+    public static function publish(string $file): void { @chmod($file, 0666 & ~umask()); }
 
     public static function download(string $url, string $file, bool $allowMissing = false): ?array
     {
@@ -199,6 +285,9 @@ class AttachmentStorage
             else $v6[] = '[' . trim($ip, '[]') . ']';
         }
         $pick = !empty($v4) ? $v4 : $v6;
+        if (false !== filter_var($host, FILTER_VALIDATE_IP)) {
+            return [];
+        }
         return [$host . ':' . $port . ':' . implode(',', array_unique($pick))];
     }
 
@@ -274,7 +363,7 @@ class AttachmentStorage
                 $opts[CURLOPT_INFILE] = $stream;
                 $opts[CURLOPT_INFILESIZE] = filesize($file);
             } else $opts[CURLOPT_NOBODY] = true;
-            if ($remove) $opts[CURLOPT_QUOTE] = ['DELE /' . rawurldecode($remote)];
+            if ($remove) $opts[CURLOPT_QUOTE] = ['DELE ' . rawurldecode($remote)];
             curl_setopt_array($ch, $opts);
             if (curl_exec($ch) === false) {
                 $error = curl_errno($ch);
@@ -330,6 +419,7 @@ class AttachmentStorage
                     if(is_file($file)&&hash_file('sha256',$file)===$info['sha256']) return false;
                     if(!is_dir(dirname($file))) mkdir(dirname($file),0755,true);
                     if(!rename($tmp,$file)) throw new \RuntimeException('FTP 图片可访问，但无法恢复本地副本，请检查目录权限');
+                    self::publish($file);
                     return true;
                 });
             }

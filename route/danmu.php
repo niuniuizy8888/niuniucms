@@ -10,11 +10,11 @@ switch($action){
         $vid = intval(param('vid'));
         $max = max(1, min(intval(param('max', 100)), 1000)); // 下限 1 上限 1000，阻断 max=0 省略 LIMIT 全表拉取
         $format = param('format');
-        $data = \App\Service\Front\DanmuService::buildList($vid, $max, intval($gid ?? 0), $conf);
+        $data = \App\Service\Front\DanmuService::buildList($vid, $max, intval($gid ?? 0), $conf, max(0, intval(param('ep', 0))));
         if (!empty($data['forbidden'])) {
             http_response_code(intval($data['status'] ?? 403));
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(array('code' => 0, 'msg' => $data['msg'] ?? '无权访问', 'data' => array(), 'total' => 0), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            echo json_html_safe(array('code' => 0, 'msg' => $data['msg'] ?? '无权访问', 'data' => array(), 'total' => 0));
             exit;
         }
         $danmu_data = $data['danmu_data'];
@@ -27,37 +27,36 @@ switch($action){
         } else {
             // 返回JSON格式数据 
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(array('code' => 1, 'data' => $danmu_data, 'total' => count($danmu_data)), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            echo json_html_safe(array('code' => 1, 'data' => $danmu_data, 'total' => count($danmu_data)));
             exit;
         }
         break;
     case 'token':
-        // danmu_toggle 约定 0=开启 / 1=关闭（默认 1 关闭），非 0 一律拒绝
-        if (0 !== intval($conf['danmu']['danmu_toggle'] ?? 1)) {
+        if (!\App\Service\Front\DanmuService::isToggleOn(is_array($conf) ? $conf : null)) {
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(array('code' => 0, 'msg' => '弹幕功能已关闭'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            echo json_html_safe(array('code' => 0, 'msg' => '弹幕功能已关闭'));
             exit;
         }
         if (!\App\Service\System\ThrottleService::check('danmu_token', (string)(_SERVER('ip') ?: ip()), 30, 60)) {
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(array('code' => 0, 'msg' => '操作过于频繁，请稍后再试'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            echo json_html_safe(array('code' => 0, 'msg' => '操作过于频繁，请稍后再试'));
             exit;
         }
         $check = \App\Service\Content\DanmuService::validateSendRequest($conf);
         if (empty($check['ok'])) {
             header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(array('code' => 0, 'msg' => $check['msg']), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            echo json_html_safe(array('code' => 0, 'msg' => $check['msg']));
             exit;
         }
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: no-store, must-revalidate');
-        echo json_encode(array('code' => 1, 'token' => bull_token_set(0, 'danmu_send')), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+        echo json_html_safe(array('code' => 1, 'token' => bull_token_set(0, 'danmu_send')));
         exit;
         break;
     case 'send':
         $result = \App\Service\Front\DanmuService::send($conf, $uid, $user);
         header('Content-Type: application/json; charset=utf-8');
-        echo json_encode($result, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+        echo json_html_safe($result);
         exit;
         break;
     default:

@@ -44,18 +44,22 @@ switch ($action) {
         }
         break;
     case 'logout':
+        'POST' !== $method and message(-1, lang('method_error'));
         \App\Service\Front\UserService::handleLogout($uid);
         break;
     case 'passwd':
         empty($uid) and http_location(url('user-login'));
         if ('GET' == $method) {
             $data = \App\Service\Front\UserService::buildPasswdView($uid);
+            $header['title'] = lang('update_password');
             $safe_token = $data['safe_token'];
             $nncms['safe_token'] = $safe_token;
             $user_foot_script = $path_tpl . 'js/user-passwd.js';
             include _file(view_load('user_passwd'));
         } elseif ('POST' == $method) {
-            \App\Service\Front\UserService::handlePasswd($uid, $user);
+            $res = \App\Service\Front\UserService::handlePasswd($uid, $user);
+            $extra = !empty($res['safe_token']) ? array('safe_token' => $res['safe_token']) : array();
+            message($res['code'], $res['message'], $extra);
         }
         break;
     

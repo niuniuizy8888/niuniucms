@@ -58,7 +58,10 @@ $(function () {
         var jsubmit = jthis.find('button[type="submit"]');
         jsubmit.prop('disabled', true);
         var postdata = jthis.serializeObject();
-        $.xpost(jthis.attr('action'), postdata, function (code, message) {
+        $.xpost(jthis.attr('action'), postdata, function (code, message, data) {
+            if (data && typeof data.safe_token === 'string' && data.safe_token) {
+                jthis.find('[name="safe_token"]').val(data.safe_token);
+            }
             if (code == 0) {
                 var referer = String(postdata.referer || '').replace(/[\u0000-\u0020\u007f]+/g, '');
                 var safeRef = '';
@@ -82,7 +85,12 @@ $(function () {
                 $.alert(message);
                 jsubmit.prop('disabled', false);
             } else {
-                jthis.find('[name="' + code + '"]').fieldAlert(message).focus();
+                var jfield = jthis.find('[name="' + code + '"]');
+                if (jfield.length) {
+                    jfield.fieldAlert(message).focus();
+                } else {
+                    $.alert(message);
+                }
                 jsubmit.prop('disabled', false);
             }
         });

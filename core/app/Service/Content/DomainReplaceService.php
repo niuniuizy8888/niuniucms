@@ -81,10 +81,17 @@ class DomainReplaceService
         }
         $oldLower = strtolower($old);
         if (str_contains($oldLower, ':')) {
-            if (strtolower($hostPort) !== $oldLower) {
+            $oldHostPart = substr($oldLower, 0, (int)strpos($oldLower, ':'));
+            $isIpOld = (false !== filter_var($oldHostPart, FILTER_VALIDATE_IP));
+            $hpLower = strtolower($hostPort);
+            if ($hpLower === $oldLower) {
+                $newHostPort = $new;
+            } elseif (!$isIpOld && str_ends_with($hpLower, '.' . $oldLower)) {
+                $subPrefix = substr($hostPort, 0, strlen($hostPort) - strlen($oldLower));
+                $newHostPort = $subPrefix . $new;
+            } else {
                 return $url;
             }
-            $newHostPort = $new;
         } else {
             $uHost = $hostPort;
             $uPort = '';
@@ -92,10 +99,17 @@ class DomainReplaceService
                 $uHost = $pm[1];
                 $uPort = $pm[2];
             }
-            if (strtolower($uHost) !== $oldLower) {
+            $uHostLower = strtolower($uHost);
+            $isIpOld = (false !== filter_var($oldLower, FILTER_VALIDATE_IP));
+            if ($uHostLower === $oldLower) {
+                $mappedHost = $new;
+            } elseif (!$isIpOld && str_ends_with($uHostLower, '.' . $oldLower)) {
+                $subPrefix = substr($uHost, 0, strlen($uHost) - strlen($oldLower));
+                $mappedHost = $subPrefix . $new;
+            } else {
                 return $url;
             }
-            $newHostPort = (str_contains($new, ':') || $uPort === '') ? $new : ($new . ':' . $uPort);
+            $newHostPort = (str_contains($new, ':') || $uPort === '') ? $mappedHost : ($mappedHost . ':' . $uPort);
         }
         $rebuilt = $prefix . $userInfo . $newHostPort . $rest;
         return $trimmed === $url ? $rebuilt : str_replace($trimmed, $rebuilt, $url);
@@ -149,7 +163,8 @@ class DomainReplaceService
      */
     public static function run(array $p): array
     {
-        $type = (isset($p['type']) && 'pic' === $p['type']) ? 'pic' : 'play';
+        $rawType = strtolower(trim((string)($p['type'] ?? 'play')));
+        $type = in_array($rawType, array('pic', 'img'), true) ? 'pic' : 'play';
         $old = isset($p['old_domain']) ? trim((string)$p['old_domain']) : '';
         $new = isset($p['new_domain']) ? trim((string)$p['new_domain']) : '';
         $timeout = self::normalizeTimeout($p['timeout'] ?? 0);
@@ -176,7 +191,9 @@ class DomainReplaceService
 
         $pdo = method_exists($db, 'connect') ? $db->connect() : null;
         $lockName = '';
-        $isMysql = stripos((string)($db->type ?? 'mysql'), 'mysql') !== false;
+        $isMysql = ($pdo instanceof \PDO)
+            ? (strtolower((string)$pdo->getAttribute(\PDO::ATTR_DRIVER_NAME)) === 'mysql')
+            : (stripos((string)($db->type ?? 'mysql'), 'mysql') !== false);
         if (!$dryRun && $pdo instanceof \PDO && $isMysql) {
             try {
                 $dbName = (string)$pdo->query('SELECT DATABASE()')->fetchColumn();
@@ -216,6 +233,11 @@ class DomainReplaceService
                     $origVal = (string)($row[$col] ?? '');
                     $nextVal = self::replaceFieldValue($origVal, $type, $old, $new);
                     if ($nextVal === $origVal) continue;
+                    // pic 列为 varchar(1024)，替换后若超出列宽跳过并记日志，避免严格模式 1406 拖垮整批
+                    if ($col === 'pic' && mb_strlen($nextVal, 'UTF-8') > 1024) {
+                        if (function_exists('xn_log')) xn_log('domain_replace skipped pic >1024 chars vid=' . $vid, 'domain_replace_error');
+                        continue;
+                    }
                     if ($dryRun) {
                         $updated++;
                         if (count($samples) < 10) {
@@ -259,19 +281,19 @@ class DomainReplaceService
                     $relStmt->execute(array($lockName));
                 } catch (\Throwable $e) {}
             }
+            if (!$dryRun && $updated > 0) {
+                // 即使中途分批失败提前返回，已提交批次仍须失效单行读缓存与页缓存
+                if (function_exists('cache_shared_set')) {
+                    try { cache_shared_set('vod_read_ver', bin2hex(random_bytes(8)), 0); } catch (\Throwable $e) {}
+                }
+                if (function_exists('page_cache_bump')) {
+                    try { \page_cache_bump(); } catch (\Throwable $e) {}
+                }
+            }
         }
         if ($dryRun) {
             return array('code' => 0, 'msg' => '预览完成（未写入数据库）', 'updated' => $updated,
                 'dry_run' => true, 'samples' => $samples, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
-        }
-        if ($updated > 0) {
-            // 同步推进单行读缓存版本，避免 vod_{vid} 详情/播放缓存继续返回旧域名长达 1800s
-            if (function_exists('cache_shared_set')) {
-                try { cache_shared_set('vod_read_ver', bin2hex(random_bytes(8)), 0); } catch (\Throwable $e) {}
-            }
-        }
-        if (function_exists('page_cache_bump')) {
-            try { \page_cache_bump(); } catch (\Throwable $e) {}
         }
         return array('code' => 0, 'msg' => '替换完成', 'updated' => $updated,
             'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);

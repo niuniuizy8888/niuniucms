@@ -10,6 +10,7 @@ docker/**
 !docker/README.md
 tools/**
 !tools/queue_worker.php
+!tools/collect.php
 runtime/**
 upload/**
 data/config.php
@@ -17,8 +18,10 @@ data/database.php
 data/domain.php
 data/install.lock
 data/throttle.php
+data/site.php
 core/config/config.php
 core/config/database.php
+core/config/site.php
 core/config/install.lock
 **/*.md
 !docker/README.md
@@ -31,6 +34,8 @@ nncms_bak
 .env.*
 CREDENTIALS*
 evidence
+preview
+preview/**
 .vscode
 .idea
 **/node_modules

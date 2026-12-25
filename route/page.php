@@ -32,6 +32,7 @@ if (!\App\Service\Content\CateService::accessUser(intval($pageCate['cid']), intv
     http_response_code(403);
     if ($json) message(-1, lang('forbidden'));
     $header['title'] = '无权限';
+    \App\Service\Front\SeoService::apply(array('seo_title' => '无权限 - ' . $conf['sitename']));
     $msg = $message = '您无权访问此内容，请登录或升级会员';
     include _file(view_load('message'));
     return;
@@ -46,24 +47,30 @@ if (page_cache_start($cacheKey)) return;
 
 // ⚠ 正文按需补读：全局 $catelist 是列表口径（不含 content 大列，见 CateService::findFmt），
 //   单页需要正文 ⇒ 用 cate_read($cid, TRUE) 取全行；取不到（并发删除等）则回落到列表行，
-//   模板对空 content 会回落显示 seo_des（不会输出空白页）。
+//   模板对空 content 显示「暂无内容」（seo_des 是 URL 标识，不能当正文显示）。
 $cate = $pageCate;
 $full = cate_read(intval($pageCate['cid']), TRUE);
 if (is_array($full) && !empty($full)) {
     $cate = $full + $cate;   // 全行优先（含 content），列表行补齐 format 前的缺键
 }
 \App\Service\Content\CateService::format($cate);   // 补 create_date_fmt 等展示字段
-// 单页 SEO：栏目自身 seo_title/key/des（入库侧已转义；apply 无变量替换时原样透出）
+// 正文在模板里原样输出，这里再净化一次（与 vod.php / play.php 同口径），存量数据也不能带脚本出去
+$cate['content'] = xn_html_safe((string)($cate['content'] ?? ''));
+// 单页 SEO：栏目自身 seo_title/key（入库侧已转义；apply 无变量替换时原样透出）。
+// 单页的 seo_des 存的是 URL 标识（如 about），不能当描述；描述取正文摘要，正文为空时用栏目名
+$pageDes = content_summary((string)($cate['content'] ?? ''));
 \App\Service\Front\SeoService::apply(array(
     'seo_title' => !empty($cate['seo_title']) ? $cate['seo_title'] : $cate['name'],
     'seo_key' => $cate['seo_key'] ?? '',
-    'seo_des' => $cate['seo_des'] ?? '',
+    'seo_des' => '' !== $pageDes ? $pageDes : $cate['name'],
 ), array(), array(
     'url' => \App\Service\Front\SeoService::canonicalUrl(!empty($cate['url']) ? (string)$cate['url'] : url('page-' . xn_urlencode((string)($cate['seo_des'] ?? '')))),
     'robots' => 'index,follow',
 ));
+$adlist = \App\Service\Front\AdService::forArea('page'); // 单页没有专属位置，只有全站广告
 if ($json) {
     $api_json['seo'] = $seo;
+    $api_json['adlist'] = $adlist;
     $api_json['cate'] = $cate;
     $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
 } else {

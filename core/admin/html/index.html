@@ -23,9 +23,9 @@
                 <p class="hero-sub">欢迎回到牛牛CMS 管理系统，今天也一起把内容运营做好吧。</p>
             </div>
             <div class="hero-actions">
-                <a href="<?php echo url('vod-list','',TRUE);?>" class="btn">视频管理</a>
-                <a href="<?php echo url('api-list','',TRUE);?>" class="btn btn-ghost-hero">采集入库</a>
-                <a href="<?php echo url('set-set','',TRUE);?>" class="btn btn-ghost-hero">系统设置</a>
+                <?php if (FALSE !== group_access($gid, 'managevod')) { ?><a href="<?php echo url('vod-list','',TRUE);?>" class="btn">视频管理</a><?php } ?>
+                <?php if (FALSE !== group_access($gid, 'manageapi')) { ?><a href="<?php echo url('api-list','',TRUE);?>" class="btn btn-ghost-hero">采集入库</a><?php } ?>
+                <?php if (FALSE !== group_access($gid, 'manageset')) { ?><a href="<?php echo url('set-set','',TRUE);?>" class="btn btn-ghost-hero">系统设置</a><?php } ?>
             </div>
         </div>
 
@@ -37,9 +37,9 @@
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#6366F1" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
                     </div>
                     <div class="stat-body">
-                        <h2><?php echo intval($stat['users'] ?? 0);?></h2>
+                        <h2><?php echo intval($stat['onlines'] ?? 0);?></h2>
                         <h5>当前在线</h5>
-                        <div class="stat-trend up">活跃用户</div>
+                        <div class="stat-trend up">注册用户 <?php echo intval($stat['users'] ?? 0);?></div>
                     </div>
                 </div>
             </div>
@@ -93,48 +93,48 @@
                     </div>
                     <div class="card-body">
                         <div class="row g-3">
-                            <div class="col-md-4">
+                            <?php if (FALSE !== group_access($gid, 'managevod')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('vod-list','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#EEF2FF,#E0E7FF);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6366F1" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg></div>
                                     <div><div class="q-title">视频管理</div><div class="q-desc">管理视频内容</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
-                            <div class="col-md-4">
+                            </div><?php } ?>
+                            <?php if (FALSE !== group_access($gid, 'manageart')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('art-list','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#ECFDF5,#D1FAE5);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
                                     <div><div class="q-title">文章管理</div><div class="q-desc">管理文章内容</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
-                            <div class="col-md-4">
+                            </div><?php } ?>
+                            <?php if (FALSE !== group_access($gid, 'managecate')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('cate-list','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#FFFBEB,#FDE68A);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#D97706" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></div>
                                     <div><div class="q-title">分类管理</div><div class="q-desc">管理内容分类</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
-                            <div class="col-md-4">
+                            </div><?php } ?>
+                            <?php if (FALSE !== group_access($gid, 'manageuser')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('user-list','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#EFF6FF,#DBEAFE);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0284C7" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></div>
                                     <div><div class="q-title">用户管理</div><div class="q-desc">管理注册用户</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
-                            <div class="col-md-4">
+                            </div><?php } ?>
+                            <?php if (FALSE !== group_access($gid, 'manageapi')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('api-list','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#FEF2F2,#FECACA);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#DC2626" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg></div>
                                     <div><div class="q-title">采集管理</div><div class="q-desc">资源采集与导入</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
-                            <div class="col-md-4">
+                            </div><?php } ?>
+                            <?php if (FALSE !== group_access($gid, 'manageset')) { ?><div class="col-sm-6 col-xl-4">
                                 <a href="<?php echo url('set-set','',TRUE);?>" class="quick-tile">
                                     <div class="q-icon" style="background:linear-gradient(135deg,#F1F5F9,#E2E8F0);"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#475569" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></div>
                                     <div><div class="q-title">系统设置</div><div class="q-desc">全局配置管理</div></div>
                                     <span class="q-arrow"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
                                 </a>
-                            </div>
+                            </div><?php } ?>
                         </div>
                     </div>
                 </div>
@@ -154,7 +154,7 @@
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>上传限制</span><span class="info-val"><?php echo xn_h($info['upload_max_filesize'] ?? ''); ?></span></div>
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>内存限制</span><span class="info-val"><?php echo xn_h($info['memory_limit'] ?? ''); ?></span></div>
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>磁盘可用</span><span class="info-val"><?php echo xn_h($stat['disk_free_space'] ?? ''); ?></span></div>
-                            <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>系统版本</span><span class="info-val">v<?php echo xn_h($version);?><?php if(isset($cloud_version) && $cloud_version != $version){ ?> <span class="badge bg-warning">v<?php echo xn_h($cloud_version);?> 可升级</span><?php } ?></span></div>
+                            <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>系统版本</span><span class="info-val">v<?php echo xn_h($version);?><?php if(1 === intval($gid) && isset($cloud_version) && $cloud_version != $version){ ?> <span class="badge bg-warning">v<?php echo xn_h($cloud_version);?> 可升级</span><?php } ?></span></div>
                         </div>
                     </div>
                 </div>
@@ -230,10 +230,25 @@
                         <h3 class="card-title">更新与通知</h3>
                     </div>
                     <div class="card-body pt-2">
-                        <?php if (!empty($nnzs['replist'])) { foreach (array_slice($nnzs['replist'], 0, 3) as $_rep) { ?>
-                        <div class="notice-item">
-                            <div class="notice-icon warn"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></div>
-                            <div><div class="notice-title"><?php echo htmlspecialchars((string)($_rep['sitename'] ?? '替换通知'), ENT_QUOTES, 'UTF-8'); ?></div><div class="notice-desc"><?php echo htmlspecialchars((string)($_rep['addtime'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></div></div>
+                        <?php if (!empty($nnzs['replist'])) { foreach (array_slice($nnzs['replist'], 0, 3) as $_rep) {
+                            $_repType = in_array(strtolower((string)($_rep['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+                            $_repOld = trim((string)($_rep['old'] ?? ''));
+                            $_repNew = trim((string)($_rep['new'] ?? ''));
+                            $_repHref = (1 === intval($gid ?? 0)) ? url('set-rep', array('type' => $_repType, 'old' => $_repOld, 'new' => $_repNew), TRUE) : '';
+                        ?>
+                        <div class="notice-item d-flex align-items-center justify-content-between gap-2">
+                            <div class="d-flex align-items-start gap-2" style="min-width:0;">
+                                <div class="notice-icon warn flex-shrink-0"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg></div>
+                                <div style="min-width:0;">
+                                    <div class="notice-title"><?php echo xn_h((string)($_rep['sitename'] ?? '域名替换通知')); ?></div>
+                                    <div class="notice-desc text-truncate">
+                                        <?php if ($_repOld !== '' && $_repNew !== '') { ?><code><?php echo xn_h($_repOld); ?></code> → <code><?php echo xn_h($_repNew); ?></code> · <?php } ?><?php echo xn_h((string)($_rep['addtime'] ?? '')); ?>
+                                    </div>
+                                </div>
+                            </div>
+                            <?php if ($_repHref !== '') { ?>
+                            <a href="<?php echo xn_h($_repHref); ?>" class="btn btn-sm btn-outline-primary flex-shrink-0">去替换</a>
+                            <?php } ?>
                         </div>
                         <?php } } ?>
                         <div class="notice-item">

@@ -44,11 +44,25 @@ $('#authkeyForm').on('submit', function() {
     var jsubmit = $('#authkeySubmit');
     var origText = jsubmit.text();
     jsubmit.prop('disabled', true).text('正在更换密钥...');
-    $.xpost(jform.attr('action'), jform.serialize(), function(code, message) {
+    $.xpost(jform.attr('action'), jform.serialize(), function(code, message, res) {
         if (code == 0) {
-            // 安全 DOM 构造，避免 raw location.href 拼进 .html() 引发 DOM XSS
-            var $res = $('#authkeyResult').empty().append(document.createTextNode(String(message || 'auth_key 已更换，当前会话即将下线。')));
-            $res.append(document.createElement('br'));
+            // 安全 DOM 构造，按换行渲染并以 <code> 展示令牌，避免 .html() DOM XSS 或暴露原始标签文本
+            var $res = $('#authkeyResult').empty();
+            var lines = String(message || 'auth_key 已更换，当前会话即将下线。').split(/\r?\n/);
+            lines.forEach(function(line) {
+                if (!line) return;
+                var row = document.createElement('div');
+                var sepIdx = line.indexOf('：');
+                if (sepIdx !== -1 && (line.indexOf('新的采集令牌') === 0 || line.indexOf('地址替换专用令牌') === 0)) {
+                    row.appendChild(document.createTextNode(line.slice(0, sepIdx + 1)));
+                    var codeEl = document.createElement('code');
+                    codeEl.textContent = line.slice(sepIdx + 1);
+                    row.appendChild(codeEl);
+                } else {
+                    row.textContent = line;
+                }
+                $res.append(row);
+            });
             var a = document.createElement('a');
             a.href = location.pathname + location.search;
             a.className = 'btn btn-sm btn-success mt-2';
@@ -56,6 +70,7 @@ $('#authkeyForm').on('submit', function() {
             $res.append(a).removeClass('d-none');
             jform.remove();
         } else {
+            if (res && res.safe_token) jform.find('[name="safe_token"]').val(res.safe_token);
             $.alert(message);
             jsubmit.prop('disabled', false).text(origText);
         }

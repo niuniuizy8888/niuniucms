@@ -20,8 +20,8 @@
             }
             document.addEventListener('close', function(){ setTimeout(flushPending, 30); }, true);
             function renderToast(message, type, duration) {
-                type = type || 'info'; duration = duration || 3500;
                 var icons = {success:'✓',error:'✕',warning:'!',info:'i'};
+                type = (type && Object.prototype.hasOwnProperty.call(icons, type)) ? type : 'info'; duration = duration || 3500;
                 var colors = {success:'var(--nn-success)',error:'var(--nn-danger)',warning:'var(--nn-warning)',info:'var(--nn-info)'};
                 var text = String(message == null ? '' : message);
                 var toast = document.createElement('div');
@@ -101,6 +101,7 @@
             if (u.indexOf('//') === 0) return '';
             return u;
         }
+        window.nnSafeNav = safeNav;
         function isFileForm(jf){
             return jf.find('input[type=file]').length > 0 || (jf.attr('enctype') || '').indexOf('multipart') !== -1;
         }

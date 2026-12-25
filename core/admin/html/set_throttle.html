@@ -15,7 +15,7 @@
                     <?php /* ：默认关闭；开启时的红色风险提示（用户要求"红色字体显示"） */ ?>
                     <?php if (array_value($throttle, 'enable', 0)) { ?>
                     <div class="alert alert-danger" role="alert">
-                        <b>⚠️ 限流当前处于「开启」状态</b>：可能影响<b>异步采集</b>——商店 rsync-task worker 会**逐页回调**本站
+                        <b>⚠️ 限流当前处于「开启」状态</b>：可能影响<b>异步采集</b>——商店 rsync-task worker 会<b>逐页回调</b>本站
                         <code>api.php?route=rsync</code>（一次采集数百上千页）。若把窗口设得过小、或关掉了
                         <code>api_token_exempt</code>（令牌豁免），回调会拿到 <b>HTTP 429</b>，worker 重试 10 次后记
                         <code>page fail</code>，任务转为<b>异常（error）</b>（历史症状：<code>page 31: http 429 | page fail</code>）。

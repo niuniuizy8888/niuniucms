@@ -79,31 +79,21 @@ function core_decrypt(string $encoded): string
 }
 
 /**
- * AES-256-CBC 加密（仅测试用）
- */
-
-
-/**
- * get_url() — 解密后的 URL 执行 HTTP GET
- */
-/**
- * @deprecated 已下沉 ApiExecutionService::httpGet，此函数仅做兼容委托
- */
-/**
- * @deprecated 已下沉 ApiExecutionService::fetchVideoJson，此函数仅做兼容委托
- */
-/**
  * 输出JSON消息（委托给 xn_message）
  * @param int $code 状态码
  * @param string $message 消息内容
  */
-function nn_message($code, $message)
+function nn_message($code, $message, array $extra = array())
 {
     // 上线前安全审计修复（F-14）：补 Content-Type 头 + JSON_HEX 四旗——
     // 此前 echo xn_json_encode 直出落 text/html，一旦未来文案掺入用户数据即成潜伏 XSS 面，
     // 且与 route/danmu.php / message() 的 JSON 口径三套并存。向统一口径收敛。
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(array('code' => $code, 'message' => $message), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+    $payload = array('code' => $code, 'message' => $message);
+    if (!empty($extra)) {
+        $payload = array_merge($extra, $payload);
+    }
+    echo json_encode($payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     exit;
 }
 // 删除 get_code()（**零调用方** · `cloud_api` 为唯一云端来源）。
@@ -150,9 +140,7 @@ function url_domain()
 {
     $conf = function_exists('_SERVER') ? _SERVER('conf') : ($GLOBALS['conf'] ?? array());
     $confArr = is_array($conf) ? $conf : array();
-    $protocol = (function_exists('http_is_https') ? http_is_https($confArr) : (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off' && $_SERVER['HTTPS'] !== '0'))
-        ? 'https://'
-        : 'http://';
+    $protocol = http_is_https($confArr) ? 'https://' : 'http://';
     $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', (string)($_SERVER['HTTP_HOST'] ?? ''));
     $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
     if ('' === $host || (function_exists('http_host_allowed') && !http_host_allowed($host, $domain, $confArr))) {

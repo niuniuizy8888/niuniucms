@@ -24,21 +24,8 @@ return array(
   'db' => array(
     // 数据库配置层级规则（db_new 归一）：若存在与本文件 'type' 同名的子键（如 'pdo_mysql'），
     // 该子键整体作为驱动配置（rw_* 等键必须写在该子键内、与 master 同级）；无同名子键则用顶层。
-    // 连接池/读写分离 overlay 模板见 core/config/database.php.example；
-    // 分阶段启用与观察方法见 .skills/读写分离使用说明.md。
+    // 连接池/读写分离 overlay 模板见 core/config/database.php.example。
     'type' => 'pdo_mysql',
-    'mysql' => array(
-      'master' => array(
-        'host' => '127.0.0.1',
-        'user' => '',
-        'password' => '',
-        'name' => '',
-        'tablepre' => 'nncms_',
-        'charset' => 'utf8',
-        'engine' => 'innodb',
-      ),
-      'slaves' => array(),
-    ),
     'pdo_mysql' => array(
       'master' => array(
         'host' => '127.0.0.1',
@@ -72,7 +59,8 @@ return array(
         // 令牌视图语义不变）。⚠ yac 仍未装，保持裁掉；未装扩展的层会被 createDriver() 的
         // extension_loaded 兜底静默跳过——配置里写了不代表一定在线，排查缓存层级以运行时为准。
         // ⚠ apcu 只在 FPM 侧生效：php.ini 载 apcu.so，php-cli.ini 未载 ⇒ CLI 跑
-        // plugin.php / 任务队列时 apcu 层恒 miss，靠 static→redis→memcached→mysql 兜底，属预期不是故障。
+        // plugin.php / 任务队列时 apcu 层恒 miss，靠 static→redis→memcached→mysql 兜底，属预期不是故障；
+        // CLI 删除缓存后会改写共享键 local_epoch，网页进程据此清空自己的 apcu，不会继续读旧值。
         array('driver' => 'static'),
         array('driver' => 'apcu',      'config' => array('cachepre' => 'nncms_')),
         array('driver' => 'redis',     'config' => array('host' => '127.0.0.1', 'port' => 6379, 'cachepre' => 'nncms_')),
@@ -114,7 +102,6 @@ return array(
   // M-2 part2：是否允许本站「设置→地址替换→执行替换」向商店下发/推送（0=否，出厂关闭）。
   // 该能力一次登记即触发商店全站推送，风险高；商店端另有 push_api_enabled 闸 + store-key 签名清单。
   'store_push_on' => 0,
-  'auth_salt' => '', // **已停用**：原为 get_code() 的云端 code 获取 URL（历史命名，非加密盐），get_code() 已随官方旧云端一并删除；保留本键仅为兼容既有配置文件的键位，代码不再读取
   'pagesize' => 20,
   'postlist_pagesize' => 100,
   'listsize' => 10000,  // 大数据量控制显示100页
@@ -136,7 +123,7 @@ return array(
   'login_ua' => 0,
   'cdn_on' => 0,
   'cdn_trusted_ips' => array(), // CDN 受信代理/回源 IP 或 CIDR 网段（数组或逗号分隔；留空且 cdn_on=1 时默认内置本机反代 + Cloudflare 官方网段）
-  'attach_on' => 0, // 附件/云存储分离开关（file_path/admin_access_file/admin_attach_path 读取；1=启用）
+  'attach_on' => 0, // 附件/云存储分离开关（StorageService / file_path / admin_access_file 读取；1=启用）
   'cloud_url' => '', // 云存储基础 URL（attach_on=1 时生效）
   'user_create_email_on' => 0, // 注册邮箱验证开关（UserService::handleCreate 读取；1=启用）
   'disabled_addons' => 0, // 禁用插件开关（AddonService 读取；1=禁用全部插件）
@@ -153,6 +140,7 @@ return array(
   'ssl_verify' => 1, // curl HTTPS 证书校验：1=启用(安全默认，防 MITM 篡改升级包/模板下载)，0=禁用(仅自签名源兼容需求时开启)
   'outbound_block_private' => 1, // 出站内网/保留段拦截（SSRF 闸）：1=拦截（**默认**）。上线前审计 INFRA-02：单独写 0 无效，须同时 outbound_allow_private_override=1 才放行内网（危险，勿在常规后台暴露）。仅显式商店请求的 cloud_api 精确来源可豁免，见 outbound_request_context。scheme/DNS fail-closed/CURLOPT_RESOLVE 始终生效
   'outbound_allow_private_override' => 0, // 危险开关：1 时才允许 outbound_block_private=0 生效；默认 0。不进常规后台表单
+  'es_private_origin' => '', // 内网/本机 Elasticsearch 地址（协议://主机:端口，如 http://127.0.0.1:9200）：出站拦截只对这一个地址放行，且只用于 ES 请求；留空=不放行。只能写在配置文件里
   'sitemap_play' => 1,
   'sitemap_tag' => 1,
   'sitemap_num' => 1000,
@@ -176,9 +164,6 @@ return array(
   'danmu' => 
   array (
     'on' => 0,
-    // 'cdn' 已停用（保留键位兼容旧配置）：播放器依赖固定从本站 /static/ 加载，
-    // 不引用任何公共 CDN —— 防 CDN 投毒导致前台任意脚本执行。前台模板不再读该键。
-    'cdn' => 1,
     'start_ad' => 0,
     'danmu_toggle' => 1,
     'pause_ad' => 1,
@@ -225,8 +210,8 @@ return array(
     'art' =>
     array(
       'seo_title' => '《{$name}》{$cate_name},{$name}-最新资讯- {$sitename}',
-      'seo_des' => '{$name}栏目收集整理最新好看的{$name}大全，提供{$name}排行榜前十推荐，{$name}，同时支持手机无广告在线浏览',
-      'seo_key' => '{$des}',
+      'seo_key' => '{$name},{$cate_name},{$name}最新资讯,{$sitename}',
+      'seo_des' => '{$des}',
     ),
     'type' =>
     array(

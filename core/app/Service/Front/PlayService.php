@@ -8,7 +8,7 @@ class PlayService
      * 返回 redirect 交调用方 301 → 分类存在性与 allowread 权限（不过则 forbidden，fail-closed）→
      * 线路 $play_from/集数 $ep 双 1 基下标校验 → 解析播放器地址（resolvePlayerUrl + player_parse_kind，
      * bad 形态直接 player_not_found 404）→ 点赞/收藏态、member_action 场景 safe_token、incViews +
-     * recordTopView（请求尾合并落库）、es_on 时同步 ES → 组装 found=true 大数组（含 play_list/player/
+     * recordTopView（请求尾合并落库）→ 组装 found=true 大数组（含 play_list/player/
      * likelist 等渲染字段）。
      * @param int $vid 视频 ID（调用点已 intval）
      * @param int $play_from 播放线路序号（1 基）
@@ -25,7 +25,7 @@ class PlayService
     public static function build($vid, $play_from, $ep, $uid, $gid, $conf, $catelist, $cate_nav, $alias_cid = 0)
     {
         $video = \App\Service\Content\VideoService::read($vid);
-        if (!$video) {
+        if (!$video || !\App\Service\Content\ContentVisibilityService::videoVisible($video)) {
             return array('found' => false, 'reason' => 'video_not_found');
         }
         if ($conf['url_rewrite_on'] > 1 && !empty($alias_cid) && $alias_cid != $video['cid']) {
@@ -81,7 +81,14 @@ class PlayService
         \App\Service\Content\VideoService::incViews($vid);
         \App\Service\Content\VideoService::recordTopView($vid, $cid);
 
-        $play_json = xn_json_encode($play_list);
+        $play_list_js = $play_list;
+        foreach ($play_list_js as &$_epItem) {
+            if (isset($_epItem['name']) && is_string($_epItem['name'])) {
+                $_epItem['name'] = html_entity_decode($_epItem['name'], ENT_QUOTES, 'UTF-8');
+            }
+        }
+        unset($_epItem);
+        $play_json = json_html_safe($play_list_js);
         $play_name = $play_list[$ep_index]['name'];
         $play_url = $play_list[$ep_index]['play_url'];
         // 内置播放器不出 iframe，$player 留空；其余形态按占位符展开（无占位符=「前缀+直链」老契约）
@@ -110,7 +117,7 @@ class PlayService
             'player_kind' => $player_kind,
             'likelist' => $likelist,
             'play_urls' => $play_urls,
-            'adlist' => array(),
+            'adlist' => AdService::forArea('player'),
         );
     }
 

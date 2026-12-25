@@ -13,42 +13,16 @@ class ApiViewService
     public static function listPage(int $uid): array
     {
         $sources = VideoCategoryCatalog::sources();
-        $safe_token = bull_token_set($uid, 'admin_api_set');
-        bull_token_set($uid, 'admin_api_setdel');
-        bull_token_set($uid, 'admin_api_create');
-        bull_token_set($uid, 'admin_api_cate');
-        bull_token_set($uid, 'admin_api_newcreate');
-        bull_token_set($uid, 'admin_api_catedel');
-        bull_token_set($uid, 'admin_api_import');
-        bull_token_set($uid, 'admin_api_auto');
-
         return array(
             'arrlist' => array_values($sources),
-            'safe_token' => $safe_token,
-            // 「清空分类」按钮的破坏范围提示（栏目/视频/文章总量，仅 COUNT(*)）
-            'cate_total' => \App\Repository\RepositoryFactory::cate()->count(),
-            'vod_total' => \App\Repository\RepositoryFactory::vod()->count(),
-            'art_total' => \App\Repository\RepositoryFactory::art()->count(),
         );
     }
 
-    /**
-     * 文章采集 API 管理页数据：云码表 payload 的 artapi 段 + 预签发 5 个写场景令牌（admin_api_set_art 回执视图，其余仅入指纹环）。
-     * @param int $uid 当前管理员 uid
-     * @return array {arrlist, safe_token}
-     */
     public static function artListPage(int $uid): array
     {
         $decoded = self::decodedCodePayload();
-        $safe_token = bull_token_set($uid, 'admin_api_set_art');
-        bull_token_set($uid, 'admin_api_artdel');
-        bull_token_set($uid, 'admin_api_art_auto');
-        bull_token_set($uid, 'admin_api_art_create');
-        bull_token_set($uid, 'admin_api_import');
-
         return array(
             'arrlist' => isset($decoded['artapi']) ? $decoded['artapi'] : array(),
-            'safe_token' => $safe_token,
         );
     }
 
@@ -64,8 +38,8 @@ class ApiViewService
         return array(
             'arrlist' => isset($decoded['list']) ? $decoded['list'] : array(),
             'safe_token' => bull_token_set($uid, 'admin_api_fastdb'),
-            'batch_tables_ready' => api_import_batch_tables_ready(),
-            'batch_tables_hint' => api_import_batch_tables_hint(),
+            'batch_tables_ready' => \App\Service\Collection\ApiBatchService::tablesReady(),
+            'batch_tables_hint' => \App\Service\Collection\ApiBatchService::tablesHint(),
         );
     }
 
@@ -102,7 +76,6 @@ class ApiViewService
         }
         $cate = arrlist_key_values($typelist, 'name', 'cid');
 
-        bull_token_set($uid, 'admin_api_newcreate');
         return array(
             'status' => 'success',
             'api_type' => $api_type,
@@ -111,6 +84,7 @@ class ApiViewService
             'bind' => $bindings,
             'bind_by_id' => $byId,
             'safe_token' => bull_token_set($uid, 'admin_api_cate'),
+            'newcreate_token' => bull_token_set($uid, 'admin_api_newcreate'),
         );
     }
 
@@ -130,30 +104,6 @@ class ApiViewService
         // 修复：取源分类统一走 ApiExecutionService::sourceClassList()（缓存键 api_cls_ 前缀保留，
         // 另修掉"根路径无 class 需补 ac=list"与"空结果被缓存 1 小时"两个坑）。
         return \App\Service\Collection\ApiExecutionService::sourceClassList($code, (string)$conf['api'][$code]['api']);
-    }
-
-    /**
-     * 求「源分类名在本站 cate 表中无同名分类」的差集清单（绑定页提示未映射栏目用）。
-     * @param string $code 采集源编码
-     * @param array|null $conf 站点配置（透传 apiClass，NULL=读容器）
-     * @return array string[] 未绑定的源分类名；源分类为空返回空 array（条目缺 type_name 会触发 undefined key 警告，依赖 sourceClassList 契约）
-     */
-    public static function apiNoBind(string $code, ?array $conf = NULL, ?int $model = NULL): array
-    {
-        $apiType = self::apiClass($code, $conf);
-        $typelist = cate_list_cache();
-        if (NULL !== $model) {
-            $typelist = arrlist_cond_orderby($typelist, array('model' => $model), array(), 1, 1000);
-        }
-        $arrlista = arrlist_key_values($typelist, 'name', 'cid');
-        $arrlist = array();
-        foreach ($apiType as $value) {
-            $sitetype = $value['type_name'];
-            if (empty($arrlista[$sitetype])) {
-                $arrlist[] = $sitetype;
-            }
-        }
-        return $arrlist;
     }
 
     /**

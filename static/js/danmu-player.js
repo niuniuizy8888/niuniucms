@@ -14,7 +14,14 @@
         var nid = config.ep;
         var nextNid = nid + 1;
         var vodId = config.vid;
-        const danmakuUrl = config.danmu_list + (String(config.danmu_list || '').indexOf('?') === -1 ? '?' : '&') + 'vid=' + encodeURIComponent(vodId) + '&max=1000&format=xml';
+        // 按当前集取弹幕；播放页内切集后 nid 会变，每次请求时现算
+        function danmakuUrl() {
+            return config.danmu_list + (String(config.danmu_list || '').indexOf('?') === -1 ? '?' : '&') + 'vid=' + encodeURIComponent(vodId) + '&ep=' + nid + '&max=1000&format=xml';
+        }
+        // 续播记录按线路和集数分开，否则看完第 1 集会让第 2 集从同一位置「继续播放」
+        function playbackId() {
+            return 'vod_' + vodId + '_' + (config.play_from || 1) + '_' + nid;
+        }
         var currentEpisode = player_urls[nid - 1] || player_urls[0];
         var videoUrl = currentEpisode ? currentEpisode.play_url : "";
         // ---- 弹幕发送令牌：页面内嵌值优先；为空或被拒时改去 POST 端点现签 ----
@@ -67,6 +74,18 @@
             } else {
                 art.notice.show = '不支持的播放格式：m3u8';
             }
+        }
+        // 浏览器能直接播放的文件不经过 hls.js；其余（m3u8 及没有后缀的地址）按 m3u8 处理
+        function playAuto(video, url, art) {
+            if (/\.(mp4|m4v|mov|webm|ogg|ogv)$/i.test(String(url).split(/[?#]/)[0])) {
+                if (art.hls) {
+                    art.hls.destroy();
+                    art.hls = null;
+                }
+                video.src = url;
+                return;
+            }
+            playM3u8(video, url, art);
         }
         function parseXMLDanmu(xmlText) {
             try {
@@ -228,8 +247,8 @@
             muted: false,
             autoSize: false,
             autoMini: true,
-            type: 'm3u8',
-            customType: { m3u8: playM3u8 },
+            type: 'auto',
+            customType: { auto: playAuto },
             setting: true,
             settings: [
                 {
@@ -271,7 +290,7 @@
             aspectRatio: true,
             fullscreenWeb: true,
             autoOrientation: true,
-            id: "vod_" + vodId,
+            id: playbackId(),
             autoPlayback: true,
                         plugins: [
                 ...((function () {
@@ -303,7 +322,7 @@
 (config.danmu_toggle === 0) ? artplayerPluginDanmuku({
                     danmuku: async () => {
                         try {
-                            const response = await fetch(danmakuUrl);
+                            const response = await fetch(danmakuUrl());
                             const xmlText = await response.text();
                             const danmuList = parseXMLDanmu(xmlText);
                             return danmuList;
@@ -335,7 +354,8 @@
                             color: currentColor,
                             mode: danmu.mode || 0,
                             vod_id: vodId,
-                            id: vodId
+                            id: vodId,
+                            ep: nid
                         };
                         const postDanmu = async function (token) {
                             sendData.safe_token = token;
@@ -350,19 +370,27 @@
                         };
                         try {
                             let data = await postDanmu(await ensureDanmuToken(false));
-                            if (data && data.code !== 1 && danmuToken) {
-                                // 令牌被服务端判非法（旧会话/L0 缓存页里的他人令牌）→ 现签一次再试，仅一次
+                            if (data && typeof data.safe_token === 'string' && data.safe_token) {
+                                danmuToken = data.safe_token;
+                            }
+                            // 仅在服务端明确返回令牌校验失败（token_error/code===-2）时刷新令牌并重试一次；
+                            // 重复弹幕/限流/内容校验错误不清空令牌、不重发 POST
+                            if (data && (data.token_error === true || data.code === -2)) {
                                 danmuToken = '';
                                 const fresh = await ensureDanmuToken(true);
                                 if (fresh) {
                                     data = await postDanmu(fresh);
+                                    if (data && typeof data.safe_token === 'string' && data.safe_token) {
+                                        danmuToken = data.safe_token;
+                                    }
                                 }
                             }
-                            if (data.code === 1) {
+                            if (data && data.code === 1) {
+                                danmuTokenFetches = 0;
                                 art.notice.show = '弹幕发送成功';
                                 return true;
                             } else {
-                                art.notice.show = '弹幕发送失败: ' + (data.msg || '未知错误');
+                                art.notice.show = '弹幕发送失败: ' + ((data && data.msg) || '未知错误');
                                 return false;
                             }
                         } catch (error) {
@@ -374,6 +402,20 @@
                 }) : null
             ].filter(Boolean)
         });
+        // 重载排队执行：并发 load 会把两集弹幕混在一起
+        var danmuReload = new Promise(function (resolve) {
+            art.once('artplayerPluginDanmuku:loaded', resolve);
+            art.once('artplayerPluginDanmuku:error', resolve);
+        });
+        // nid 改变后、切换地址前调用
+        function onEpisodeChange() {
+            art.option.id = playbackId();
+            var plugin = art.plugins && art.plugins.artplayerPluginDanmuku;
+            if (!plugin) return;
+            danmuReload = danmuReload.then(function () {
+                return plugin.load();
+            }).catch(function () {});
+        }
         if (config.pause_ad === 0) {
             createPauseAd();
         }
@@ -400,6 +442,7 @@
                             var nextUrl = nextEpisode.play_url;
                             nid = nextNid;
                             nextNid = nid + 1;
+                            onEpisodeChange();
                             if (nextUrl !== art.url) {
                                 art.switchUrl(nextUrl).then(function () {
                                     return art.play();
@@ -569,6 +612,7 @@
                 var episodeUrl = currentEpisode.play_url;
                 nid = episodeId;
                 nextNid = nid + 1;
+                onEpisodeChange();
                 if (episodeUrl !== art.url) {
                     art.switchUrl(episodeUrl).then(function () {
                         return art.play();

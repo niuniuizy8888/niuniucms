@@ -59,7 +59,7 @@ class ElasticService
      *
      * 现全部出站改经本方法：走统一网关（scheme + 全记录 DNS + 内网保留段拦截 +
      * `CURLOPT_RESOLVE` 固定已校验 IP 消除 DNS 重绑定窗口）。ES 不使用商店上下文，
-     * 不因与 cloud_api 同主机而获得内网访问例外。
+     * 不因与 cloud_api 同主机而获得内网访问例外；内网 ES 须在配置文件写 es_private_origin 精确放行。
      *
      * @return resource|\CurlHandle|false false=被闸拒绝或 curl 不可用
      */
@@ -67,7 +67,7 @@ class ElasticService
     {
         if (!function_exists('curl_init') || !function_exists('outbound_url_safe')) return false;
         $pinned = NULL;
-        if (!outbound_url_safe($url, TRUE, $pinned)) {
+        if (!outbound_url_safe($url, TRUE, $pinned, 'es')) {
             xn_log('ES request blocked by outbound gate: ' . LoggerService::redactUrl($url), 'es_error');
             return false;
         }
@@ -88,7 +88,57 @@ class ElasticService
         $verify = $isHttps && ((is_array($gConf) && array_key_exists('ssl_verify', $gConf)) ? !empty($gConf['ssl_verify']) : true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, $verify);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $verify ? 2 : 0);
+        if ($isHttps && defined('CURL_SSLVERSION_TLSv1_2')) {
+            curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+        }
+        // 流式响应体积上限（16MB）：防止异常或恶意 ES 上游返回超大 JSON 打满 FPM worker 内存
+        $maxEsBytes = 16 * 1048576;
+        $rxBytes = 0;
+        curl_setopt($ch, CURLOPT_NOPROGRESS, false);
+        curl_setopt($ch, CURLOPT_PROGRESSFUNCTION, static function ($resource, $dlTotal, $dlNow) use (&$rxBytes, $maxEsBytes): int {
+            $rxBytes = (int)$dlNow;
+            return ($dlNow > $maxEsBytes || ($dlTotal > 0 && $dlTotal > $maxEsBytes)) ? 1 : 0;
+        });
         return $ch;
+    }
+
+    /**
+     * 当前 ES 主机被出站拦截时，给后台设置页的说明（能访问或未配置返回空串）。
+     * 页面一直推荐填 127.0.0.1，而出厂默认拦截内网地址，不说明时只会看到「服务状态异常」。
+     */
+    public static function blockedHint(array $conf): string
+    {
+        $origin = outbound_origin((string)($conf['es']['host'] ?? ''));
+        if ('' === $origin) return '';
+        $pinned = NULL;
+        if (outbound_url_safe($origin . '/', TRUE, $pinned, 'es')) return '';
+        if (FALSE === outbound_host_ips((string)parse_url($origin, PHP_URL_HOST))) {
+            return 'ES 主机名无法解析，请检查填写的地址。';
+        }
+        // outbound_origin() 去掉了 IPv6 的方括号（内部比对用）；给站长复制的地址要写回标准形式
+        $shown = preg_replace_callback('#^(https?://)(.*):(\d+)$#', static fn($m) => $m[1] . (str_contains($m[2], ':') ? '[' . $m[2] . ']' : $m[2]) . ':' . $m[3], $origin);
+        return "这是内网或本机地址，出于安全默认不允许访问。确认地址无误后，请在站点配置文件中加入一行：'es_private_origin' => '" . $shown . "'，保存后刷新本页。";
+    }
+
+    /**
+     * 采集提交后把新入库的影片写进索引；未开启 ES 时不做任何事，失败只影响搜索补全，不影响采集。
+     * @param array $names vid => 片名（库内已转义形态，与「批量写入」同口径）
+     */
+    public static function indexVideos(array $names): void
+    {
+        if (empty($names) || empty(_SERVER('conf')['es_on']) || empty(_SERVER('conf')['es']['host'])) return;
+        $rows = array();
+        foreach ($names as $vid => $name) $rows[] = array('vid' => (int)$vid, 'name' => (string)$name);
+        try {
+            foreach (array_chunk($rows, 500) as $chunk) {
+                if (self::bulkInsert($chunk) === null) {
+                    xn_log('ES index skipped ' . count($rows) . ' collected videos; run the bulk import again after ES recovers', 'es_error');
+                    return;
+                }
+            }
+        } catch (\Throwable $e) {
+            xn_log('ES index after collection failed: ' . $e->getMessage(), 'es_error');
+        }
     }
 
     /**
@@ -221,11 +271,7 @@ class ElasticService
         return true;
     }
 
-    /**
-     * 带缓存的可用性检查：结果存 'es_available_check' 30s，避免每请求都 ping 出网。
-     * @return bool 是否可用（等价 ping() 的 30s 缓存视图）
-     */
-    /**
+/**
      * 记录「最近一次出网结果」到可用性缓存（30s TTL）。
      * 复核修正（C7 补完）：可用性短路的**写方**此前只有 available()，而它全仓零调用 ⇒
      * insertOne/bulkInsert 里 `cache_get('es_available_check') === false` 永远是假，短路形同不存在。
@@ -521,7 +567,7 @@ class ElasticService
             'node_count' => 0,
         );
 
-        if (!isset($conf['es']['host'])) {
+        if ('' === trim((string)($conf['es']['host'] ?? ''))) {
             return $summary;
         }
 

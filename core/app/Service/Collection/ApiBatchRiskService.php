@@ -282,7 +282,7 @@ class ApiBatchRiskService
     {
         $suggestions = array();
         $risk = self::profile($batch);
-        $skip_breakdown = api_import_batch_skip_breakdown(intval($batch['id'] ?? 0), $fetch_limit);
+        $skip_breakdown = \App\Service\Collection\ApiBatchItemService::skipBreakdown(intval($batch['id'] ?? 0), $fetch_limit);
 
         if (($risk['dominant_key'] ?? '') === 'skip_ratio') {
             if (($skip_breakdown['dominant_key'] ?? '') === 'unbound') {

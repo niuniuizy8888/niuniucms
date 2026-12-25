@@ -13,7 +13,7 @@ class IndexService
      *    的视频栏目 cids 与 videos 总量；文章栏目 art_cids 仅取与 cids 同 cid 且 model==1 者；
      *    $cid_count==0 ⇒ 两组 cids 为空 ⇒ videolist/artlist 直接空数组（homeVideoList/homeArtList 短路）；
      *  - num = min(videos, pagesize*conf['listsize'])，供 index_page 分页条；
-     *  - adlist 恒空数组（模板占位）。
+     *  - adlist 为首页与全站广告。
      * @param array $catelist 分类列表（cate_list_cache）
      * @param int $cid_count 非 0=启用首页视频栏目聚合（路由侧传入）
      * @param array $conf 运行时 conf（pagesize/index_pagesize/linksize/listsize/route）
@@ -40,7 +40,8 @@ class IndexService
             foreach ($catelist as $key => $val) {
                 $vcid = intval($val['cid'] ?? 0);
                 if (!isset($visibleMap[$vcid])) continue;
-                if (1 == $val['type'] && 1 == $val['nav_display'] && 0 == $val['category']) {
+                // 0=列表 1=频道（频道可直接挂影片）；2=单页没有内容列表
+                if (1 == $val['type'] && 1 == $val['nav_display'] && in_array(intval($val['category']), array(0, 1), true)) {
                     $cids[] = $vcid;
                     $videos += intval($val['videos'] ?? 0);
                 }
@@ -58,13 +59,15 @@ class IndexService
 
         $videolist = \App\Service\Content\QueryService::homeVideoList($cids, $page, $pagesize);
         $artlist = \App\Service\Content\QueryService::homeArtList($art_cids, $page, $pagesize);
-        $linklist = \App\Service\Content\LinkService::listCache(1, intval($conf['linksize']));
+        $linklist = \App\Service\Content\LinkService::frontList(1, intval($conf['linksize']));
         $page_url = url($route . '-{page}', $extra);
         $num = $videos > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $videos;
+        // 首页总数取自分类计数，可能略有出入，确实没有内容时才算越界
+        $notFound = page_out_of_range($page, $num, $pagesize) && empty($videolist) && empty($artlist);
         $index_page = index_page($page_url, $num, $page, $pagesize);
-        $adlist = array();
 
         return array(
+            'found' => !$notFound,
             'cid' => $cid,
             'num' => $num,
             'page' => $page,
@@ -74,7 +77,7 @@ class IndexService
             'artlist' => $artlist,
             'linklist' => $linklist,
             'index_page' => $index_page,
-            'adlist' => $adlist,
+            'adlist' => AdService::forArea('index'),
         );
     }
 }

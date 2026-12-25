@@ -9,11 +9,23 @@ class SitemapService
     }
 
     /** Counts and rows both exclude categories that a guest cannot read. */
-    public static function shardOutOfRange($action, $sub, $conf): bool
+    public static function shardOutOfRange($action, $sub, $conf, $sub2 = ''): bool
     {
         $pagesize = max(1, intval($conf['sitemap_num'] ?? 1000));
         $action = (string)$action;
-        if ('' === $action || 'list' === $action || 'xml' === $action) return false;
+        if ('' === $action || 'list' === $action) return false;
+        if ('xml' === $action) {
+            $sub = (string)$sub;
+            if ('' === $sub) return false;
+            if ('art' === $sub) {
+                $sub2 = (string)$sub2;
+                if ($sub2 === '' || !ctype_digit($sub2)) return true;
+                $n = intval($sub2);
+                return $n < 0 || $n >= max(1, (int)ceil(self::artCount() / $pagesize));
+            }
+            if (!ctype_digit($sub)) return true;
+            return intval($sub) >= max(1, (int)ceil(\App\Service\Content\VideoService::sitemapCount() / $pagesize));
+        }
         if ('art' === $action) {
             if ($sub !== '' && $sub !== null && !ctype_digit((string)$sub)) return true;
             $n = intval($sub);
@@ -80,15 +92,50 @@ class SitemapService
         return array_values(array_unique($urls));
     }
 
-    /** XML includes public articles as well as videos, using the same text shards when needed. */
+    private static function xmlShardUrls(string $http, int $pagesize, $conf): array
+    {
+        $base = rtrim($http, '/');
+        $rw = intval($conf['url_rewrite_on'] ?? 0);
+        $make = static function (string $slug) use ($base, $rw): string {
+            if (0 === $rw) return $base . '/?' . $slug . '.xml';
+            if (2 === $rw || 3 === $rw) return $base . '/' . str_replace('-', '/', $slug) . '.xml';
+            return $base . '/' . $slug . '.xml';
+        };
+        $urls = [];
+        $counts = ['sitemap-xml-' => \App\Service\Content\VideoService::sitemapCount(), 'sitemap-xml-art-' => self::artCount()];
+        foreach ($counts as $prefix => $count) {
+            $pages = (int)ceil($count / $pagesize);
+            for ($i = 0; $i < $pages; $i++) $urls[] = $make($prefix . $i);
+        }
+        return $urls;
+    }
+
+    /** XML includes public articles as well as videos; oversized sites emit sitemapindex pointing to XML urlset shards. */
     protected static function buildXml($conf, string $http, int $pagesize): array
     {
-        $esc = static fn($url)=>htmlspecialchars((string)$url, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-        $count = \App\Service\Content\VideoService::sitemapCount() + self::artCount();
+        $esc = static fn($url) => htmlspecialchars((string)$url, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $sub = (string)param(2, '');
+        $sub2 = (string)param(3, '');
         $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n";
+        if ('' !== $sub) {
+            if ('art' === $sub) {
+                $urls = self::articleUrls(max(0, intval($sub2)) + 1, $pagesize, $http);
+            } else {
+                $idx = max(0, intval($sub));
+                $urls = self::videoUrls($idx + 1, $pagesize, $conf, $http);
+                if (0 === $idx) {
+                    array_unshift($urls, rtrim($http, '/') . '/');
+                }
+            }
+            $xml .= '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' . "\n";
+            foreach (array_unique($urls) as $url) $xml .= '<url><loc>' . $esc($url) . "</loc></url>\n";
+            $xml .= '</urlset>' . "\n";
+            return ['content_type' => 'application/xml; charset=utf-8', 'body' => $xml];
+        }
+        $count = \App\Service\Content\VideoService::sitemapCount() + self::artCount();
         if ($count > $pagesize) {
             $xml .= '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' . "\n";
-            foreach (self::shardUrls($http, $pagesize) as $url) $xml .= '<sitemap><loc>' . $esc($url) . "</loc></sitemap>\n";
+            foreach (self::xmlShardUrls($http, $pagesize, $conf) as $url) $xml .= '<sitemap><loc>' . $esc($url) . "</loc></sitemap>\n";
             $xml .= '</sitemapindex>' . "\n";
         } else {
             $urls = array_merge([rtrim($http, '/') . '/'], self::videoUrls(1, $pagesize, $conf, $http), self::articleUrls(1, $pagesize, $http));
@@ -96,6 +143,6 @@ class SitemapService
             foreach (array_unique($urls) as $url) $xml .= '<url><loc>' . $esc($url) . "</loc></url>\n";
             $xml .= '</urlset>' . "\n";
         }
-        return ['content_type'=>'application/xml; charset=utf-8', 'body'=>$xml];
+        return ['content_type' => 'application/xml; charset=utf-8', 'body' => $xml];
     }
 }

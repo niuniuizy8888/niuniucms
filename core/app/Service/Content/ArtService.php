@@ -36,8 +36,7 @@ class ArtService
     protected static function queryCountByCidImpl($cid, $d) { return \App\Repository\RepositoryFactory::contentQuery()->artCountByCid($cid, $d); }
     /** ContentQueryTrait 配置点：listIndexByCid 的缓存键前缀（后接 cid_page_pagesize，TTL 600s），Art 侧 'art_find_aid_'，口径与历史逐字节一致。@return string */
     protected static function queryListIndexCachePrefix(): string { return 'art_find_aid_'; }
-    /** ContentQueryTrait 配置点：descIndexByCid 的缓存键前缀（Art 侧 'art_find_desc_'），与 list 前缀分桶，两类结果互不污染。@return string */
-    /**
+/**
      * ContentQueryTrait 配置点：art 主表写入实现。
      * ⚠ 批量写致命/改错行已修：原实现一律 `art__update(intval($id), $update)`，而 ContentQueryTrait::update()
      *   明确支持数组 $id（缓存按 id 逐个失效）——数组经 intval() 恒等于 1（PHP 8.5 实测），
@@ -72,19 +71,18 @@ class ArtService
         return array('aid', 'cid', 'name', 'tag', 'pic', 'views', 'favorites', 'likes', 'create_date');
     }
     /** ContentQueryTrait 配置点：主表批量查询实现，转发兼容壳 art__find()（底层 RepositoryFactory::art()->find，$key='aid' ⇒ 结果以 aid 为键）。$col 由 queryFindCols() 给出显式清单，传空会退回 SELECT *。@return array aid 为键的行集；无结果为空数组（art__find 声明 : array） */
-    protected static function queryFindShell(array $cond, array $orderby, int $page, int $pagesize, array $col = array()) { return art__find($cond, $orderby, $page, $pagesize, 'aid', $col); }
+    protected static function queryFindShell(array $cond, array $orderby, int $page, int $pagesize, array $col = array()) { return \App\Repository\RepositoryFactory::art()->find($cond, $orderby, $page, $pagesize, 'aid', $col); }
 
     /** 轻量取列清单公开门面（SQL 专项审计；与 VideoService::findColsLight 同形） */
     public static function findColsLight(): array { return self::queryFindCols(TRUE); }
-    /** 完整取列清单公开门面（art 侧 content 不参与列表，故与 light 同集） */
-    /** ContentQueryTrait 配置点：行格式化桥，转发 self::format(&$row)。语义是按引用原地补展示字段（create_date_fmt/cate_name/cate_url/url/tag_fmt/tag_url 并过 safeInfo）；$light 在 Art 侧忽略。@param array $row 按引用修改 @param bool $light 未使用 @return NULL format() 无返回值，调用方不得消费返回 */
+/** ContentQueryTrait 配置点：行格式化桥，转发 self::format(&$row)。语义是按引用原地补展示字段（create_date_fmt/cate_name/cate_url/url/tag_fmt/tag_url 并过 safeInfo）；$light 在 Art 侧忽略。@param array $row 按引用修改 @param bool $light 未使用 @return NULL format() 无返回值，调用方不得消费返回 */
     protected static function queryFormatRow(&$row, $light = FALSE) { return self::format($row); }
     /** ContentQueryTrait 配置点：单行读取实现，转发兼容壳 art__read(array('aid' => $id))（底层 findOne，不格式化、不缓存——缓存与格式化由 trait 的 read() 负责）。@param int|string $id aid；空值在 read() 已短路 @return array|null 行数据；无记录为 NULL（art__read 声明 : ?array） */
-    protected static function queryReadShell($id) { return art__read(array('aid' => $id)); }
+    protected static function queryReadShell($id) { return \App\Repository\RepositoryFactory::art()->findOne(array('aid' => $id)); }
     /** ContentQueryTrait 配置点：read() 单行缓存的分布式缓存 TTL 秒数（Art 侧 3600，Video 侧 1800）。@return int */
     protected static function queryReadTtl(): int { return 3600; }
     /** ContentQueryTrait 配置点：索引表分页取 id，转发兼容壳 art_aid__find()（底层 RepositoryFactory::artAid()->find）。实现里显式传列 array('aid')，消除索引表的 SELECT *。@param array $cond 常用 array('cid' => int|array) @param array $orderby aid => 1/-1 @param int $page @param int $pagesize @return array aid 为键的行集（仅含 aid 列）；无结果为空数组 */
-    protected static function queryIndexFindShell(array $cond, array $orderby, int $page, int $pagesize) { return art_aid__find($cond, $orderby, $page, $pagesize, 'aid', array('aid')); }
+    protected static function queryIndexFindShell(array $cond, array $orderby, int $page, int $pagesize) { return \App\Repository\RepositoryFactory::artAid()->find($cond, $orderby, $page, $pagesize, 'aid', array('aid')); }
     /** ContentQueryTrait 配置点：列表统一拉取装配桥，转发 self::unifiedPull(array('aidlist' => $idlist)) 后取其 'artlist' 键（回主表 + 权限过滤 + 按传入顺序重排）。$light 在 Art 侧忽略。@param array $idlist 索引表取回的 id 行集 @param bool $light 未使用 @return array|'' 内容行列表；$idlist 空时 unifiedPull 短路返回 NULL，array_value 缺省给空字符串 ''（调用方按 falsy 兜底） */
     protected static function queryPullForList($idlist, $light = TRUE) { return array_value(self::unifiedPull(array('aidlist' => $idlist)), 'artlist'); }
     /** ContentQueryTrait 配置点：findByKeyword 传给 ContentQueryRepository::searchByKeyword 的表名标识（Art 侧 'art'，Video 侧 'vod'）。@return string */
@@ -110,7 +108,7 @@ class ArtService
         \App\Service\System\ArticleTagSchema::ensureReady();
         // 软删：先写回收站快照再物理删除；快照失败 ⇒ 中止（审查修复轮 C1，fail-closed）
         $n = is_array($aid) ? count($aid) : 1;
-        $artlist = art__find(array('aid' => $aid), array('aid' => 1), 1, $n, 'aid');
+        $artlist = \App\Repository\RepositoryFactory::art()->find(array('aid' => $aid), array('aid' => 1), 1, $n, 'aid');
         if (false === self::snapshotArt($artlist)) return FALSE;
         // ⚠ 批量致命已修：本方法一路按 is_array($aid) 分支写（取快照、清索引、清缓存都支持数组），
         //   但 art__delete() 的签名是 int $aid —— PHP 8 不做 array→int 强转，传数组在此抛
@@ -126,6 +124,14 @@ class ArtService
         // 同步清理索引与标签关联（与视频侧对齐；此前只删主表，art_aid/tag_art 孤儿残留，审计修复）
         if ($aids) {
             \App\Repository\RepositoryFactory::artAid()->delete(array('aid' => $aids));
+            $affectedCids = array();
+            foreach ((array)$artlist as $artRow) {
+                $acid = intval($artRow['cid'] ?? 0);
+                if ($acid > 0) $affectedCids[$acid] = true;
+            }
+            foreach (array_keys($affectedCids) as $acid) {
+                CateService::update($acid, array('arts' => self::countByCid($acid)));
+            }
         }
         ArticleTagService::delete($aids);
         foreach ($aids as $_aid) content_cache_delete('art_', $_aid);
@@ -154,7 +160,7 @@ class ArtService
         \App\Service\System\ArticleTagSchema::ensureReady();
         set_time_limit(0);
         $n = is_array($aid) ? count($aid) : 1;
-        $artlist = art__find(array('aid' => $aid), array('aid' => 1), 1, $n, 'aid');
+        $artlist = \App\Repository\RepositoryFactory::art()->find(array('aid' => $aid), array('aid' => 1), 1, $n, 'aid');
         if (empty($artlist)) return FALSE;
         $aids = array();
         foreach ($artlist as $art) {
@@ -166,8 +172,18 @@ class ArtService
             foreach ($aids as $_aid) {
                 content_cache_delete('art_', $_aid);
             }
-            \App\Repository\RepositoryFactory::art()->delete(array('aid' => $aids));
+            if (FALSE === \App\Repository\RepositoryFactory::art()->delete(array('aid' => $aids))) {
+                return FALSE;
+            }
             \App\Repository\RepositoryFactory::artAid()->delete(array('aid' => $aids));
+            $affectedCids = array();
+            foreach ($artlist as $artRow) {
+                $acid = intval($artRow['cid'] ?? 0);
+                if ($acid > 0) $affectedCids[$acid] = true;
+            }
+            foreach (array_keys($affectedCids) as $acid) {
+                CateService::update($acid, array('arts' => self::countByCid($acid)));
+            }
             ArticleTagService::delete($aids);
             // 与 delete() 同口径：彻底删除同样影响内容计数，需清 runtime 计数缓存
             cache_delete('runtime');
@@ -203,6 +219,16 @@ class ArtService
             $done[] = $aid;
         }
         return true;
+    }
+
+    /**
+     * 正文输出前的净化：与采集入库用同一套标签/属性白名单，但不解实体（文中展示的 &lt;b&gt; 要保持文本）。
+     * @param string $html 已入库的正文
+     * @return string 可直接输出的正文
+     */
+    public static function safeContent(string $html): string
+    {
+        return '' === $html ? '' : \App\Service\Collection\ApiExecutionService::sanitizeImportedArtContent($html, false);
     }
 
     //------------------------ 展示格式化（原 model/art.php art_format 等搬入） ------------------------
@@ -257,7 +283,7 @@ class ArtService
     public static function safeInfo($art)
     {
         unset($art['userip'], $art['user']['arts'], $art['user']['posts'], $art['user']['credits'], $art['user']['golds'], $art['user']['money']);
-        empty($art['user']) || $art['user'] = user_safe_info($art['user']);
+        empty($art['user']) || $art['user'] = \App\Service\Account\UserService::safeInfo($art['user']);
         return $art;
     }
 
@@ -281,7 +307,7 @@ class ArtService
         $aidarr = empty($aidarrlist) ? array() : arrlist_values($aidarrlist, 'aid');
         if (empty($aidarr)) return NULL;
         $aidarr = array_unique($aidarr);
-        $arrlist = self::find($aidarr, count($aidarr));
+        $arrlist = self::find($aidarr, count($aidarr)) ?: array(); // 文章已全部删除时 find() 返回 NULL
         self::listAccessFilter($arrlist, $gid);
         $artlist = array();
         foreach ($arrlist as $_aid => &$_art) {

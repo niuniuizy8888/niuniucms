@@ -12,7 +12,7 @@ document.addEventListener('DOMContentLoaded', function () {
  const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const labels = {local:'本地',ftp:'FTP',external:'外链',running:'处理中',paused:'已暂停',finished:'已完成',stopped:'已停止'};
  const targetLabels = {local:'同步到本地',ftp:'同步到 FTP',index:'扫描附件'};
- const safeUrl = value => /^(?:https?:\/\/|\/(?!\/))/i.test(value) ? value : '';
+ const safeUrl = value => (typeof value === 'string' && /^(?:https?:\/\/|\/(?![\/\\]))/i.test(value) && !/[\x00-\x1f\x7f\\]/.test(value)) ? value : '';
  function reloadWithProgress(){const id=requestedJobId || (current&&current.id);if(id)sessionStorage.setItem(restoreKey,String(id));location.reload();}
  function notice(message, error, auth) {
   $('attNotice').hidden=false; $('attNotice').textContent=message; $('attNotice').classList.toggle('error',!!error);
@@ -75,7 +75,7 @@ document.addEventListener('DOMContentLoaded', function () {
   const b=e.target.closest('button'); if(!b)return;
   if(b.dataset.copy) return busy(b,()=>copy(data.assets.find(a=>Number(a.id)===Number(b.dataset.copy)).display_url,b));
   if(b.dataset.redownload) return openWizard('local',[b.dataset.redownload],false,true);
-  if(b.dataset.references||b.dataset.delete) return busy(b,async()=>{const refs=await request('references',{id:b.dataset.references||b.dataset.delete});referenceId=refs.asset_id;$('referenceMessage').textContent=refs.message;$('referenceError').hidden=true;$('referenceMore').hidden=!refs.has_more;$('confirmDeleteAsset').hidden=refs.blocked||!b.dataset.delete;$('referenceList').innerHTML=refs.rows.length?refs.rows.map(r=>'<article class="att-detail-item"><strong>'+esc(r.label)+' #'+r.id+' · '+esc(r.title||'未命名内容')+'</strong><div class="d-flex justify-content-between gap-2 mt-2"><span>'+esc(r.fields)+(r.kind==='recycle'?' · 原内容 #'+r.target_id:'')+'</span><a href="'+esc(r.url)+'" target="_blank" rel="noopener">打开所在页面</a></div></article>').join(''):'<div class="att-detail-empty">没有内容引用这张图片</div>';referenceModal.show();});
+  if(b.dataset.references||b.dataset.delete) return busy(b,async()=>{const refs=await request('references',{id:b.dataset.references||b.dataset.delete});referenceId=refs.asset_id;$('referenceMessage').textContent=refs.message;$('referenceError').hidden=true;$('referenceMore').hidden=!refs.has_more;$('confirmDeleteAsset').hidden=refs.blocked||!b.dataset.delete;$('referenceList').innerHTML=refs.rows.length?refs.rows.map(r=>'<article class="att-detail-item"><strong>'+esc(r.label)+' #'+r.id+' · '+esc(r.title||'未命名内容')+'</strong><div class="d-flex justify-content-between gap-2 mt-2"><span>'+esc(r.fields)+(r.kind==='recycle'?' · 原内容 #'+r.target_id:'')+'</span><a href="'+esc(safeUrl(r.url))+'" target="_blank" rel="noopener">打开所在页面</a></div></article>').join(''):'<div class="att-detail-empty">没有内容引用这张图片</div>';referenceModal.show();});
  };
  $('referenceRedownload').onclick=()=>{const id=String(referenceId);referenceElement.addEventListener('hidden.bs.modal',()=>openWizard('local',[id],false,true),{once:true});referenceModal.hide();};
  $('confirmDeleteAsset').onclick=()=>busy($('confirmDeleteAsset'),async()=>{try{const result=await request('delete',{id:referenceId});referenceModal.hide();await refresh();notice(result.message);}catch(e){$('referenceError').textContent=e.message;$('referenceError').hidden=false;if(needsRefresh(e))notice(e.message,true,true);}});
@@ -92,7 +92,7 @@ document.addEventListener('DOMContentLoaded', function () {
   $('redownloadImages').checked=!!redownload;
   $('retentionOptions').hidden=target!=='ftp';$('wizardError').hidden=true;$('syncForm').hidden=false;$('wizardSteps').hidden=false;$('syncProgress').hidden=true;$('wizardNext').hidden=false;
   ['pauseJob','resumeJob','stopJob','retryJob','refreshSession'].forEach(id=>$(id).hidden=true);
-  $('progressNotice').textContent=''; $('selectionHint').textContent='只处理勾选的类型和范围。';
+  $('progressNotice').textContent=''; $('selectionHint').textContent='只处理勾选的类型和范围；选择父级分类时包含其全部子分类。';
   document.querySelector('#wizardSteps span').textContent=selected.length?'1 已选 '+selected.length+' 张':'1 选择范围';
   $('selectedImages').hidden=!selected.length;
   const typeNames={'vod.pic':'视频封面','vod.pic_slide':'横版海报','art.pic':'文章封面','art.content':'文章正文图片'};
@@ -172,8 +172,8 @@ document.addEventListener('DOMContentLoaded', function () {
   if(authStopped){$('progressState').textContent='登录校验需要刷新，任务进度已保留';$('resumeJob').hidden=true;}
   if(j.details&&detailPage===1&&detailFilter===''){detailQuery={cursor:null,direction:'next'};renderDetails(j.details);}
   const url=new URL('api.php',location.href);url.search='?route=images&job='+j.id;
-  $('imageCommand').value='curl -fsSL --connect-timeout 15 --max-time 3600 --max-redirs 10000 -H '+quote('X-NNCMS-Token: '+boot.api_token)+' '+quote(url.href.replace(/'/g,'%27'));
-  $('commandDetails').hidden=j.options.mode!=='background';$('commandDetails').open=j.options.mode==='background';
+  $('imageCommand').value=boot.api_token?('curl -fsSL --connect-timeout 15 --max-time 3600 --max-redirs 10000 -H '+quote('X-NNCMS-Token: '+boot.api_token)+' '+quote(url.href.replace(/'/g,'%27'))):'';
+  $('commandDetails').hidden=j.options.mode!=='background'||!boot.api_token;$('commandDetails').open=j.options.mode==='background'&&!!boot.api_token;
   startWatch();
  }
  function startWatch(){clearTimeout(watchTimer);if(visible&&current&&current.state==='running'&&!authStopped)watchTimer=setTimeout(watch,1500);}

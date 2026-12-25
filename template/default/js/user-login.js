@@ -6,7 +6,10 @@ $(function() {
         jform.reset();
         jsubmit.button('loading');
         var postdata = jform.serializeObject();
-        $.xpost(jform.attr('action'), postdata, function(code, message) {
+        $.xpost(jform.attr('action'), postdata, function(code, message, data) {
+            if (data && typeof data.safe_token === 'string' && data.safe_token) {
+                jform.find('[name="safe_token"]').val(data.safe_token);
+            }
             if(code == 0) {
                 jsubmit.button(message);
                 var referer = String(postdata.referer || '').trim();
@@ -30,7 +33,12 @@ $(function() {
                 $.alert(message);
                 jsubmit.button('reset');
             } else {
-                jform.find('[name="' + code + '"]').fieldAlert(message).focus();
+                var jfield = jform.find('[name="' + code + '"]');
+                if (jfield.length) {
+                    jfield.fieldAlert(message).focus();
+                } else {
+                    $.alert(message);
+                }
                 jsubmit.button('reset');
             }
         });

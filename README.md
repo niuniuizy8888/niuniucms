@@ -39,15 +39,15 @@ NiuNiuCMS 是一个基于 PHP + MySQL 的视频内容管理系统，包含前台
 ## 安装
 
 1. 将代码部署到站点根目录。
-2. 确保 `runtime/`、`upload/`、`template/`、`plugins/`、`core/config/` 对运行 PHP 的用户（如 `www`）可写。`core/` 其余部分（程序代码）建议保持只读，只有 `core/config/` 需要可写（安装锁为 `core/config/install.lock`；旧版本的 `core/install.lock` 仍被识别，并会自动复制到新位置）。后台「在线升级」会改写 `core/` 下的程序文件，使用前需临时放开 `core/` 写权限，升级后再收回。
-3. 访问 `install.php`，按向导完成安装（向导会自动生成 `core/config/config.php`，无需手动准备）。
+2. 确保 `runtime/`、`upload/`、`template/`、`plugins/`、`data/`、`core/config/` 对运行 PHP 的用户（如 `www`）可写。`core/` 其余部分（程序代码）建议保持只读，只有 `core/config/` 需要可写（安装锁为 `data/install.lock`；旧版本的 `core/config/install.lock`、`core/install.lock` 仍被识别）。后台「在线升级」会改写 `core/` 下的程序文件，使用前需临时放开 `core/` 写权限，升级后再收回。
+3. 访问 `install.php`，按向导完成安装（向导会自动生成 `data/config.php`，无需手动准备）。从公网访问向导时要填一次性安装令牌，在 `runtime/install_token.php` 的第 2 行；也可以事先用环境变量 `NNCMS_INSTALL_TOKEN` 指定。站点前面有同机反向代理（或 Docker 端口转发）且代理没有传 `X-Forwarded-For` 时，向导会把公网访客当成本机、不要求令牌，这种环境请务必设置 `NNCMS_INSTALL_TOKEN`。
 4. 如主机装有安全/杀毒软件（Imunify360、ClamAV 等），请确认 `core/` 下的文件未被隔离；缺失核心文件时程序会提示具体文件名。
 5. Apache：目录级防护随包附带在 `core/`、`runtime/`、`tools/`、`.skills/`、`plugins/`、`upload/` 下的 `.htaccess` 中，需要站点开启 `AllowOverride All`（至少 AuthConfig、Limit），安装向导会探测并提示是否生效；根目录 `.htaccess`（伪静态）仍由站点自行维护。Nginx 请参照部署示例配置禁止访问规则（须拒绝 `data/`、`tools/`；`install.php` 的锁文件检测须包含 `data/install.lock`）。
 
 ## 升级说明（安全审查第 1 轮，2026-10-24）
 
 - **建议升级后更换 `auth_key`**：旧版本中模板表达式可读取全局配置，`auth_key` 存在被泄露的可能。`auth_key` 用于 Cookie/会话签名、加密链接与 api.php 机器通道令牌，更换后所有用户需要重新登录，已在云端登记的 api 令牌也会失效（需要的话重新上报登记、更新计划任务里的 cron URL）。超级管理员可在后台「设置 → 更换密钥」一键更换（需要 `core/config/config.php` 可写；成功后只显示一次新的 api 令牌）；也可以手动在 `core/config/config.php` 中把 `auth_key` 换成新的 64 位随机串（例如 `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'`）。
-- 出站内网拦截 `outbound_block_private` 出厂默认改为 `1`（拦截回环/内网/云元数据地址，商店 `cloud_api` 主机仍豁免）。新安装自动生效；存量站点 `config.php` 里显式写了 `0` 的保持不变，建议确认无内网采集源/内网 ES 后改为 `1`。
+- 出站内网拦截 `outbound_block_private` 出厂默认改为 `1`（拦截回环/内网/云元数据地址，商店 `cloud_api` 主机仍豁免）。新安装自动生效；存量站点 `config.php` 里显式写了 `0` 的保持不变，建议确认无内网采集源后改为 `1`。使用本机或内网 Elasticsearch 时，在站点配置文件中写 `'es_private_origin' => 'http://127.0.0.1:9200'`（换成实际地址），只对这一个地址放行，不需要关闭整个拦截。
 - 安装向导「上报安装信息」默认不勾选，并写明上报内容与授权范围；管理员密码最少 12 位。
 - 模板表达式只能读取经过脱敏的 `$conf` 公开配置，禁止访问 `$GLOBALS`/超全局变量、赋值与 print/echo/exit 等语句，`user_read`、`setting_get` 不再允许在模板中调用。
 - 整页缓存（`page_` 前缀）不再写入 MySQL 缓存表，只使用 APCu/Yac/Redis/Memcached；存量站点可清理 `<表前缀>cache` 表中 `page_` 开头的旧行（`page_content_` 开头的版本令牌保留）。

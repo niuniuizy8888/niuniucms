@@ -90,6 +90,32 @@ if (is_file($dbConfigFile)) {
     }
 }
 unset($dbConf);
+// 容器部署：NN_REDIS_HOST 有值时，缓存与会话的 Redis 层改连该地址（Docker 里 127.0.0.1 是容器自己，
+// app 与 worker 要连同一个 redis 服务才能互相看到缓存失效）。只改内存中的配置、不写回 config.php；
+// 只覆盖已配置的 redis 层，站长从配置里删掉 redis 层时不会被加回来。
+$nnRedisEnv = static function (string $name): string {
+    $v = getenv($name);
+    // php-fpm 的 env[X] = $X 在变量未设置时可能原样传入 "$X"；只排除这种原样占位，真实密码可以以 $ 开头
+    return (is_string($v) && $v !== '' && $v !== '$' . $name && $v !== '${' . $name . '}') ? trim($v) : '';
+};
+if ('' !== ($nnRedisHost = $nnRedisEnv('NN_REDIS_HOST'))) {
+    $nnRedisOverride = array('host' => $nnRedisHost);
+    $nnRedisPort = (int)$nnRedisEnv('NN_REDIS_PORT');
+    if ($nnRedisPort > 0 && $nnRedisPort < 65536) $nnRedisOverride['port'] = $nnRedisPort;
+    if ('' !== ($nnRedisAuth = $nnRedisEnv('NN_REDIS_PASSWORD'))) $nnRedisOverride['auth'] = $nnRedisAuth;
+    if (!empty($conf['cache']['multi']['layers']) && is_array($conf['cache']['multi']['layers'])) {
+        foreach ($conf['cache']['multi']['layers'] as $nnIdx => $nnLayer) {
+            if (is_array($nnLayer) && ($nnLayer['driver'] ?? '') === 'redis') {
+                $conf['cache']['multi']['layers'][$nnIdx]['config'] = $nnRedisOverride + (array)($nnLayer['config'] ?? array());
+            }
+        }
+    }
+    if (!empty($conf['cache']['redis']) && is_array($conf['cache']['redis'])) {
+        $conf['cache']['redis'] = $nnRedisOverride + $conf['cache']['redis'];
+    }
+    unset($nnRedisOverride, $nnRedisPort, $nnRedisAuth, $nnIdx, $nnLayer);
+}
+unset($nnRedisEnv, $nnRedisHost);
 // ============================================================
 // 按需加载传统数据库驱动（配置合并后再判断）
 // ============================================================
@@ -117,9 +143,14 @@ DEBUG and set_exception_handler('exception_handler');
 DEBUG and set_error_handler('error_handle', -1);
 empty($conf['timezone']) and $conf['timezone'] = 'Asia/Shanghai';
 date_default_timezone_set($conf['timezone']);
-// 超级全局变量（禁止采信客户端可控头 HTTP_X_REWRITE_URL 覆盖 REQUEST_URI，防缓存投毒与反代绕过）
-!isset($_SERVER['REQUEST_URI']) and $_SERVER['REQUEST_URI'] = ''; 
-$_REQUEST = array_merge(xn_url_parse($_SERVER['REQUEST_URI'], $conf), $_GET, $_POST);
+// 超级全局变量（禁止采信客户端可控头 HTTP_X_REWRITE_URL 覆盖 REQUEST_URI，防缓存投毒与反代绕过；
+// 同时禁止 $_POST 的纯数字键覆盖 xn_url_parse 解析出的 URL 位置路由段 0/1/2...）
+!isset($_SERVER['REQUEST_URI']) and $_SERVER['REQUEST_URI'] = '';
+$_nn_post_safe = is_array($_POST)
+    ? array_filter($_POST, static function ($k) { return !is_int($k) && !ctype_digit((string)$k); }, ARRAY_FILTER_USE_KEY)
+    : array();
+$_REQUEST = xn_request_merge(xn_url_parse($_SERVER['REQUEST_URI'], $conf), $_GET, $_nn_post_safe);
+unset($_nn_post_safe);
 // 注：$_COOKIE 不再并入 $_REQUEST（M2）——此前 Cookie 可覆盖 param() 读取的任何参数
 // 且绕过 XssFilterMiddleware（其仅清洗 $_GET/$_POST）；Cookie 读取统一走 _COOKIE() 门面
 // IP 地址

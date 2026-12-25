@@ -13,7 +13,7 @@ if ('GET' == $method) {
         \App\Service\Admin\LinkManageService::create($uid, $time);
         message(0, lang('create_successfully'));
     } elseif (2 == $type) {
-        \App\Service\Admin\LinkManageService::sort($uid);
+        FALSE === \App\Service\Admin\LinkManageService::sort($uid) and message(-1, lang('update_failed'));
         message(0, lang('update_successfully'));
     } else {
         \App\Service\Admin\LinkManageService::delete($uid);

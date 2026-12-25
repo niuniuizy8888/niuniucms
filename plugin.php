@@ -9,7 +9,7 @@
  *   php plugin.php help
  *
  * 生成后到 后台 → 插件管理：安装 → 启用 → 设置，即可看到效果；再按需修改生成的文件。
- * 完整开发手册与契约权威：.skills/插件开发.md（发布前检查修复 E-5：原指向已不存在的 .agent/）。
+ * 完整开发手册与钩子规范请参考插件开发文档。
  *
  * 安全：仅限 CLI 执行（Web 访问直接退出）；目录名白名单 [A-Za-z0-9_-]；已存在拒绝覆盖。
  */
@@ -97,21 +97,24 @@ function plugin_cli_boot($ROOT)
 }
 
 /**
- * 属主回写（CLI 生命周期收尾防护）：仅 root 运行时执行（posix 缺失或非 root 直接返回）。
- * 把 plugins/<dir>、runtime/cache、runtime/log 递归 chown/chgrp 回站点属主（取 index.php 的属主/组），
- * 防 root 写出的文件让 fpm(www) 无法覆写导致白屏 / 日志轮转静默失败（E-5 修复注释在案）。
- * chown/chgrp 全部 @ 抑制失败——尽力而为，不回传错误。
+ * 属主回写：root 跑完生命周期后，把 plugins/<dir>、runtime/cache、runtime/log、runtime/tmp 还给网站运行用户，
+ * 否则网站写不进缓存会白屏、日志也停写。程序文件可以归 root（Docker 镜像就是），
+ * 所以运行用户要看它必须能写的 runtime/、data/，都归 root 时才看 index.php。
  * @param string $ROOT 站点根（带尾斜杠）
- * @param string $dir 插件目录名（已过白名单校验的调用方传入）
+ * @param string $dir 插件目录名（调用方已过白名单校验）
  */
 function plugin_cli_fix_owner($ROOT, $dir)
 {
     if (!function_exists('posix_getuid') || 0 !== posix_getuid()) return;
-    $siteOwner = fileowner($ROOT . 'index.php');
-    $siteGroup = filegroup($ROOT . 'index.php');
+    $ref = $ROOT . 'index.php';
+    foreach (array('runtime', 'data') as $d) {
+        if (is_dir($ROOT . $d) && 0 !== fileowner($ROOT . $d)) { $ref = $ROOT . $d; break; }
+    }
+    $siteOwner = fileowner($ref);
+    $siteGroup = filegroup($ref);
     // 发布前检查修复（E-5）：补 runtime/log——root 跑 lifecycle 触发 xn_log（如构建失败）会留
     // root 属主日志文件，www 后续追加/轮转静默失败
-    $paths = array($ROOT . 'plugins/' . $dir, $ROOT . 'runtime/cache', $ROOT . 'runtime/log');
+    $paths = array($ROOT . 'plugins/' . $dir, $ROOT . 'runtime/cache', $ROOT . 'runtime/log', $ROOT . 'runtime/tmp');
     foreach ($paths as $p) {
         if (!file_exists($p)) continue;
         $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($p, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
@@ -228,7 +231,7 @@ NiuNiuCMS 插件脚手架
   php plugin.php disable <目录名>        停用
   php plugin.php uninstall <目录名>      卸载（执行 uninstall.php，清理 kv 数据）
   php plugin.php help                    本帮助
-生成后：后台 → 插件管理 → 安装 → 启用 → 设置（或直接用上面的 install 命令）。开发手册见 .skills/插件开发.md
+生成后：后台 → 插件管理 → 安装 → 启用 → 设置（或直接用上面的 install 命令）。
 
 TXT;
 }
@@ -260,7 +263,7 @@ function plugin_scaffold_list($ROOT)
 /**
  * 新插件骨架生成器：目录名白名单校验（与 AddonService 路径穿越防护同口径）+ 拒绝覆盖已存在目录，
  * 落盘 conf.json / install.php / uninstall.php / hook/foot_end.php / setting.php 五件套
- * （示例形态=kv 配置 + 页脚注入 + 后台设置页，与 .skills/插件开发.md 手册示例同构）。
+ * （示例形态=kv 配置 + 页脚注入 + 后台设置页）。
  * 生成后立即自检：conf.json 可解析、hook 文件带 exit 头、三个 PHP 脚本 token_get_all(TOKEN_PARSE) 语法检查——
  * 任一项告警则 exit 1 提示修复。骨架内含的注入位置/双写口径等约定见各 heredoc 内注释。
  * @param string $ROOT 站点根（带尾斜杠）
@@ -285,7 +288,7 @@ function plugin_scaffold_new($ROOT, $dir, $name)
     $nameHtml = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $kvKey = 'plugin_' . $dir;          // 插件 kv 键统一加目录前缀防冲突
 
-    // ---- 骨架模板（与 .skills/插件开发.md 手册示例同构：kv 配置 + 页脚钩子 + 设置页） ----
+    // ---- 骨架模板（kv 配置 + 页脚钩子 + 设置页） ----
     $conf = json_encode(array(
         'name' => $name,
         'version' => '0.1.0',
@@ -299,6 +302,7 @@ function plugin_scaffold_new($ROOT, $dir, $name)
 
     $install = <<<PHP
 <?php
+!defined('APP_PATH') and exit('Access Denied.');
 // {$nameComment} · 安装脚本（install 标志写入后执行一次；异常自动回滚安装标志）
 // install.php 是直接执行脚本：不带 hook 的 `<?php exit;` 头（那是 hook/*.php 专属约定）。
 
@@ -315,6 +319,7 @@ PHP;
 
     $uninstall = <<<PHP
 <?php
+!defined('APP_PATH') and exit('Access Denied.');
 // {$nameComment} · 卸载脚本（uninstall 标志写入后执行一次；清理插件写入的 kv 数据）
 kv_delete('{$kvKey}');
 PHP;
@@ -346,6 +351,7 @@ PHP;
 
     $setting = <<<PHP
 <?php
+!defined('APP_PATH') and exit('Access Denied.');
 // {$nameComment} · 后台设置页（addon-setting&dir={$dir}，渲染于后台 head/foot 包裹内）
 // 数据存 kv；写操作走 bull token（admin_require_bull_token 校验 safe_token）。
 
@@ -368,6 +374,7 @@ if ('POST' == \$method) {
         'color' => \$color,
     );
     kv_set('{$kvKey}', \$cfg);
+    function_exists('page_cache_bump') and page_cache_bump();
     admin_audit_log('{$dir}_savecfg', array('on' => \$cfg['on'], 'text_len' => strlen((string)\$cfg['text'])));
     message(0, jump('设置已保存', url('addon-setting', array('dir' => '{$dir}'), TRUE), 2));
 }
@@ -416,7 +423,7 @@ PHP;
         }
     }
     echo "✅ 插件骨架已生成：plugins/{$dir}/（conf.json · install.php · uninstall.php · hook/foot_end.php · setting.php）\n";
-    echo $ok ? "下一步：后台 → 插件管理 → 安装 → 启用 → 设置；开发手册 .skills/插件开发.md\n"
+    echo $ok ? "下一步：后台 → 插件管理 → 安装 → 启用 → 设置。\n"
              : "生成内容有告警，请按上方提示修复后再安装。\n";
     $ok or exit(1);
 }

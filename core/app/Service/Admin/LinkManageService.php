@@ -5,9 +5,7 @@ class LinkManageService
 {
     /**
      * 友情链接管理页视图数据：新增表单控件 + 列表 + 分页条 + 'admin_link' 场景 token。
-     * ⚠ 列表取数 link_get($page, $n) 把**总条数**当 pagesize 传给 LinkService::listCache——
-     * 第 1 页等于全量拉取，翻页（page≥2）OFFSET=total 之后恒空；分页条按 $pagesize=20 生成，
-     * 两处口径不一致（见任务汇报，未在此擅自修）。
+     * 列表与分页条同按每页 20 条取数。
      * @param int $uid 当前管理员 uid（token 绑定）
      * @return array input/arrlist/pagination/header/safe_token
      */
@@ -18,14 +16,14 @@ class LinkManageService
         // 上线前审计修复（VULN-M10）：分页上界钳制——消除无界 OFFSET 索引行走
         $page = min($page, 10000);
         $extra = array('page' => '{page}');
-        $n = link_count();
+        $n = \App\Repository\RepositoryFactory::link()->count();
 
         return array(
             'input' => array(
                 'name' => form_text('name', '', FALSE, lang('site_name')),
                 'url' => form_text('url', '', FALSE, lang('site_url')),
             ),
-            'arrlist' => link_get($page, $pagesize),
+            'arrlist' => \App\Service\Content\LinkService::listCache($page, $pagesize),
             'pagination' => pagination(url('link', $extra, TRUE), $n, $page, $pagesize),
             'header' => array(
                 'title' => lang('friends_link'),
@@ -50,12 +48,12 @@ class LinkManageService
     {
         self::verifyToken($uid);
 
-        $name = trim(filter_all_html(admin_param_text('name', '', 24)));
+        $name = trim(\App\Service\Content\VideoService::fitText(filter_all_html(admin_param_text('name', '', 24)), 24));
         '' === $name and message('name', '友链名称不能为空（HTML 标签会被过滤）');
         $rawUrl = admin_param_text('url', '', 120);
         $url = self::normalizeUrl($rawUrl);
         '' !== $rawUrl && '' === $url and message('url', '友链地址必须以 http:// 或 https:// 开头');
-        FALSE === link_create(array('name' => $name, 'url' => $url, 'create_date' => $time)) and message(-1, lang('create_failed'));
+        FALSE === \App\Service\Content\LinkService::create(array('name' => $name, 'url' => $url, 'create_date' => $time)) and message(-1, lang('create_failed'));
 
         admin_audit_log('link_create', array('name' => $name));
         return array('name' => $name, 'url' => $url);
@@ -67,13 +65,15 @@ class LinkManageService
      * @param int $uid 操作者 uid
      * @return array 解析后的行集 {id,oldrank,rank}[]（提交原样，含被 sortBatch 跳过的未变更行）
      */
-    public static function sort(int $uid): array
+    public static function sort(int $uid): array|false
     {
         self::verifyToken($uid);
 
         $rows = self::sortPayload();
         empty($rows) && message(1, lang('data_is_empty'));
-        \App\Service\Content\LinkService::sortBatch($rows);
+        if (FALSE === \App\Service\Content\LinkService::sortBatch($rows)) {
+            return FALSE;
+        }
 
         admin_audit_log('link_sort', array('data' => $rows));
         return $rows;
@@ -91,7 +91,9 @@ class LinkManageService
         self::verifyToken($uid);
 
         $id = admin_param_int('id');
-        FALSE === link_delete($id) and message(-1, lang('delete_failed'));
+        // LinkService::delete() 返回受影响行数：0 表示链接已经不存在，不能报「删除成功」
+        $deleted = \App\Service\Content\LinkService::delete($id);
+        (FALSE === $deleted || 0 === intval($deleted)) and message(-1, FALSE === $deleted ? lang('delete_failed') : '友情链接不存在或已被删除，请刷新列表');
         admin_audit_log('link_delete', array('link_id' => $id));
         return $id;
     }

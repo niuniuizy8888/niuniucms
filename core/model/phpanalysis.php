@@ -22,7 +22,7 @@
  * 构造器 + 静态 $loadInit + LoadDict/SetSource/StartAnalysis/GetFinallyKeywords 这 5 个入口；
  * 其余公开方法（含 MakeDict）在本仓零调用点。get_tag() 的唯一消费方是采集自动打标签
  * （ApiExecutionService）——升级上游版本时只需回归这条链。
- * 属内联第三方代码：上游署名块保留在本文件头部，已在 .skills/开发规范.md 末节「第三方代码与署名」登记
+ * 属内联第三方代码：上游署名块保留在本文件头部
  * （登记项明确记录：上游**未附许可证文本**，许可与词典数据文件的来源仍属待核风险，
  *   发布前需取得上游许可或替换实现；在此之前不得删除本文件头部的署名块）。
  */
@@ -686,8 +686,7 @@ class PhpAnalysis
     
     /**
      * 对最终分词结果做优化（上游原注释：把 simpleresult 结果合并，并尝试新词识别、数词合并等）。
-     * 属于内联第三方分词器 PHPAnalysis 的私有实现（文件头有上游署名与维护说明；
-     * 该库已在 .skills/开发规范.md 末节登记，其许可缺失风险随该节一并记录，此处只按现状注释）。
+     * 属于内联第三方分词器 PHPAnalysis 的私有实现（文件头保留上游署名与维护说明）。
      *
      * 具体动作（按代码实际行为，原注释里的 `@parem $optimize` 与 `@return bool` 都与本签名不符——
      * 形参里没有 $optimize（它由调用方 StartAnalysis 决定是否进来），也不返回任何值）：
@@ -1063,7 +1062,7 @@ class PhpAnalysis
             }
             $okstr .= ($okstr=='' ? $k : ','.$k);
             $n++;
-            if( $n > $num ) break;
+            if( $n >= $num ) break;
          }
          return $okstr;
      }

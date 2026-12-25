@@ -28,6 +28,9 @@
                         <div class="col-md-3">
                             <label class="form-label">分类</label>
                             <select name="cid" class="form-control">
+                                <?php if (!isset($columnlist[intval($video['cid'])])): ?>
+                                <option value="<?php echo intval($video['cid']);?>" selected>原分类已不存在，请重新选择</option>
+                                <?php endif; ?>
                                 <?php foreach($columnlist as $category): ?>
                                 <option value="<?php echo intval($category['cid']);?>" <?php if($video['cid'] == $category['cid']) echo 'selected';?>><?php echo htmlspecialchars((string)$category['name'], ENT_QUOTES, 'UTF-8', false);?></option>
                                 <?php endforeach; ?>
@@ -160,7 +163,7 @@ document.addEventListener('DOMContentLoaded', function () {
             var vid = btn.getAttribute('data-vid') || '0';
             var formData = new FormData();
             formData.append('poster_pic', file);
-            formData.append('safe_token', <?php echo json_encode($safe_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>);
+            formData.append('safe_token', <?php echo json_encode($upload_poster_token ?? '', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?>);
             var resp = await fetch(<?php echo json_encode($conf['admin_entry'] ?? 'admin.php', JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE);?> + '?0=vod&1=uploadposterpic&vid=' + vid, { method: 'POST', body: formData, headers: {'X-Requested-With': 'XMLHttpRequest'} });
             var text = await resp.text();
             var s = null;

@@ -25,8 +25,16 @@ class PlayerConfigService
     {
         $conf = _SERVER('conf');
 
-        empty($player_code) && message(1, lang('player_code_is_empty'));
-        empty($player_name) && message(1, lang('player_name_is_empty'));
+        $player_code = trim($player_code);
+        if (empty($player_code)) {
+            return array('success' => false, 'msg' => lang('player_code_is_empty'));
+        }
+        if (!preg_match('/^[A-Za-z0-9_.-]{1,32}$/', $player_code)) {
+            return array('success' => false, 'msg' => '播放器代码格式不合法：仅允许字母、数字、下划线、点与短横线（1-32 位）');
+        }
+        if (empty($player_name)) {
+            return array('success' => false, 'msg' => lang('player_name_is_empty'));
+        }
 
         // 形态口径与前台 PlayService 完全共用 player_parse_kind()，不在此另写一份 scheme 判断：
         //   空串 / @local = 站内本地播放器（artplayer + 弹幕）；/开头 = 站内播放页（同源 iframe）；
@@ -36,17 +44,9 @@ class PlayerConfigService
             return array('success' => false, 'msg' => '播放器解析地址不合法：可留空（用站内本地播放器）、填站内路径（以 / 开头）或填 http/https 完整地址');
         }
         if ('remote' === $kind) {
-            // 用户裁定：内网/保留地址限制**默认关闭**（局域网部署下解析站常在 LAN），
-            // 与出站闸共用 outbound_block_private()（含 INFRA-02 override 口径）。
-            $parsed_url = parse_url($player_url);
-            if (outbound_block_private() && !empty($parsed_url['host'])) {
-                $host = trim($parsed_url['host'], '[]');
-                // 主机本身是 IP 字面量（127.0.0.1 / [::1]）时直接判；域名才解析。
-                // 旧实现 `$ip !== $host` 本意是跳过解析失败的域名，却把 IP 字面量一并放行了
-                $ip = filter_var($host, FILTER_VALIDATE_IP) ? $host : gethostbyname($host);
-                if (filter_var($ip, FILTER_VALIDATE_IP) && !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                    return array('success' => false, 'msg' => '禁止使用内网/保留地址作为播放器解析地址');
-                }
+            // 与出站闸共用 outbound_url_safe（覆盖 IPv4/IPv6/CGNAT/映射地址，受 outbound_block_private 控制）
+            if (outbound_block_private() && !outbound_url_safe($player_url, TRUE)) {
+                return array('success' => false, 'msg' => '禁止使用内网/保留地址作为播放器解析地址');
             }
         }
         $player_url = ('inline' === $kind) ? '' : trim($player_url);
@@ -65,7 +65,10 @@ class PlayerConfigService
             'tip' => $tip,
         );
         $conf['vodplayer'] = $arr;
-        kv_set('vodplayer', $conf['vodplayer']);
+        if (FALSE === kv_set('vodplayer', $conf['vodplayer'])) {
+            return array('success' => false, 'msg' => lang('save_failed'));
+        }
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('player_add', array('code' => $player_code, 'name' => $player_name, 'kind' => $kind));
         return array('success' => true, 'msg' => lang('player_seting'));
     }
@@ -74,16 +77,22 @@ class PlayerConfigService
     public static function sort(array $rows): array
     {
         $conf = _SERVER('conf');
-        empty($rows) && message(1, lang('data_is_empty'));
+        if (empty($rows)) {
+            return array('success' => false, 'msg' => lang('data_is_empty'));
+        }
         $arrs = array_filter($rows, function($v) { return $v !== '' && $v !== null; });
         $arr = isset($conf['vodplayer']) && is_array($conf['vodplayer']) ? $conf['vodplayer'] : array();
         foreach ($arrs as $val) {
-            $id = $val['id'];
+            if (!is_array($val) || !isset($val['id']) || !is_scalar($val['id'])) continue;
+            $id = (string)$val['id'];
             if (!isset($arr[$id])) continue;
-            $arr[$id]['sort'] = intval($val['rank']);
+            $arr[$id]['sort'] = intval($val['rank'] ?? 0);
         }
         $conf['vodplayer'] = $arr;
-        kv_set('vodplayer', $conf['vodplayer']);
+        if (FALSE === kv_set('vodplayer', $conf['vodplayer'])) {
+            return array('success' => false, 'msg' => lang('save_failed'));
+        }
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('player_sort', array('data' => $arrs));
         return array('success' => true, 'msg' => lang('update_successfully'));
     }
@@ -95,7 +104,10 @@ class PlayerConfigService
         $arr = isset($conf['vodplayer']) && is_array($conf['vodplayer']) ? $conf['vodplayer'] : array();
         if (isset($arr[$from])) unset($arr[$from]);
         $conf['vodplayer'] = $arr;
-        kv_set('vodplayer', $conf['vodplayer']);
+        if (FALSE === kv_set('vodplayer', $conf['vodplayer'])) {
+            return array('success' => false, 'msg' => lang('delete_failed'));
+        }
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('player_delete', array('from' => $from));
         return array('success' => true, 'msg' => lang('delete_successfully'));
     }

@@ -11,7 +11,19 @@
                 <p class="lh-lg"><?php echo $resstr;?></p>
             </div>
             <div class="card-footer">
-                <button type="submit" class="btn btn-primary" id="submit" data-loading-text="处理中..."><?php echo jump('正在采集 ' . $result['page'] . ' 页', $jump, 1);?></button>
+                <?php if (!empty($doneUrl)) { ?>
+                <a class="btn btn-primary" href="<?php echo xn_h((string)$doneUrl); ?>">返回采集列表</a>
+                <?php } else { ?>
+                <form id="apiNextForm" method="post" action="<?php echo xn_h((string)$nextAction); ?>" class="m-0">
+                    <?php foreach ((array)$nextFields as $fk => $fv) { ?>
+                    <input type="hidden" name="<?php echo xn_h((string)$fk); ?>" value="<?php echo xn_h((string)$fv); ?>">
+                    <?php } ?>
+                    <button type="submit" class="btn btn-primary" id="apiNextSubmit" data-loading-text="处理中..."><?php if (!empty($result['failed'])) { ?>重试第 <?php echo intval($nextPage ?? 1); ?> 页<?php echo !empty($result['auto_next']) ? '（5 秒后自动重试）' : ''; ?><?php } else { ?>正在采集第 <?php echo intval($result['page'] ?? 1); ?> 页（即将自动继续第 <?php echo intval($nextPage ?? 1); ?> 页）<?php } ?></button>
+                </form>
+                <?php if (!empty($result['auto_next'])) { ?>
+                <script>setTimeout(function(){ var f = document.getElementById('apiNextForm'); if (f) HTMLFormElement.prototype.submit.call(f); }, <?php echo !empty($result['failed']) ? 5000 : 1000; ?>);</script>
+                <?php } ?>
+                <?php } ?>
             </div>
         </div>
     </div>

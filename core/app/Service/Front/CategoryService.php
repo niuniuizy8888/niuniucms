@@ -26,15 +26,35 @@ class CategoryService
         if (empty($cate['category'])) {
             return array('found' => false, 'reason' => 'data_malformation');
         }
+        // 单页栏目没有频道内容，cates-<cid> 只会渲染一个空频道页；跳到它自己的 page-<标识> 地址
+        if (2 === intval($cate['category']) && '' !== trim((string)($cate['seo_des'] ?? ''))) {
+            return array('found' => false, 'reason' => 'redirect', 'url' => (string)($cate['url'] ?? ''));
+        }
 
         $cup = $cate['cup'] ?? 0;
-        $sonlist = $cate_nav[$cid]['sonlist'] ?? null;
         $visibleCids = \App\Service\Content\ContentVisibilityService::categoryIds();
+        if (!in_array(intval($cid), $visibleCids, TRUE)) {
+            return array('found' => false, 'reason' => 'forbidden', 'cid' => intval($cid), 'cate' => $cate);
+        }
+        $sonlist = $cate_nav[$cid]['sonlist'] ?? null;
+        if (!is_array($sonlist) || empty($sonlist)) {
+            // 频道本身 nav_display=0 时不在 $cate_nav 中，仍从 $catelist 收集可读直属子栏目
+            $subRows = array();
+            foreach ((array)$catelist as $_c) {
+                if (is_array($_c) && intval($_c['cup'] ?? 0) === intval($cid) && 1 == intval($_c['type'] ?? 0) && in_array(intval($_c['cid'] ?? 0), $visibleCids, TRUE)) {
+                    $subRows[intval($_c['cid'])] = $_c;
+                }
+            }
+            if (!empty($subRows)) {
+                $sonlist = $subRows;
+            }
+        }
         if (is_array($sonlist) && !empty($sonlist)) {
-            $cidarr = array_values(array_intersect(array_map('intval', array_column($sonlist, 'cid')), $visibleCids));
+            // 频道自身也可能直接挂内容，只取子分类会让这部分在频道页消失
+            $cidarr = array_values(array_unique(array_merge(array(intval($cid)), array_intersect(array_map('intval', array_column($sonlist, 'cid')), $visibleCids))));
         } else {
             // 扁平频道（无子分类）若当前用户组可读则回落自身 cid
-            $cidarr = in_array(intval($cid), $visibleCids, TRUE) ? array(intval($cid)) : array();
+            $cidarr = array(intval($cid));
         }
         $pagesize = empty($cate['pagesize']) ? $conf['pagesize'] : $cate['pagesize'];
 
@@ -94,6 +114,7 @@ class CategoryService
             $num = $arts > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $arts;
         }
 
+        if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
         return array(
             'found' => true,
             'type' => 'art',
@@ -106,6 +127,7 @@ class CategoryService
             'items' => $artlist,
             'extra' => array(
                 'view' => 'art_category',
+                'adlist' => AdService::forArea('art'),
                 'extra_json' => array('sonlist' => $sonlist),
                 'arrlistall' => $arrlistall,
                 'sonlist' => $sonlist,
@@ -161,6 +183,7 @@ class CategoryService
             $num = $videos > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $videos;
         }
 
+        if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
         // 频道页每个子分类只展示前 N 条（conf.category_sub_num，默认 6），其余经「更多」进入子分类
         $subNum = max(1, intval($conf['category_sub_num'] ?? 6));
         if (!empty($arrlistall['list']) && is_array($arrlistall['list'])) {
@@ -184,8 +207,10 @@ class CategoryService
             'items' => $videolist,
             'extra' => array(
                 'view' => 'category',
+                'adlist' => AdService::forArea('cate'),
                 'extra_json' => array('sonlist' => $sonlist),
                 'arrlistall' => $arrlistall,
+                'sticky_list' => (is_array($arrlistall) && isset($arrlistall['sticky']) && is_array($arrlistall['sticky'])) ? $arrlistall['sticky'] : array(),
                 'sonlist' => $sonlist,
                 'cup' => $cup,
             ),

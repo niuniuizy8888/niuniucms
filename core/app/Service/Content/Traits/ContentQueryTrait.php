@@ -184,8 +184,7 @@ trait ContentQueryTrait
     {
         throw new \RuntimeException(
             static::class . '::indexIdsByUid 不可用：内容表与索引表均无 uid 列（无「内容作者」维度），'
-            . '裁定依据见本方法正上方的 docblock（第十轮 SQL 审计遗留项；该轮原始文档已在 2026-10-10 '
-            . '文档整合轮删除，现存文档口径见 oldskills/README.md（与 web 根同级，已归档））。'
+            . '裁定依据见本方法正上方的 docblock。'
         );
     }
 
@@ -222,15 +221,7 @@ trait ContentQueryTrait
         });
     }
 
-    /**
-     * 「分类倒序索引」页：与 listIndexByCid 同构、独立缓存前缀分桶；
-     * 排序口径与取列的修复论证见方法体内 R11/R10 注释（按主键 id 列倒序，勿改回 rank）。
-     * @param int $cid
-     * @param int $page
-     * @param int $pagesize
-     * @return array|NULL 同 listIndexByCid：空结果返回 NULL
-     */
-    // 半页翻转优化：大页码时从尾部倒查再反转（原 VideoService 私有方法搬入，Art 侧内联逻辑同源）
+// 半页翻转优化：大页码时从尾部倒查再反转（原 VideoService 私有方法搬入，Art 侧内联逻辑同源）
     /**
      * 分类索引分页的「半页翻转」实现：三层取数 = 请求内 static 缓存 → 分布式缓存 cache_get
      * （键 = $cachePrefix + cid_page_pagesize，TTL 600s）→ 回源 $queryFn。
@@ -347,14 +338,7 @@ trait ContentQueryTrait
         return $r;
     }
 
-    /**
-     * update() 的别名转发（历史调用面兼容）：语义、返回、缓存失效完全同 update()，
-     * 名字里的 All 指「按 id 集批量」而非「全表无条件更新」。
-     * @param int|array $id
-     * @param array $update
-     * @return int|false 同 update()
-     */
-    /**
+/**
      * 按 id 集回表取一页内容行：显式列（queryFindCols 按 $light 裁剪大字段）、
      * 结果以 id 列为键，逐行补递增序号字段 $row['i'] 并经 queryFormatRow 引用格式化。
      * 注意 find() 不重排为入参顺序（顺序重排是 VideoQueryTrait::findByIdsOrdered 的职责）。
@@ -470,9 +454,9 @@ trait ContentQueryTrait
     {
         if (empty($id)) return NULL;
         $key = self::queryCachePrefix() . intval($id);
-        // 批量域名替换（DomainReplaceService）推进 vod_read_ver，使单行 vod_{vid} 立即换代
-        if (self::queryCachePrefix() === 'vod_' && function_exists('cache_shared_get')) {
-            $readVer = cache_shared_get('vod_read_ver');
+        // 批量域名替换、分类改名或改别名时推进 {前缀}read_ver，使全部单行缓存立即换代（行内带分类名与网址）
+        if (function_exists('cache_shared_get')) {
+            $readVer = cache_shared_get(self::queryCachePrefix() . 'read_ver');
             if (is_string($readVer) && '' !== $readVer) {
                 $key .= '_rv' . $readVer;
             }

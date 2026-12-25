@@ -19,6 +19,7 @@ trait SetManageDanmuTrait
      */
     public static function danmuPage(array $conf, int $uid): array
     {
+        \App\Service\System\ContentSchema::ensure();
         $danmu = array_value($conf, 'danmu', array());
         return array(
             'header' => array(
@@ -58,16 +59,25 @@ trait SetManageDanmuTrait
     {
         self::verifyToken($uid, 'admin_set_danmu');
         // 广告 URL 红线闸：仅 http/https 或站内相对路径（前台以 src 属性与 window.open('…') JS 字面量裸输出，引号可逃逸）
-        $ad_url = function ($name) {
+        $ad_url = static function (string $name): ?string {
             $v = trim(admin_param_text($name, '', 1024));
             if ($v === '') {
                 return '';
             }
             if (!preg_match('#^(https?://|/(?![/\\\\]))#i', $v) || preg_match('/[<>"\'`\x00-\x1F\x7F\\\\]/', $v)) {
-                message(1, '广告地址仅支持 http/https 或站内相对路径');
+                return null;
             }
             return $v;
         };
+        $adFields = array('start_img_ad', 'start_mp4_ad', 'start_ad_url', 'stop_ad', 'stop_ad_url');
+        $adVals = array();
+        foreach ($adFields as $f) {
+            $v = $ad_url($f);
+            if ($v === null) {
+                return array('code' => 1, 'message' => '广告地址仅支持 http/https 或站内相对路径');
+            }
+            $adVals[$f] = $v;
+        }
         $payload = array(
             'on' => admin_param_int('on', 0, 0, 1),
             // 'cdn' 不再入库：播放器依赖固定走本站 /static/（见配置文件同名字段注释）
@@ -76,13 +86,13 @@ trait SetManageDanmuTrait
             'pause_ad' => admin_param_int('pause_ad', 0, 0, 1),
             'selec_col' => admin_param_int('selec_col', 0, 0, 1),
             'start_ad_on' => admin_param_int('start_ad_on', 0, 0, 1),
-            'start_img_ad' => $ad_url('start_img_ad'),
-            'start_mp4_ad' => $ad_url('start_mp4_ad'),
-            'start_ad_url' => $ad_url('start_ad_url'),
+            'start_img_ad' => $adVals['start_img_ad'],
+            'start_mp4_ad' => $adVals['start_mp4_ad'],
+            'start_ad_url' => $adVals['start_ad_url'],
             'start_all_time' => admin_param_int('start_all_time', 10, 0),
             'start_close_time' => admin_param_int('start_close_time', 5, 0),
-            'stop_ad' => $ad_url('stop_ad'),
-            'stop_ad_url' => $ad_url('stop_ad_url'),
+            'stop_ad' => $adVals['stop_ad'],
+            'stop_ad_url' => $adVals['stop_ad_url'],
         );
         $result = ConfigRuntimeService::saveDanmu($payload);
         $ok = !empty($result['success']);

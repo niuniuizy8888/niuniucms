@@ -43,8 +43,8 @@ class AdManageService
 
         return array(
             'input' => $input,
-            'arrlist' => ad_find($page, $pagesize),
-            'pagination' => pagination(url('ad', $extra, TRUE), ad_count(), $page, $pagesize),
+            'arrlist' => \App\Repository\RepositoryFactory::table('ad', 'id')->find(array(), array('id' => -1), $page, $pagesize, 'id'),
+            'pagination' => pagination(url('ad', $extra, TRUE), \App\Repository\RepositoryFactory::table('ad', 'id')->count(), $page, $pagesize),
             'header' => array(
                 'title' => lang('ad_manage'),
                 'mobile_title' => lang('ad_manage'),
@@ -81,8 +81,9 @@ class AdManageService
             'add_time' => $time,
             'end_time' => $days > 0 ? ($time + $days * 86400) : 0,
         );
-        FALSE === ad_create($arr) and message(-1, lang('create_failed'));
+        FALSE === \App\Repository\RepositoryFactory::table('ad', 'id')->replace($arr) and message(-1, lang('create_failed'));
 
+        page_cache_bump();
         admin_audit_log('ad_create', array('name' => $name, 'area' => $area));
     }
 
@@ -105,18 +106,26 @@ class AdManageService
         $area = filter_all_html(admin_param_text('area', '', 32));
         $days = param('days', '');
         $name !== '' and $update['name'] = filter_all_html($name);
-        $url !== '' and $update['url'] = $url;
-        $img_url !== '' and $update['img_url'] = $img_url;
+        if (array_key_exists('url', $_POST) || $url !== '') {
+            $update['url'] = $url;
+        }
+        if (array_key_exists('img_url', $_POST) || $img_url !== '') {
+            $update['img_url'] = $img_url;
+        }
         if ($area !== '') {
             if (!array_key_exists($area, self::AREA_OPTIONS)) {
                 message('area', lang('parameter_error'));
             }
             $update['area'] = $area;
         }
-        $days !== '' and $update['end_time'] = intval($days) > 0 ? ($time + intval($days) * 86400) : 0;
+        if ($days !== '') {
+            $daysClamped = max(0, min(3650, intval($days)));
+            $update['end_time'] = $daysClamped > 0 ? ($time + $daysClamped * 86400) : 0;
+        }
         empty($update) and message(1, lang('data_is_empty'));
-        FALSE === ad_update($id, $update) and message(-1, lang('update_failed'));
+        ($id <= 0 || FALSE === \App\Repository\RepositoryFactory::table('ad', 'id')->update(array('id' => $id), $update)) and message(-1, lang('update_failed'));
 
+        page_cache_bump();
         admin_audit_log('ad_update', array('id' => $id, 'fields' => array_keys($update)));
     }
 
@@ -167,8 +176,11 @@ class AdManageService
         self::verifyToken($uid);
 
         $id = admin_param_int('id');
-        FALSE === ad_delete($id) and message(-1, lang('delete_failed'));
+        // delete() 返回受影响行数：0 表示这条广告已经不存在（别处删掉了或 id 不对），不能报「删除成功」
+        $deleted = $id > 0 ? \App\Repository\RepositoryFactory::table('ad', 'id')->delete(array('id' => $id)) : FALSE;
+        (FALSE === $deleted || 0 === intval($deleted)) and message(-1, FALSE === $deleted ? lang('delete_failed') : '广告不存在或已被删除，请刷新列表');
 
+        page_cache_bump();
         admin_audit_log('ad_delete', array('id' => $id));
     }
 
@@ -222,9 +234,10 @@ class AdManageService
         if (strpos($path, '..') !== false) {
             return '';
         }
-        $path = ltrim($path, '/');
-        if (preg_match('#^upload/[A-Za-z0-9._/-]+$#', $path)) {
-            return $path;
+        $hasLeadingSlash = str_starts_with($path, '/');
+        $trimmed = ltrim($path, '/');
+        if (preg_match('#^upload/[A-Za-z0-9._/-]+$#', $trimmed)) {
+            return $hasLeadingSlash ? ('/' . $trimmed) : $trimmed;
         }
         return '';
     }

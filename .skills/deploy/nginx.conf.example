@@ -32,16 +32,26 @@ server {
     ssl_session_cache    shared:SSL:10m;
     ssl_session_timeout  10m;
 
+    # ---------- 压缩（很多发行版默认只压 text/html；默认模板样式+脚本约 500KB） ----------
+    gzip on;
+    gzip_vary on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css text/javascript application/javascript application/json application/xml text/xml image/svg+xml;
+
     # ---------- 站点根目录 ----------
     root   <站点根>;
     index  index.php index.html;
     error_page 404 /404.html;
-    location = /404.html { internal; }
+    # 站点根目录的 404.html 由站长自定义（不随程序分发）；没有时用程序内置的 core/html/404.html
+    location = /404.html { internal; try_files /404.html /core/html/404.html =404; }
 
     # ---------- 伪静态（三选一，与后台「路由设置」保持一致） ----------
     # 伪静态1：list-1.html（对应 url_rewrite_on=1；=0 查询串模式 index.php?0=xxx 无需此规则）
     location / {
         if (!-e $request_filename) {
+            # 站点地图（.txt / .xml）也由 index.php 生成
+            rewrite ^/sitemap[^/]*\.(txt|xml)$ /index.php last;
             rewrite ^((.*)/)?(.*)\.html$ $1/index.php last;
         }
     }
@@ -111,6 +121,14 @@ server {
             add_header Referrer-Policy "strict-origin-when-cross-origin" always;
             add_header Content-Security-Policy "default-src 'none'; sandbox" always;
         }
+        # 上传的海报、缩略图文件名带哈希或日期，可以放心缓存；外层 ^~ 会挡住下面的通用图片规则，所以这里单独写
+        location ~* \.(jpg|jpeg|png|gif|webp|avif|ico)$ {
+            expires 7d;
+            access_log off;
+            add_header X-Content-Type-Options nosniff always;
+            add_header X-Frame-Options SAMEORIGIN always;
+            add_header Referrer-Policy "same-origin" always;
+        }
     }
     # 【2026-08-29】隐藏文件/目录一律 404（.git .svn .ht* .env .user.ini 等）
     location ~ /\. {
@@ -146,6 +164,10 @@ server {
         if (-f <站点根>/core/install.lock) { return 404; }
         try_files      $uri =404;
         fastcgi_pass   127.0.0.1:9000;
+        # PHP 自己也发这三个安全头，隐藏后只留 nginx 这一份，避免响应里每个头出现两次
+        fastcgi_hide_header X-Content-Type-Options;
+        fastcgi_hide_header X-Frame-Options;
+        fastcgi_hide_header Referrer-Policy;
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
         include        fastcgi_params;
@@ -160,6 +182,10 @@ server {
     location ~ \.php$ {
         try_files      $uri =404;
         fastcgi_pass   127.0.0.1:9000;
+        # PHP 自己也发这三个安全头，隐藏后只留 nginx 这一份，避免响应里每个头出现两次
+        fastcgi_hide_header X-Content-Type-Options;
+        fastcgi_hide_header X-Frame-Options;
+        fastcgi_hide_header Referrer-Policy;
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
         include        fastcgi_params;
@@ -173,7 +199,6 @@ server {
     location ~* \.svgz?$ {
         expires 7d;
         access_log off;
-        add_header Cache-Control "public, max-age=604800";
         add_header X-Content-Type-Options nosniff always;
         add_header X-Frame-Options SAMEORIGIN always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
@@ -184,7 +209,6 @@ server {
     location ~* \.(jpg|jpeg|png|gif|webp|ico|css|js|woff|woff2|ttf|eot)$ {
         expires 7d;
         access_log off;
-        add_header Cache-Control "public, max-age=604800";
         # location 内出现 add_header 后，server 级安全头不再继承，需在此重复声明
         add_header X-Content-Type-Options nosniff always;
         add_header X-Frame-Options SAMEORIGIN always;

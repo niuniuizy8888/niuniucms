@@ -3,6 +3,9 @@ namespace App\Service\System;
 
 class TemplateService
 {
+    /** 主题包里不允许出现的可执行后缀（主题根 install.php / uninstall.php 单独过钩子闸） */
+    private const THEME_DANGER_EXT = array('php', 'phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx');
+
     /**
      * 主题/模板下载链统一错误日志：走 runtime/log 模板通道，吃统一脱敏与 10MB 覆盖策略。
      */
@@ -192,10 +195,12 @@ class TemplateService
             return '';
         }
         if ($tplMode && $detect) {
-            if (2 == $tplMode && 2 == $detect) {
-                return 'pad.' . $filename;
+            $prefix = (2 == $tplMode && 2 == $detect) ? 'pad.' : 'm.';
+            $slash = strrpos($filename, '/');
+            if (false !== $slash) {
+                return substr($filename, 0, $slash + 1) . $prefix . substr($filename, $slash + 1);
             }
-            return 'm.' . $filename;
+            return $prefix . $filename;
         }
         return $filename;
     }
@@ -232,6 +237,21 @@ class TemplateService
         if (empty($pathFile) || !is_file($pathFile)) {
             $pathFile = $themeHtmlBase . $pre;
         }
+        // 设备前缀模板缺失时先回退到当前激活主题的常规模板，再回落插件/default 主题
+        if (!is_file($pathFile) && $pre !== $defaultPre) {
+            if (!empty($json['installed']) && $id) {
+                $cand = $themeHtmlBase . $id . '_' . $defaultPre;
+                if (is_file($cand)) {
+                    $pathFile = $cand;
+                }
+            }
+            if (!is_file($pathFile)) {
+                $cand = $themeHtmlBase . $defaultPre;
+                if (is_file($cand)) {
+                    $pathFile = $cand;
+                }
+            }
+        }
         if (!is_file($pathFile)) {
             $pathFile = $dir !== ''
                 ? self::addonViewHtmlFile($dir, $defaultPre)
@@ -241,7 +261,7 @@ class TemplateService
     }
 
     /**
-     * 读取主题 conf.json 清单（enable/installed/version 等，展示层键映射见 .skills/插件开发.md）。
+     * 读取主题 conf.json 清单（enable/installed/version 等展示层键映射）。
      * @param string $theme 主题目录名，空串=当前主题
      * @return array 清单数组；文件缺失或 JSON 解析失败返回空数组（fail-safe 读侧，不报错）
      */
@@ -327,24 +347,42 @@ class TemplateService
     public static function install(string $dir)
     {
         $conf = _SERVER('conf');         global $config;
+        if (!is_array($config) || empty($config)) {
+            $loadedCfg = function_exists('setting_get') ? setting_get('conf') : array();
+            $config = is_array($loadedCfg) ? $loadedCfg : array();
+        }
 
         $dir = trim($dir);
         if ('' === $dir || !preg_match('#^[A-Za-z0-9_-]{1,64}$#', $dir)) {
             message(1, lang('data_malformation'));
         }
-        !empty($config['theme']) and $config['theme'] != $dir and self::uninstall($config['theme']);
+        if (!empty($config['theme']) && $config['theme'] != $dir) {
+            $prevTheme = trim((string)$config['theme']);
+            $prevConf = rtrim(self::themeBase($prevTheme), '/') . '/conf.json';
+            if (preg_match('#^[A-Za-z0-9_-]{1,64}$#', $prevTheme) && is_file($prevConf)) {
+                self::uninstall($prevTheme);
+            } else {
+                xn_log('TemplateService::install skipped missing previous theme: ' . $prevTheme, 'warning');
+            }
+        }
         $path = rtrim(self::themeBase($dir), '/');
         $conffile = $path . '/conf.json';
         !is_file($conffile) and message(1, lang('not_exists'));
         $arr = xn_json_decode(file_get_contents($conffile));
         empty($arr) and message(1, lang('data_malformation'));
         $arr['installed'] = 1;
-        file_replace_var($conffile, $arr, TRUE);
+        if (FALSE === file_replace_var($conffile, $arr, TRUE)) {
+            xn_log('TemplateService::install failed writing ' . $conffile, 'error');
+            return FALSE;
+        }
         $config['theme'] = $dir;
-        setting_set('conf', $config);
+        if (FALSE === setting_set('conf', $config)) {
+            xn_log('TemplateService::install failed updating conf setting for ' . $dir, 'error');
+            return FALSE;
+        }
         $installfile = $path . '/install.php';
         if (is_file($installfile) && self::themeExecHookSafe((string)file_get_contents($installfile), $dir)) {
-            include _include($installfile);
+            include $installfile;
         }
         \App\Service\System\AddonService::clearTmpDir($conf['cache_path']);
         return TRUE;
@@ -360,6 +398,10 @@ class TemplateService
     public static function uninstall(string $dir)
     {
         $conf = _SERVER('conf');         global $config;
+        if (!is_array($config) || empty($config)) {
+            $loadedCfg = function_exists('setting_get') ? setting_get('conf') : array();
+            $config = is_array($loadedCfg) ? $loadedCfg : array();
+        }
 
         $dir = trim($dir);
         if ('' === $dir || !preg_match('#^[A-Za-z0-9_-]{1,64}$#', $dir)) {
@@ -376,7 +418,7 @@ class TemplateService
         setting_set('conf', $config);
         $uninstallfile = $path . '/uninstall.php';
         if (is_file($uninstallfile) && self::themeExecHookSafe((string)file_get_contents($uninstallfile), $dir)) {
-            include _include($uninstallfile);
+            include $uninstallfile;
         }
         \App\Service\System\AddonService::clearTmpDir($conf['cache_path']);
         return TRUE;
@@ -392,12 +434,17 @@ class TemplateService
     private static function themeExecHookSafe(string $code, string $dir): bool
     {
         if ('' === $code) return TRUE;
-        // 无 php 开标签 = 无可执行面
-        if (!str_contains($code, '<?')) return TRUE;
         if (strlen($code) > 65536) {
             LoggerService::channel('theme_hook_error', LoggerService::LEVEL_ERROR, 'theme exec hook too large rejected: ' . $dir);
             return FALSE;
         }
+        // 拒绝任何 hook/template 预处理器标记，防止在无显式开标签时借二次展开注入可执行代码
+        if (preg_match('#<!--\{hook\b|//\s*hook\b|<template\b#i', $code)) {
+            LoggerService::channel('theme_hook_error', LoggerService::LEVEL_ERROR, 'theme exec hook preprocessor marker rejected: ' . $dir);
+            return FALSE;
+        }
+        // 无 php 开标签 = 无可执行面
+        if (!str_contains($code, '<?')) return TRUE;
         // 审查轮 U-1 步骤 2：token 级「默认拒绝」白名单（只放行 kv_*/db_* 字面量实参调用），
         // 替换原十六进制黑名单（template_guard.json 随步骤 3 删除）。命中任意非白名单构造即拒绝并留痕。
         $hookFindings = \App\Service\System\LexicalSafetyService::scanThemeHook($code);
@@ -410,6 +457,47 @@ class TemplateService
         return TRUE;
     }
 
+    /** 模板源码过内容闸，返回拒绝原因（空串=通过） */
+    private static function templateCodeError(string $code): string
+    {
+        if ('' === $code) return '';
+        $findings = self::legacyRegexFindings($code) ?: LexicalSafetyService::scanTemplate($code);
+        if (empty($findings)) return '';
+        $first = $findings[0];
+        return is_array($first) ? trim((string)($first['kind'] ?? '') . ' ' . (string)($first['name'] ?? '')) : (string)$first;
+    }
+
+    /**
+     * 解压后的主题包逐文件复检：软链、可执行后缀、点文件、生命周期钩子和模板内容，判定依据是磁盘上的真实字节。
+     * @param string $root 解压目录（其下是 <dir>/...）
+     * @param string $dir  主题目录名
+     * @return string 拒绝原因；空串=通过
+     */
+    public static function extractedThemeError(string $root, string $dir): string
+    {
+        $root = rtrim(str_replace('\\', '/', $root), '/') . '/';
+        $hooks = array(strtolower($dir) . '/install.php', strtolower($dir) . '/uninstall.php');
+        $iter = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::SELF_FIRST
+        );
+        foreach ($iter as $file) {
+            $rel = substr(str_replace('\\', '/', $file->getPathname()), strlen($root));
+            if ($file->isLink()) return 'symlink ' . $rel;
+            if (str_starts_with($file->getFilename(), '.')) return 'hidden file ' . $rel;
+            if (!$file->isFile()) continue;
+            $ext = strtolower($file->getExtension());
+            $isHook = in_array(strtolower($rel), $hooks, true);
+            if (!$isHook && (in_array($ext, self::THEME_DANGER_EXT, true) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|htaccess|user\.ini)(?:\.|$)/i', $file->getFilename()))) return 'executable file ' . $rel;
+            if (!$isHook && !in_array($ext, array('html', 'htm'), true)) continue;
+            $code = @file_get_contents($file->getPathname());
+            if (!is_string($code)) return 'unreadable file ' . $rel;
+            $why = $isHook ? (self::themeExecHookSafe($code, $dir) ? '' : 'unsafe lifecycle hook') : self::templateCodeError($code);
+            if ('' !== $why) return $why . ' in ' . $rel;
+        }
+        return '';
+    }
+
     /**
      * 云端主题包下载 + 解包（模板商店链路的落盘闸，全程 fail-closed）：
      * URL 经 CloudOpsService::cloudUrl 归一 → http_download_to_file 流式下载（200MB 传输上限，
@@ -420,7 +508,8 @@ class TemplateService
      * 例外已按 B-5 移除）→ .html/.htm 条目过模板内容闸（B-1：legacyRegexFindings +
      * LexicalSafetyService::scanTemplate，防 {if:EXPR} 指令借下载链进渲染期）→ 软链条目拒 →
      * 条目归属闸（VULN-H06：每项必须落 template/<dir>/ 之下，防不激活主题即覆盖他主题文件）。
-     * 任一闸命中即关包删临时 zip 返回 FALSE 并 error_log；全过后 extractTo 落盘并删包。
+     * 任一闸命中即关包删临时 zip 返回 FALSE 并 error_log；全过后 extractTo 到暂存目录，
+     * 再由 extractedThemeError 按落盘后的真实字节复检一遍，通过才移入 template/。
      * @param string $url 云端下载地址
      * @param string $dir 主题目录名（basename 归一后同时用作归属前缀与 uninstall.php 例外判定）
      * @return bool TRUE=解包成功；FALSE=任一环节失败；解包后 conf.json 缺失则 message(-1) 终止
@@ -428,7 +517,8 @@ class TemplateService
     public static function download(string $url, string $dir)
     {
         $dir = basename(trim($dir));
-        if ('' === $dir || !preg_match('#^[A-Za-z0-9_-]{1,64}$#', $dir)) {
+        // template/user/ 是系统自带的会员中心，按 PHP 源码执行，主题包不得覆盖
+        if (!preg_match('#^[A-Za-z0-9_-]{1,64}$#D', $dir) || 'user' === strtolower($dir)) {
             self::templateLogError('ZipArchive error: invalid theme dir name');
             return false;
         }
@@ -447,30 +537,31 @@ class TemplateService
         }
         // M-1（R4）：优先 https（仅当主机即商店主机）——与插件链 storeDownloadUrl 同口径；
         // 完整性由签名兜底，故 http 亦允许（LAN/自建商店），此处只做可用时的传输升级。
-        $storeHostT = strtolower((string)parse_url(\App\Service\System\CloudOpsService::storeBase(), PHP_URL_HOST));
-        $dlHostT = strtolower((string)parse_url($downurl, PHP_URL_HOST));
-        if ('https' === strtolower((string)parse_url(\App\Service\System\CloudOpsService::storeBase(), PHP_URL_SCHEME)) && '' !== $storeHostT && $dlHostT === $storeHostT && 0 === strpos(strtolower($downurl), 'http://')) {
+        $storeHostT = strtolower(rtrim((string)parse_url(\App\Service\System\CloudOpsService::storeBase(), PHP_URL_HOST), '.'));
+        $dlHostT = strtolower(rtrim((string)parse_url($downurl, PHP_URL_HOST), '.'));
+        if ('' === $storeHostT || '' === $dlHostT || ($dlHostT !== $storeHostT && substr($dlHostT, -strlen('.' . $storeHostT)) !== '.' . $storeHostT)) {
+            self::templateLogError('ZipArchive error: download host not allowed (' . $dlHostT . ')');
+            return false;
+        }
+        if ('https' === strtolower((string)parse_url(\App\Service\System\CloudOpsService::storeBase(), PHP_URL_SCHEME)) && 0 === strpos(strtolower($downurl), 'http://')) {
             $downurl = 'https://' . substr($downurl, 7);
         }
-        // 代码审查 #1 修复：改为**流式下载**（原先 https_request 整包入内存后才 strlen 判 200MB，
-        // 上限在内存维度无效——判超限时 200MB 已驻留 PHP 内存；且 fwrite(fopen()) 无错误检查，
-        // 写盘失败会静默留空文件，把「不是 zip」伪装成下载成功）。
-        // 现由 http_download_to_file 在传输过程中按块累计、超限即中止，内存峰值与包体无关；
-        // 写临时文件 + 成功后 rename，失败路径不留半截包。
-        $dl = http_download_to_file($downurl, $savePath, 200 * 1048576, 60, 5, '', 0, 'cloud');
+        // 流式下载，并在每一跳重定向强制校验商店主机白名单
+        $dl = http_download_to_file($downurl, $savePath, 200 * 1048576, 60, 5, 'PK', 0, 'cloud', array($storeHostT));
         if (!$dl['ok']) {
             self::templateLogError('ZipArchive error: download failed (' . $dl['error'] . ', ' . $dl['bytes'] . 'B) ' . $downurl);
             return false;
         }
         // M-1（R4）：验签前置闸（fail-closed）——主题包必须带商店 Ed25519 签名，校验覆盖已下载字节的 sha256；
-        // 任一环节不通过即删临时包、不解压。签名经 X-Store-Sig 头随包下发（绑定实际交付字节）。
+        // 任一环节不通过即删临时包、不解压。签名经 X-Store-Manifest-Sig 头随包下发（绑定类型、目录与实际交付字节）。
         $sigChk = \App\Service\System\CloudOpsService::verifyStorePackageSignature(
             'theme',
             (string)$dir,
             '',
             (string)($dl['sha256'] ?? ''),
             (string)($dl['store_sig'] ?? ''),
-            intval($dl['store_sig_exp'] ?? 0)
+            intval($dl['store_sig_exp'] ?? 0),
+            (string)($dl['store_manifest_sig'] ?? '')
         );
         if (!$sigChk['ok']) {
             @unlink($savePath);
@@ -481,6 +572,7 @@ class TemplateService
         is_dir($destpath) || mkdir($destpath, 0755, TRUE);
         $zip = new \ZipArchive();
         if ($zip->open($savePath) !== TRUE) {
+            @unlink($savePath);
             self::templateLogError('ZipArchive error: cannot open ' . $savePath);
             return false;
         }
@@ -511,37 +603,27 @@ class TemplateService
                 return false;
             }
         }
-        $dangerExt = array('php', 'phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx');
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $entry = $zip->getNameIndex($i);
             $norm = strtolower(str_replace('\\', '/', $entry));
             $base = basename($norm);
             $ext = pathinfo($norm, PATHINFO_EXTENSION);
-            // 唯一 PHP 例外：主题根目录 uninstall.php（TemplateService::uninstall 既有约定文件）；任何子层的 php 仍拒。
-            // N-05（上线前审计）：原例外 substr_count<=1 未校验目录归属，`<其他目录>/uninstall.php`
-            // 可落 template/ 任意子目录（docroot 可执行面）——收紧为仅放行主题根约定文件。
+            // 唯一 PHP 例外：主题根目录 install.php / uninstall.php（TemplateService::install / uninstall 生命周期钩子）；任何子层或根外 php 一律拒绝。
             $dirNorm = strtolower((string)$dir);
-            // 发布前检查修复（B-5）：移除 zip 根层 uninstall.php 例外——根条目解压落 template/uninstall.php
-            // （主题目录之外），install/uninstall 恒只消费 template/<dir>/uninstall.php，根条目永不被合法执行，
-            // 只会扩大 docroot 直执行面（且不经 themeExecHookSafe 闸）。
-            $isThemeUninstallHook = ($norm === $dirNorm . '/uninstall.php');
-            if (!$isThemeUninstallHook && (in_array($ext, $dangerExt, TRUE) || str_starts_with($base, '.ht') || str_starts_with($base, '.user'))) {
+            $isThemeLifecycleHook = ($norm === $dirNorm . '/uninstall.php' || $norm === $dirNorm . '/install.php');
+            if (!$isThemeLifecycleHook && (in_array($ext, self::THEME_DANGER_EXT, TRUE) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|htaccess|user\.ini)(?:\.|$)/i', $base) || str_starts_with($base, '.ht') || str_starts_with($base, '.user'))) {
                 $zip->close();
                 @unlink($savePath);
                 self::templateLogError('ZipArchive error: executable entry blocked: ' . $entry);
                 return false;
             }
-            // 上线前终检修复（N-02，High）：主题钩子是解包期**唯一**放行的 .php，而原实现只看条目名、
-            // **不看内容**——`themeExecHookSafe()` 只在 uninstall() **执行**时才跑，于是"先落盘、后被拒"
-            // 之间留了窗口：任何能驱动 download() 的路径（如修复前的 `{if:…::download(...)}` 静态调用闸绕过）
-            // 都能把 `template/<dir>/uninstall.php`（内容为任意 PHP 代码）写进 docroot。
-            // 现改为**入包即过闸**：内容不合法 ⇒ 整包拒绝、不落盘（与执行期同一把尺子，fail-closed）。
-            if ($isThemeUninstallHook) {
-                $hookCode = (string)$zip->getFromIndex($i);
-                if (!self::themeExecHookSafe($hookCode, $dir)) {
+            // 主题生命周期钩子入包即过 themeExecHookSafe 词法白名单闸，不合法整包拒绝、不落盘（与执行期同一把尺子，fail-closed）。
+            if ($isThemeLifecycleHook) {
+                $hookCode = $zip->getFromIndex($i);
+                if (!is_string($hookCode) || !self::themeExecHookSafe($hookCode, $dir)) {
                     $zip->close();
                     @unlink($savePath);
-                    self::templateLogError('ZipArchive error: theme uninstall hook rejected by content gate: ' . $entry);
+                    self::templateLogError('ZipArchive error: theme lifecycle hook rejected by content gate: ' . $entry);
                     return false;
                 }
             }
@@ -564,21 +646,21 @@ class TemplateService
             // 发布前检查修复（B-1 High）：.html/.htm 条目解压前过与模板编辑器同口径的内容闸。
             // {if:EXPR} 表达式经 view.php process_if 原样拼进编译产物（「保存期校验是唯一防线」），
             // 下载链此前只查结构不查内容——恶意主题包可经模板指令在渲染期任意代码执行。
+            // 主题包仅允许在 <dir>/html/ 下包含 HTML/XML 模板文件，禁止在主题根或静态子目录放置可被同源直访执行脚本的 .html/.htm/.xhtml/.xml
+            if (in_array($ext, array('html', 'htm', 'xhtml', 'xml'), TRUE) && !str_starts_with($norm, $dirNorm . '/html/')) {
+                $zip->close();
+                @unlink($savePath);
+                self::templateLogError('ZipArchive error: html/xml entry outside html/ blocked: ' . $entry);
+                return false;
+            }
             if (in_array($ext, array('html', 'htm'), TRUE)) {
                 $entryCode = $zip->getFromIndex($i);
-                if (is_string($entryCode) && '' !== $entryCode) {
-                    $gateFindings = self::legacyRegexFindings($entryCode);
-                    if (empty($gateFindings)) {
-                        $gateFindings = LexicalSafetyService::scanTemplate($entryCode);
-                    }
-                    if (!empty($gateFindings)) {
-                        $zip->close();
-                        @unlink($savePath);
-                        $gateFirst = $gateFindings[0];
-                        $gateReason = is_array($gateFirst) ? ((string)($gateFirst['kind'] ?? '') . ' ' . (string)($gateFirst['name'] ?? '')) : (string)$gateFirst;
-                        self::templateLogError('ZipArchive error: template content gate rejected entry ' . $entry . ' (' . $gateReason . ')');
-                        return false;
-                    }
+                $gateReason = is_string($entryCode) ? self::templateCodeError($entryCode) : 'unreadable entry';
+                if ('' !== $gateReason) {
+                    $zip->close();
+                    @unlink($savePath);
+                    self::templateLogError('ZipArchive error: template content gate rejected entry ' . $entry . ' (' . $gateReason . ')');
+                    return false;
                 }
             }
         }
@@ -614,7 +696,7 @@ class TemplateService
             self::templateLogError('ZipArchive error: cannot create stage dir');
             return false;
         }
-        $extracted = $zip->extractTo($stageDir);
+        $extracted = \App\Service\System\CloudOpsService::extractZipBounded($zip, $stageDir, 1024 * 1048576);
         $zip->close();
         if (is_file($savePath)) @unlink($savePath);
         if (!$extracted) {
@@ -622,17 +704,12 @@ class TemplateService
             self::templateLogError('ZipArchive error: extractTo failed for ' . $dir);
             return false;
         }
-        // 解压后复检符号链接，防止非 UNIX 属性或特殊归档绕过预检
-        $stageIter = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($stageDir, \FilesystemIterator::SKIP_DOTS),
-            \RecursiveIteratorIterator::SELF_FIRST
-        );
-        foreach ($stageIter as $sf) {
-            if ($sf->isLink()) {
-                rmdir_recusive($stageDir);
-                self::templateLogError('ZipArchive error: symlink found after extract in ' . $dir);
-                return false;
-            }
+        // 上面的闸读的是压缩包，读多少取决于包里自己声明的大小；真正会被执行的是落盘后的字节，以这里为准
+        $stageError = self::extractedThemeError($stageDir, $dir);
+        if ('' !== $stageError) {
+            rmdir_recusive($stageDir);
+            self::templateLogError('ZipArchive error: extracted theme rejected: ' . $stageError);
+            return false;
         }
         if (!is_dir($stageDir . $dir) || !is_file($stageDir . $dir . '/conf.json')) {
             rmdir_recusive($stageDir);
@@ -643,14 +720,15 @@ class TemplateService
         if (is_dir($targetDir)) {
             $backupDir = \APP_PATH . 'runtime/backup/theme_' . $dir . '_' . date('YmdHis') . '_' . bin2hex(random_bytes(4));
             @mkdir(dirname($backupDir), 0755, TRUE);
-            if (!@rename($targetDir, $backupDir)) {
+            function_exists('ensure_dir_deny_htaccess') and ensure_dir_deny_htaccess(dirname($backupDir));
+            if (!xn_move_dir($targetDir, $backupDir)) {
                 rmdir_recusive($stageDir);
                 self::templateLogError('ZipArchive error: failed to backup existing theme ' . $dir);
                 return false;
             }
         }
-        if (!@rename($stageDir . $dir, $targetDir)) {
-            if ('' !== $backupDir) @rename($backupDir, $targetDir);
+        if (!xn_move_dir($stageDir . $dir, $targetDir)) {
+            if ('' !== $backupDir) xn_move_dir($backupDir, $targetDir);
             rmdir_recusive($stageDir);
             self::templateLogError('ZipArchive error: failed to install theme ' . $dir);
             return false;
@@ -659,14 +737,7 @@ class TemplateService
         return TRUE;
     }
 
-    /**
-     * 审查轮 U-1 步骤 3：原模板安全黑名单（高危关键字/函数/主题钩子禁用构造，曾以 hex 存于
-     * core/config/template_guard.json 并做摘要校验）已删除。攻击面改由 LexicalSafetyService 的
-     * 「默认拒绝」token 白名单收口（scanExpression/scanTemplate/scanThemeHook），本文件不再内联
-     * 任何危险函数名清单，从源头消除主机杀毒误隔离与随之而来的 fail-closed/摘要机制需求。
-     */
-
-    /**
+/**
      * 安全审查 H-1（2026-10-24）：前台主题模板可见的 $conf 顶层键（展示类白名单）。
      * 模板里的 $conf 在编译期被改写为脱敏副本（见 core/model/view.php view_tpl_conf()），
      * 只保留下列键；auth_key / db / cache / cloud_api / 路径 / 令牌类一律不可见。
@@ -730,14 +801,7 @@ class TemplateService
         return $out;
     }
 
-    /**
-     * 审计修复：模板指令表达式（{if:}/{elseif:}/{loop:}/{$...}）的**函数调用白名单**。
-     * 黑名单在「回调函数 + 引用函数名作字符串」面前是打地鼠；此白名单覆盖真实模板语料
-     * （仅 defined/function_exists/group_access/count 等）与常用只读函数，凡不在名单内的
-     * 普通函数调用一律 fail-closed 拒绝。成员/静态/构造调用不受本名单约束（另有反射/动态调用闸）。
-     */
-
-    /**
+/**
      * R3-1：主题模板变量根名白名单（统计自本站/商店前台模板 + 路由预置变量）。
      * 不在名单内的根名在编译闸/保存闸一律拒绝（含 $secret_value / $dbConf 等）。
      * @return string[]
@@ -746,9 +810,25 @@ class TemplateService
     {
         static $list = null;
         if ($list !== null) return $list;
-        $list = array('CUrl','ListUrl','Pic','Rand','__PAGING__','__tplconf','__tplnull','_arr','_bull_token','_pg','action','admin_entry','aid','alias','api_json','arrlistall','art','art_jsonld','art_pic_json','artlist','body','c','cate','cate_linkarea','cate_nav','catelist','child','chip_n','chips','cid','cid_count','cloud_version','conf','config','content','cup','danmu_config_json','danmu_list','danmu_send','danmu_token','danmu_token_api','data','ep','errno','errstr','favorite_state','footer','form_action','fsCfg','fsEt','fsIsForum','fsIsHome','fsIsMy','fsIsPost','fsName','fsPostOpen','fsSub','gid','grouplist','h','header','hit_name','hits_url','i','index_page','ip','item','json','k','key','keyword','lang','lfarrlis','like_state','likelist','linklist','list','longip','maccms','method','msg','my','n','name','nav_active','nav_home','nav_pku','nav_route','nnLogged','nncms','num','obj','p','page','page_url','pagesize','pagination','param','passwd_url','path','path_tpl','path_tplstatics','pku_url','play_from','play_json_safe','play_list','play_name','play_urls','player','player_local','referer','req_area','req_lang','req_sort','req_year','request_filename','route','row','runtime','s','safe_token','search_url','seo','sitemap_url','sonlist','st','starttime','sticky_list','stickylist','t','taglist','tags','theme','time','total','type_more','type_parent','type_reset','type_urls','uid','url','user','user_access','user_create','user_favorite','user_foot_script','user_index','user_like','user_login','user_logout','user_passwd','useragent','v','v2','version','vid','video','video_jsonld','videolist','vo','vo2','vod','wait');
+        $list = array('CUrl','ListUrl','Pic','Rand','__PAGING__','__tplconf','__tplnull','_arr','_bull_token','_pg','action','ad','adlist','admin_entry','aid','alias','api_json','arrlistall','art','art_jsonld','art_pic_json','artlist','body','c','cate','cate_linkarea','cate_nav','catelist','child','chip_n','chips','cid','cid_count','cloud_version','conf','config','content','cup','danmu_config_json','danmu_list','danmu_send','danmu_token','danmu_token_api','data','ep','errno','errstr','favorite_state','footer','form_action','fsCfg','fsEt','fsIsForum','fsIsHome','fsIsMy','fsIsPost','fsName','fsPostOpen','fsSub','gid','grouplist','h','header','hit_name','hits_url','i','index_page','ip','item','json','k','key','keyword','lang','lfarrlis','like_state','likelist','linklist','list','longip','maccms','method','msg','my','n','name','nav_active','nav_home','nav_pku','nav_route','nnLogged','nncms','num','obj','p','page','page_url','pagesize','pagination','param','passwd_url','path','path_tpl','path_tplstatics','pku_url','play_from','play_json_safe','play_list','play_name','play_urls','player','player_local','referer','req_area','req_lang','req_sort','req_year','request_filename','route','row','runtime','s','safe_token','search_url','seo','sitemap_url','sonlist','st','starttime','sticky_list','stickylist','t','taglist','tags','theme','time','total','type_more','type_parent','type_reset','type_urls','uid','url','user','user_access','user_create','user_favorite','user_foot_script','user_index','user_like','user_login','user_logout','user_logout_token','user_passwd','useragent','v','v2','version','vid','video','video_jsonld','videolist','vo','vo2','vod','wait');
         return $list;
     }
+    public static function safeBlockCallAllowlist(): array
+    {
+        return array(
+            'block_art_list', 'block_art_list_top', 'block_art_list_rand',
+            'block_art_dwm', 'block_art_dwm_cid',
+            'block_vod_index_new', 'block_vod_list_new', 'block_vod_top',
+            'block_vod_rand', 'block_vod_list_rand', 'block_vod_list',
+            'block_vod_cid', 'block_index_cid', 'block_index_type',
+            'block_list_type', 'block_vod_list_top', 'block_vod_cate',
+            'block_vod_cates', 'block_index_cids', 'block_vod_dwm',
+            'block_vod_dwm_cid', 'block_poster_rand', 'block_sticky_index_video',
+            'block_cate_type', 'block_type_cid', 'block_cate_cids',
+            'block_hot_search', 'block_default_page', 'block_bootstrap_page', 'block_pager_page',
+        );
+    }
+
     public static function safeTemplateCallAllowlist(): array
     {
         return array(
@@ -775,9 +855,9 @@ class TemplateService
             'strval', 'boolval', 'pow', 'sqrt', 'fmod',
             'date', 'time', 'mktime', 'strtotime', 'gmdate', 'checkdate',
             'preg_split', 'preg_quote',
-            // 环境/框架上下文读取（只读，无执行面）
+            // 环境/框架上下文读取（只读，无执行面；已移除 param 防模板越过路由层直读 $_GET/$_POST）
             'defined', 'function_exists', 'class_exists', 'method_exists', 'property_exists',
-            'extension_loaded', 'group_access', 'group_name', 'lang', 'url', 'param',
+            'extension_loaded', 'group_access', 'group_name', 'lang', 'url',
             'array_value', 'arrlist_key_values', 'findcate',
             // 安全审查 H-1（2026-10-24）：移出 user_read / setting_get（任意用户行 / 任意 KV 读取，
             // 可读出密码哈希、令牌类设置）与 _GET/_POST/_REQUEST/_COOKIE/_SESSION/_SERVER/G 读取器
@@ -848,9 +928,13 @@ class TemplateService
 
         // 指令表达式深扫：{if:EXPR}/{loop:EXPR}/{php:}/{vars:} 与 {$...} 内容原样进 PHP。
         // 反引号/${/$_/变量函数只在此语境禁止（HTML/JS 模板字符串的 ` 与 ${} 在指令外属合法形态）。
+        // 与编译器 view.php 保持同口径：指令头不允许跨行，拦截未闭合跨行指令头，阻断 /* 跨行吞并后续指令。
+        if (preg_match('#\{(?:if|elseif|loop|php|vars):(?![^\r\n\}]+\})#i', $code)) {
+            $findings[] = '模板指令头未在单行内闭合，禁止编辑';
+            return $findings;
+        }
         $exprHits = array();
-        // 审计修复：补 elseif（process_if 归并处理 {elseif:EXPR}，此前两层都只扫 if）
-        if (preg_match_all('#\{(?:if|elseif|loop|php|vars):(.*?)\}#is', $code, $mm)) {
+        if (preg_match_all('#\{(?:if|elseif|loop|php|vars):([^\r\n\}]+)\}#i', $code, $mm)) {
             $exprHits = array_merge($exprHits, $mm[1]);
         }
         // 上线前审计修复（I-01）：`{@EXPR}` 被 view.php 的 tpl_allow_expr 分支编译成一条 php echo 语句，

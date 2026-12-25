@@ -172,16 +172,6 @@ function api_import_batch__count($cond = array(), $d = NULL)
 
 
 /**
- * @deprecated 兼容壳：转发 ApiBatchService::rawDelete()。$cond 为空直接返回 FALSE（防全表删除，与 QueryBuilder 无 where 抛异常双保险）。
- * @param array $cond 删除条件 @param object|null $d 连接选择器
- * @return int|false 影响行数；空条件返回 FALSE
- */
-/**
- * @deprecated 兼容壳：转发 ApiBatchService::itemRawCreate()（明细表直插，无 filter_row 剥列——调用方自负责列面兼容）。
- * @param array $arr 明细行数据 @param object|null $d 连接选择器
- * @return int|false 自增 ID（0=执行失败）；空数组返回 FALSE
- */
-/**
  * @deprecated 兼容壳：转发 ApiBatchService::itemRawFind() 明细表列表查询（DbTableRepository::find 语义，$key 默认 '' 即返回顺序索引列表，pagesize 默认 100）。
  * @param array $cond @param array $orderby @param int $page @param int $pagesize @param string $key 非空按列值重建索引 @param array $col 空=SELECT * 留痕 @param object|null $d 连接选择器
  * @return array 行列表；无结果空 array
@@ -195,7 +185,6 @@ function api_import_batch_item__find($cond = array(), $orderby = array('id' => -
 }
 
 
-/** 转发 ApiBatchService::itemRawCount()：明细表按条件计数。@param array $cond @param object|null $d 连接选择器 @return int。@deprecated 兼容壳。 */
 /**
  * @deprecated 兼容壳：转发 ApiBatchService::itemRawDelete()。$cond 为空返回 FALSE（防全表删除）。
  * @param array $cond 删除条件 @param object|null $d 连接选择器
@@ -372,7 +361,6 @@ function api_import_batch_item_matches_filters($item, $filters = array())
 }
 
 
-/** 转发 ApiBatchItemService::findByBatchFiltered()：取批次首页 $pagesize（默认 300）条后内存过滤。注意截断发生在过滤之前，不是全量翻页。@param int $batch_id @param array $filters @param int $pagesize @return array 命中的明细行列表。@deprecated 兼容壳。 */
 /** 转发 ApiBatchItemService::filterResult()：一次最多取 fetch_limit（下限 100）条明细做内存过滤，供导出/分页/统计复用。@param int $batch_id @param array $filters @param int $fetch_limit @return array 命中行列表；无明细空 array。@deprecated 兼容壳。 */
 function api_import_batch_item_filter_result($batch_id, $filters = array(), $fetch_limit = 5000)
 {
@@ -461,7 +449,6 @@ function api_import_batch_source_meta($code)
 }
 
 
-/** 转发 ApiBatchRiskService::score()：取批次风险画像的 score 分量。@param array $batch 批次行 @return int 0-100 风险分。@deprecated 兼容壳。 */
 /** 转发 ApiBatchRiskService::label()：风险分 → 中文等级（>=70 高、>=35 中，否则低）。@param int $score @return string。@deprecated 兼容壳。 */
 function api_import_batch_risk_label($score)
 {
@@ -482,9 +469,6 @@ function api_import_batch_risk_profile($batch)
 }
 
 
-/** 转发 ApiBatchRiskService::drillMeta()：风险下钻入口元数据 {drill_text, drill_params}（key=skip_ratio/update_ratio/rolled_back 三种；batch_id<=0 或未知 key 返回空骨架）。@param int $batch_id @param string $key @param string $rolled_back_text 仅 key=rolled_back 时作为文案。@return array。@deprecated 兼容壳。 */
-/** 转发 ApiBatchRiskService::reasonMeta()：给风险原因数组（{key,points,text}）追加下钻元数据 drill_text/drill_params 后返回新数组。@param array $batch 批次行（取 id） @param array $reason @return array。@deprecated 兼容壳。 */
-/** 转发 ApiBatchRiskService::itemMeta()：给风险贡献项追加展示色 color（按 key 定色）与下钻元数据（rolled_back 文案固定「查看批次详情」）后返回新数组。@param array $batch @param array $item @return array。@deprecated 兼容壳。 */
 /** 转发 ApiBatchRiskService::levelKey()：风险分 → 等级键（>=70 high、>=35 medium，否则 low），与列表 risk_level 筛选值一致。@param int $score @return string。@deprecated 兼容壳。 */
 function api_import_batch_risk_level_key($score)
 {
@@ -540,16 +524,6 @@ function api_import_batch_append_items($batch_id, $rows)
 
     // hook model_api_import_batch_api_import_batch_append_items_end.php
     return \App\Service\Collection\ApiBatchService::appendItems($batch_id, $rows);
-}
-
-
-/** 转发 ApiBatchService::markFinished()：写批次收口状态 status、finish_date=time()（$note 非空才写 note 列）。@param int $batch_id @param int $status 1=完成 @param string $note @return int|false 影响行数；batch_id 为空 FALSE。@deprecated 兼容壳。 */
-function api_import_batch_mark_finished($batch_id, $status = 1, $note = '')
-{
-    // hook model_api_import_batch_api_import_batch_mark_finished_start.php
-
-    // hook model_api_import_batch_api_import_batch_mark_finished_end.php
-    return \App\Service\Collection\ApiBatchService::markFinished($batch_id, $status, $note);
 }
 
 

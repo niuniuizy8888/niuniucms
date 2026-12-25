@@ -26,10 +26,6 @@
                             <?php echo $input['pagesize'];?>
                         </div>
                         <div class="col-md-2">
-                            <label class="form-label">列表显示</label>
-                            <?php echo $input['postlist_pagesize'];?>
-                        </div>
-                        <div class="col-md-2">
                             <label class="form-label">显示多少页</label>
                             <?php echo $input['listsize'];?>
                         </div>
@@ -80,10 +76,12 @@
 
                     <h6 class="fw-semibold mb-3" style="font-size:11px;color:var(--nn-text-muted);text-transform:uppercase;letter-spacing:.08em;">功能与安全开关</h6>
                     <div class="row g-3 mb-4">
+                        <?php if (1 === intval($gid ?? 0)) { ?>
                         <div class="col-md-2">
                             <label class="form-label">开启CDN</label>
                             <?php echo $input['cdn_on'];?>
                         </div>
+                        <?php } ?>
                         <div class="col-md-2">
                             <label class="form-label">API接口</label>
                             <?php echo $input['api_on'];?>
@@ -92,6 +90,7 @@
                             <label class="form-label">搜索开关</label>
                             <?php echo $input['search_on'];?>
                         </div>
+                        <?php if (1 === intval($gid ?? 0)) { ?>
                         <div class="col-md-6">
                             <label class="form-label">后台绑定 IP</label>
                             <?php echo $input['admin_bind_ip'];?>
@@ -102,6 +101,7 @@
                             <?php echo $input['cdn_trusted_ips'];?>
                             <small class="text-muted d-block mt-1">系统已默认内置 Cloudflare 官方 IPv4/IPv6 回源网段与本机反代（<code>127.0.0.1</code> / <code>::1</code>）自动识别；接入其他 CDN 时请开启上方「开启CDN」并在此填写回源 IP 或 CIDR 网段（逗号分隔）。</small>
                         </div>
+                        <?php } ?>
                     </div>
 
                     <h6 class="fw-semibold mb-3" style="font-size:11px;color:var(--nn-text-muted);text-transform:uppercase;letter-spacing:.08em;">网站地图</h6>
@@ -148,10 +148,19 @@
                         </div>
                     </div>
 
+                    <?php if ('' !== $input['agg']): ?>
                     <div class="mb-4">
                         <label class="form-label">统计代码</label>
                         <?php echo $input['agg'];?>
+                        <small class="text-muted d-block mt-1">可直接粘贴统计平台给出的脚本，保存后输出在默认模板每个前台页面的底部。仅超级管理员可以修改。</small>
+                        <?php if ('' !== ($input['agg_legacy'] ?? '')): ?>
+                        <div class="alert alert-warning mt-2 mb-0" role="alert">
+                            <div>升级前保存过下面这段统计代码，现在没有生效。确认是你自己填的内容后，复制到上面的输入框再保存；本页任何一次保存之后，这条提示都不会再出现。</div>
+                            <pre class="mt-2 mb-0" style="white-space:pre-wrap;word-break:break-all;max-height:160px;overflow:auto;"><?php echo $input['agg_legacy'];?></pre>
+                        </div>
+                        <?php endif; ?>
                     </div>
+                    <?php endif; ?>
 
                     <div class="mb-4">
                         <label class="form-label">模板</label>

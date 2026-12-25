@@ -28,14 +28,7 @@ class RelationService
             $tags = $video['area'] . ',' . $video['lang'] . ',' . $video['year'] . ',' . $video['cate_name'];
             // 前台惰性补种标签及回写 vod.tag 均不得触发全站页缓存版本旋转（防读请求导致全站缓存击穿）
             $tag_json = \App\Repository\DbTableRepository::withoutPageCacheBump(static function () use ($vid, $cid, $tags) {
-                $json = \App\Service\Content\TagFlowService::post($vid, $cid, $tags, false);
-                if (xn_strlen($json) >= 120) {
-                    $s = xn_substr($json, -1, NULL);
-                    if ('}' != $s) {
-                        $len = mb_strripos($json, ',', 0, 'UTF-8');
-                        $json = $len ? xn_substr($json, 0, $len) . '}' : '';
-                    }
-                }
+                $json = \App\Service\Content\TagFlowService::fitTagJson(\App\Service\Content\TagFlowService::post($vid, $cid, $tags, false));
                 if (!empty($json)) {
                     VideoService::update($vid, array('tag' => $json));
                 }

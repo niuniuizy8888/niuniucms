@@ -70,8 +70,6 @@ class Request implements \Psr\Http\Message\RequestInterface
 
     /** @return string 请求方法（构造时取 $_SERVER['REQUEST_METHOD'] 并 strtoupper） */
     public function getMethod(): string { return $this->method; }
-    /** @return string 命中的前台路由名（$_REQUEST[0]） */
-    public function getRoute(): string { return (string)$this->route; }
     /** @return string 原始 REQUEST_URI 字符串（精简版差异：非 PSR-7 的 UriInterface 对象） */
     public function getUri(): string { return $this->uri; }
     /** @return array<string, array<int, string>> 全部请求头，键为小写头名、值为列表 */
@@ -145,9 +143,17 @@ class Request implements \Psr\Http\Message\RequestInterface
      */
     public function withHeader(string $name, $value)
     {
+        if (!preg_match('/^[A-Za-z0-9\-]+$/', $name)) {
+            throw new \InvalidArgumentException('Invalid HTTP header name');
+        }
+        $values = array_map(static function ($v) {
+            return str_replace(array("\r", "\n", "\0"), '', (string)$v);
+        }, (array)$value);
         $new = clone $this;
-        $new->headers[strtolower($name)] = (array)$value;
-        header("$name: " . implode(', ', (array)$value));
+        $new->headers[strtolower($name)] = $values;
+        if (!headers_sent()) {
+            header($name . ': ' . implode(', ', $values));
+        }
         return $new;
     }
 

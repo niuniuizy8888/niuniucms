@@ -53,15 +53,17 @@ jform.on('submit', function() {
         jform.reset();
         var jsubmit = jform.find('#submit');
         jsubmit.button('loading');
-        $.xpost(jform.attr('action'), jform.serialize(), function(code, message) {
+        $.xpost(jform.attr('action'), jform.serialize(), function(code, message, res) {
             if (code == 0) {
                 jsubmit.text('已清空');
                 if (window.showToast) window.showToast(message || '全站数据清理完成', 'success');
                 setTimeout(function(){ window.location.reload(); }, 900);
             } else if (xn.is_number(code)) {
+                if (res && res.safe_token) jform.find('[name="safe_token"]').val(res.safe_token);
                 $.alert(message);
                 jsubmit.button('reset');
             } else {
+                if (res && res.safe_token) jform.find('[name="safe_token"]').val(res.safe_token);
                 jform.find('[name="'+code+'"]').fieldAlert(message).focus();
                 jsubmit.button('reset');
             }

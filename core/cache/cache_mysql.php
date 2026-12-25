@@ -62,11 +62,7 @@ class cache_mysql implements CacheInterface
 
     // ==================== CacheInterface ====================
 
-    /**
-     * 读取缓存
-     * @return mixed 找到返回数据，未找到或过期返回 null
-     */
-    /** @return mixed */
+/** @return mixed */
     public function get(string $key)
     {
         $time = time();
@@ -197,7 +193,15 @@ class cache_mysql implements CacheInterface
      */
     public function has(string $key): bool
     {
-        return $this->get($key) !== null;
+        $time = time();
+        $k = $this->prefixed($key);
+        try {
+            $arr = db_find_one($this->table, ['k' => $k], [], ['expiry'], $this->db);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if (!$arr || !is_array($arr)) return false;
+        return empty($arr['expiry']) || $time <= (int)$arr['expiry'];
     }
 
     /**
@@ -243,24 +247,30 @@ class cache_mysql implements CacheInterface
      */
     public function deleteMultiple(array $keys): bool
     {
-        $ok = true;
+        if (empty($keys)) return true;
+        if (!$this->db) return false;
+        $prefixed = array();
         foreach ($keys as $k) {
-            $ok = $this->delete($k) && $ok;
+            $pk = $this->prefixed((string)$k);
+            $prefixed[$pk] = $pk;
+        }
+        $ok = true;
+        foreach (array_chunk(array_values($prefixed), 200) as $chunk) {
+            try {
+                $r = (new QueryBuilder($this->db, $this->db->tablepre . $this->table))
+                    ->whereIn('k', $chunk)
+                    ->delete();
+                if ($r === false) $ok = false;
+            } catch (\Throwable $e) {
+                $this->errno = $e->getCode();
+                $this->errstr = $e->getMessage();
+                $ok = false;
+            }
         }
         return $ok;
     }
 
-    /**
-     * 递增（原子自增）
-     *
-     * P-5（2026-10-10 性能修复）：原实现为读-改-写（2 次往返 + 并发丢更新，限流/计数场景
-     * 计数偏低=防线形同虚设）。现改为单语句 UPDATE 原子自增：
-     *   - v 列为 JSON 编码，但本方法路径写入的均为裸整数（xn_json_encode(int)），CAST 安全；
-     *   - 行不存在时先用 set() 初始化 0（复用 REPLACE 语义与过期字段），再自增；
-     *   - expiry 语义与 set() 保持一致（$ttl=0 永不过期）；step=0 时 MySQL affected=0
-     *     会误判行不存在并初始化——step=0 调用无意义，容忍该退化（值仍正确）。
-     */
-    /** @return int|false */
+/** @return int|false */
     public function increment(string $key, int $step = 1, int $ttl = 0)
     {
         if (!$this->db) return false;
@@ -269,12 +279,22 @@ class cache_mysql implements CacheInterface
         $expiry = $ttl > 0 ? $time + $ttl : 0;
         $tbl = $this->db->tablepre . $this->table;
         $dbType = strtolower((string)($this->db->type ?? 'mysql'));
+        $isMysql = ($dbType === 'mysql' || $dbType === 'pdo_mysql');
+        if (!$isMysql && $dbType === 'proxy' && method_exists($this->db, 'connect')) {
+            try {
+                $pdo = $this->db->connect();
+                $isMysql = ($pdo instanceof \PDO && strtolower((string)$pdo->getAttribute(\PDO::ATTR_DRIVER_NAME)) === 'mysql');
+            } catch (\Throwable $e) {
+                $isMysql = false;
+            }
+        }
         try {
-            if ($dbType === 'mysql' || $dbType === 'pdo_mysql') {
+            if ($isMysql) {
+                // 固定时间窗：仅在旧键已过期或原无过期时间时写入新 expiry，不在活跃窗口内无限续命
                 $sql = "INSERT INTO `{$tbl}` (`k`, `v`, `expiry`) VALUES (?, ?, ?) "
                     . "ON DUPLICATE KEY UPDATE "
                     . "`v` = CAST(CASE WHEN `expiry` > 0 AND `expiry` < ? THEN ? ELSE CAST(`v` AS SIGNED) + ? END AS CHAR), "
-                    . "`expiry` = CASE WHEN `expiry` > 0 AND `expiry` < ? THEN ? WHEN ? > 0 THEN ? ELSE `expiry` END";
+                    . "`expiry` = CASE WHEN `expiry` > 0 AND `expiry` < ? THEN ? WHEN `expiry` = 0 AND ? > 0 THEN ? ELSE `expiry` END";
                 $st = $this->db->prepare_execute($sql, array(
                     $k, (string)$step, $expiry,
                     $time, $step, $step,
@@ -282,10 +302,12 @@ class cache_mysql implements CacheInterface
                 ));
                 if (!$st) return false;
             } else {
-                $sql = 'UPDATE ' . $tbl . ' SET v = CASE WHEN expiry > 0 AND expiry < ? THEN ? ELSE CAST(v AS SIGNED) + ? END, '
-                    . 'expiry = CASE WHEN expiry > 0 AND expiry < ? THEN ? WHEN ? > 0 THEN ? ELSE expiry END WHERE k = ?';
+                $intCast = ($dbType === 'pgsql' || $dbType === 'postgres') ? 'BIGINT' : (($dbType === 'sqlite') ? 'INTEGER' : 'SIGNED');
+                $sql = 'UPDATE ' . $tbl . ' SET v = CASE WHEN expiry > 0 AND expiry < ? THEN ? ELSE CAST(v AS ' . $intCast . ') + ? END, '
+                    . 'expiry = CASE WHEN expiry > 0 AND expiry < ? THEN ? WHEN expiry = 0 AND ? > 0 THEN ? ELSE expiry END WHERE k = ?';
                 $st = $this->db->prepare_execute($sql, array($time, (string)$step, $step, $time, $expiry, $ttl, $expiry, $k));
-                if (!$st || $st->rowCount() < 1) {
+                if (!$st) return false;
+                if ($st->rowCount() < 1) {
                     if (!$this->set($key, $step, $ttl)) return false;
                     return $step;
                 }
@@ -299,10 +321,7 @@ class cache_mysql implements CacheInterface
         return is_numeric($row) ? (int)$row : false;
     }
 
-    /**
-     * 递减
-     */
-    /** @return int|false */
+/** @return int|false */
     public function decrement(string $key, int $step = 1)
     {
         return $this->increment($key, -$step);

@@ -17,7 +17,11 @@ class AttachmentSchema
             'attachment_items' => "id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, job_id BIGINT UNSIGNED NOT NULL, kind VARCHAR(8) NOT NULL, record_id BIGINT UNSIGNED NOT NULL, field VARCHAR(16) NOT NULL, title VARCHAR(255) NOT NULL, source TEXT NOT NULL, source_hash CHAR(64) NOT NULL, asset_id BIGINT UNSIGNED NOT NULL DEFAULT 0, state VARCHAR(16) NOT NULL DEFAULT 'pending', error VARCHAR(500) NOT NULL DEFAULT '', UNIQUE KEY reference_item(job_id,kind,record_id,field,source_hash), KEY job_state(job_id,state,id), KEY asset_id(asset_id)",
         );
         foreach ($definitions as $name => $ddl) {
-            $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $db->qi($db->tablepre . $name) . ' (' . $ddl . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+            $fullName = $db->tablepre . $name;
+            if (function_exists('db_find_table') && db_find_table($fullName)) {
+                continue;
+            }
+            $pdo->exec('CREATE TABLE IF NOT EXISTS ' . $db->qi($fullName) . ' (' . $ddl . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
         }
         $upgrades = [
             'attachments' => ['stored_id'=>"ADD stored_id BIGINT UNSIGNED NOT NULL DEFAULT 0, ADD KEY stored_id(stored_id)"],
@@ -74,8 +78,15 @@ class AttachmentSchema
     }
     public static function sql(string $sql, array $args = []): \PDOStatement
     {
-        $stmt = _SERVER('db')->connect()->prepare($sql);
+        $db = _SERVER('db');
+        foreach ($args as $ak => $av) {
+            if (is_bool($av)) $args[$ak] = $av ? 1 : 0;
+        }
+        $stmt = $db->connect()->prepare($sql);
         $stmt->execute($args);
+        if (!preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql) && method_exists($db, 'notifyWrite')) {
+            $db->notifyWrite();
+        }
         return $stmt;
     }
     public static function lock(string $name, callable $work)

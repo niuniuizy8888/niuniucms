@@ -263,8 +263,8 @@ setTimeout(() => {
 
 let slideLeft = document.querySelector(".slide-left");
 let slideRight = document.querySelector(".slide-right");
-slideLeft.addEventListener("click", e => slideClick(), true)
-slideRight.addEventListener("click", e => slideClick(), true)
+if (slideLeft) slideLeft.addEventListener("click", e => slideClick(), true)
+if (slideRight) slideRight.addEventListener("click", e => slideClick(), true)
 
 // used to remove is-expanded class and remove class on clicking arrow buttons
 function slideClick() {
@@ -766,22 +766,25 @@ function HorizontalHovermenu() {
         menuClick();
     }
 } 
-document.querySelector('.main-content').addEventListener('click', () => {
-    if (document.querySelector('body').classList.contains('horizontal')) {
-        let li = document.querySelectorAll('.side-menu li')
-        li.forEach((e, i) => {
-            e.classList.remove('is-expanded')
-        })
-        var animationSpeed = 300;
-        // first level
-        var parent = $("[data-bs-toggle='sub-slide']").parents('ul');
-        var ul = parent.find('ul:visible').slideUp(animationSpeed);
-        ul.removeClass('open');
-        var parent1 = $("[data-bs-toggle='sub-slide2']").parents('ul');
-        var ul1 = parent1.find('ul:visible').slideUp(animationSpeed);
-        ul1.removeClass('open');
-    }
-}, true)
+let mainContentEl = document.querySelector('.main-content');
+if (mainContentEl) {
+    mainContentEl.addEventListener('click', () => {
+        if (document.querySelector('body').classList.contains('horizontal')) {
+            let li = document.querySelectorAll('.side-menu li')
+            li.forEach((e, i) => {
+                e.classList.remove('is-expanded')
+            })
+            var animationSpeed = 300;
+            // first level
+            var parent = $("[data-bs-toggle='sub-slide']").parents('ul');
+            var ul = parent.find('ul:visible').slideUp(animationSpeed);
+            ul.removeClass('open');
+            var parent1 = $("[data-bs-toggle='sub-slide2']").parents('ul');
+            var ul1 = parent1.find('ul:visible').slideUp(animationSpeed);
+            ul1.removeClass('open');
+        }
+    }, true);
+}
 /* ========================================================================
  * Bootstrap: sidebar.js v0.1
  * ========================================================================
@@ -1248,8 +1251,9 @@ $('.off-canvas').on('click', function () {
     $('body').addClass('pe-0');
 });
 // FOOTER
-if (!document.querySelector('.login-img')) {
-    document.getElementById("year").innerHTML = new Date().getFullYear();
+var footerYear = document.getElementById('year'); // 会员中心页脚没有年份元素
+if (footerYear) {
+    footerYear.textContent = new Date().getFullYear();
 }
 
 

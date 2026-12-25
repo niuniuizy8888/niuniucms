@@ -46,11 +46,6 @@ function runtime_init()
     return $runtime;
 }
 /**
- * 读统计快照某键：取 global $runtime（由引导层 runtime_init() 返回值注入），非缓存直读。
- * @param string $k 键名
- * @return mixed 键不存在返回 NULL（array_value 缺省）
- */
-/**
  * 写统计快照键（只改 global $runtime 进程内数组，请求尾由 register_shutdown_function 挂的 runtime_save() 落缓存）。
  * 键名以 '+'/'-' 结尾 = 相对增减（在现值上加减，缺现值按 0 起算），落库时去符号存净键——与 config_runtime 的 +/- 后缀同口径。
  * @param string $k 键名（可带 +/- 后缀）
@@ -93,9 +88,4 @@ function runtime_save()
     function_exists('chdir') and chdir(APP_PATH);
     cache_set('runtime', $runtime + array('_expires_at' => $state['expires']), $remaining);
 }
-/**
- * 作废统计快照：直接删缓存键 'runtime'（内容批量增删/维护脚本后调用，下次 runtime_init() 全量重算）。
- * 注意不影响 global $runtime——本请求内 runtime_get 仍读到旧值。
- * @return void
- */
 register_shutdown_function('runtime_save');

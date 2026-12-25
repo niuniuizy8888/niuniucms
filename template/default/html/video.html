@@ -24,7 +24,7 @@
                                 <div class="">
                             <div id="videoInfo" class="space-y-4 style_vodMetaContainer__TFb8U">
                                 <div class="flex flex-row space-x-4">
-                                    <div class="relative hidden lg:flex rounded-xl">
+                                    <div class="relative hidden lg:flex rounded-xl nn-detail-poster">
                                     <img width="230" height="300" class="rounded-xl" loading="lazy" src="{h:$video.pic}" alt="{h:$video.name}" style="max-width: 100%; height: auto;"></div>
                                     <div class="flex flex-col lg:w-2/3 allow-select">
                                         <div class="flex flex-row"><h1 class="text-lg pr-5 line-clamp-2">{h:$video.name}</h1>
@@ -34,17 +34,21 @@
                                         </div>
                                         <div class="text-sm pt-1 text-ellipsis overflow-hidden">主演: {h:$video.actor} </div>
                                         <div class="section-title text-[var(--color-primary)] text-md pt-3 py-2">简介</div>
-                                        <div class="text-sm text-ellipsis overflow-hidden">
+                                        <div class="text-sm text-ellipsis overflow-hidden nn-intro">
                                             {$video.content}
                                         </div>
                                     </div>
                                 </div>
 
 
+                                {if:empty($video['play_data'])}
+                                <div class="text-sm text-[var(--text-secondary)] py-4">暂无播放地址</div>
+                                {/if}
                                 {loop:$video[play_data] $p}
+                                {if:!empty($p['info'])}
                                 <div class="w-full flex flex-row"> 
-                                    <div id="videoSourceTrack" class="flex flex-1 items-center gap-2 overflow-x-scroll hide-scrollbar overscroll-none"> 
-                                        <a href="{$p.url}" id="vodSource-{$p.n}" class="hover-effect cursor-pointer style_radioOptionCard__ON4rV style_selectedOptionCard__gDNFU">
+                                    <div class="flex flex-1 items-center gap-2 overflow-x-scroll hide-scrollbar overscroll-none"> 
+                                        <a href="{$p.url}" class="hover-effect cursor-pointer style_radioOptionCard__ON4rV style_selectedOptionCard__gDNFU">
                                             <div class="flex flex-row gap-1 items-center">
                                                 <div class="w-6 h-6 flex justify-center items-center">
                                                 <img alt="" width="21" height="20" loading="lazy" src="{$path_tpl}images/playsource.svg" style="padding-right: 2px;"></div><span class="whitespace-nowrap text-sm">{$p.name}</span>
@@ -54,7 +58,7 @@
                                 </div>
                                 <div class="flex flex-col space-y-1 nn-ep-wrap">
                                      
-                                    <div id="mobileModalVideoWrap" class="flex flex-wrap no-scrollbar" style="overflow-y: auto; -webkit-overflow-scrolling: touch; max-height: 300px;">
+                                    <div class="flex flex-wrap no-scrollbar" style="overflow-y: auto; -webkit-overflow-scrolling: touch; max-height: 300px;">
                                         {loop:$p[info] $i}
                                         <div class="py-1 mobileVideoItem" style="margin-right: 0.4rem; height: fit-content; min-width: 4.5rem; max-width: 11rem;">
                                             <div class="style_radioOptionCard__ON4rV style_unselectedOptionCard__xcEwl" style="justify-content: center;">
@@ -66,6 +70,7 @@
                                         {/loop}
                                     </div>
                                 </div>
+                                {/if}
                                 {/loop} 
                             </div>
                              
@@ -77,6 +82,7 @@
                              
                             
                         
+                        <div class="nn-ads-col">{inc:public/ad.html}</div>
                         <div class="flex justify-center">
                             <div class="lg:w-[100%] w-[90%]">
                                 <div class="mt-8 mb-3"><span class="section-title text-xl font-semibold text-[var(--text-primary)]">相关推荐</span></div>

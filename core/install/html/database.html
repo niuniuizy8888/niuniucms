@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>牛牛CMS - 安装配置</title>
-    <link href="../static/css/bootstrap.min.css" rel="stylesheet">
-    <link href="../static/css/install.css" rel="stylesheet">
+    <link href="./static/css/bootstrap.min.css" rel="stylesheet">
+    <link href="./static/css/install.css" rel="stylesheet">
   </head>
   <body>
     <div class="container py-4">
@@ -13,7 +13,7 @@
         <div class="col-lg-10 col-xl-8">
           <div class="install-card">
             <div class="install-card-head">
-              <a class="install-logo" target="_blank" href="../"><img src="../static/logo.png" alt="牛牛CMS"></a>
+              <a class="install-logo" target="_blank" href="./"><img src="./static/logo.png" alt="牛牛CMS"></a>
               <h2><?php echo lang('step_2_title');?></h2>
             </div>
             <div class="install-steps">
@@ -25,6 +25,23 @@
             </div>
             <div class="install-card-body">
               <form action="<?php echo $install_entry; ?>?action=database" method="post" id="form" class="install-form">
+                <input type="hidden" name="install_csrf" value="<?php echo htmlspecialchars((string)($install_csrf ?? ''), ENT_QUOTES, 'UTF-8'); ?>">
+                <?php if (!empty($install_token_required)) { ?>
+                <fieldset class="mb-3">
+                  <legend>安全验证（一次性安装令牌）</legend>
+                  <div class="alert alert-warning py-2 px-3 small mb-2">
+                    <?php if (!empty($install_token_from_env)) { ?>
+                    当前环境已启用 <code>NNCMS_INSTALL_TOKEN</code> 安装凭据校验，请输入环境变量中设置的安装令牌。
+                    <?php } else { ?>
+                    检测到公网访问安装向导，为防止未安装窗口期被他人抢先安装，请登录服务器面板打开 <code>runtime/install_token.php</code> 复制第 2 行的 32 位一次性安装令牌填入下方（安装成功后自动删除）。
+                    <?php } ?>
+                  </div>
+                  <div class="mb-2">
+                    <label class="form-label">一次性安装令牌</label>
+                    <input type="text" name="install_token" class="form-control" value="" autocomplete="off" required placeholder="从 runtime/install_token.php 第 2 行复制 32 位令牌">
+                  </div>
+                </fieldset>
+                <?php } ?>
                 <fieldset>
                   <legend><?php echo lang('step_2_title');?></legend>
 
@@ -114,6 +131,6 @@
         </div>
       </div>
     </div>
-    <script src="../static/js/bootstrap.bundle.min.js"></script>
+    <script src="./static/js/bootstrap.bundle.min.js"></script>
   </body>
 </html>

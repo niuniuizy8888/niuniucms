@@ -2,7 +2,7 @@
 /**
  * 通用 PDO 数据库驱动 — 支持 MySQL / PostgreSQL / SQLite
  * 单驱动同时承载两种拓扑：直连（db.type=pdo_mysql）与经 ProxyDriver + ConnectionPool 的
- * 读写分离（db.type=proxy，见 .skills/读写分离使用说明.md）；本类是共用的执行层。
+ * 读写分离（db.type=proxy）；本类是共用的执行层。
  * 既定纪律：ATTR_EMULATE_PREPARES=false（真·服务端预编译）、严格 sql_mode 不旁路（1406 属特性）。
  */
 class PdoDriver
@@ -335,11 +335,6 @@ class PdoDriver
         @file_put_contents($path, $line, FILE_APPEND | LOCK_EX);
     }
 
-    /**
-     * 清空进程内影子路由日志数组（self::$shadowLog，测试/验证用；上限 100 条的内存缓冲）。
-     * 只清内存视图，已落盘的 rw_shadow.log 不受影响。
-     * @return void
-     */
     /** 写操作成功后标记粘滞窗口（读你的写）：请求内走实例属性，跨请求走短 TTL cookie */
     private function markWrite(): void
     {
@@ -347,6 +342,28 @@ class PdoDriver
             $this->stickyUntil = time() + $this->rwStickySeconds;
             $this->sendStickyCookie();
         }
+    }
+
+    /** 供直接复用底层 PDO 执行写语句的调用方同步触发读写分离粘滞窗口 */
+    public function notifyWrite(): void
+    {
+        $this->markWrite();
+    }
+
+    protected function isDisconnectException(PDOException $e): bool
+    {
+        $drvCode = (int)($e->errorInfo[1] ?? 0);
+        if ($drvCode === 2006 || $drvCode === 2013) return true;
+        $sqlState = (string)$e->getCode();
+        if (in_array($sqlState, array('08S01', '08006', '57P01'), true)) return true;
+        return (bool)preg_match('/server has gone away|Lost connection to MySQL server|Connection reset by peer|SSL connection has been closed unexpectedly/i', $e->getMessage());
+    }
+
+    protected function dropDeadLink(PDO $dead): void
+    {
+        if ($this->wlink === $dead) $this->wlink = null;
+        if ($this->rlink === $dead) $this->rlink = null;
+        if ($this->link === $dead) $this->link = null;
     }
 
     /** 读侧：跨请求粘滞 cookie 是否有效（粘滞总开关 rw_sticky_seconds=0 时不生效） */
@@ -400,13 +417,26 @@ class PdoDriver
         $link = $this->getWriteLink();
         if (!$link) return false;
         if ($this->txDepth === 0) {
+            $this->txRollbackPending = false;
             try {
                 $link->beginTransaction();
             } catch (PDOException $e) {
+                if ($this->isDisconnectException($e)) {
+                    $this->dropDeadLink($link);
+                    $link = $this->getWriteLink();
+                    if ($link) {
+                        try {
+                            $link->beginTransaction();
+                            $this->txDepth++;
+                            return true;
+                        } catch (PDOException $e2) {
+                            $e = $e2;
+                        }
+                    }
+                }
                 $this->error($e->getCode(), $e->getMessage());
                 return false;
             }
-            $this->txRollbackPending = false;
         }
         $this->txDepth++;
         return true;
@@ -490,15 +520,23 @@ class PdoDriver
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
-        try {
-            $stmt = $link->query($sql);
-            $r = $stmt->fetch();
-            return $r === false ? null : $r;
-        } catch (PDOException $e) {
-            $this->error($e->getCode(), $e->getMessage());
-            if ($this->strictTxException) throw $e;
-            return false;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $stmt = $link->query($sql);
+                $r = $stmt->fetch();
+                return $r === false ? null : $r;
+            } catch (PDOException $e) {
+                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
+                    $this->dropDeadLink($link);
+                    $link = $this->routeLink($sql);
+                    if ($link) continue;
+                }
+                $this->error($e->getCode(), $e->getMessage());
+                if ($this->strictTxException) throw $e;
+                return false;
+            }
         }
+        return false;
     }
 
     /**
@@ -509,22 +547,30 @@ class PdoDriver
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
-        try {
-            $stmt = $link->query($sql);
-            $rows = $stmt->fetchAll();
-            if ($key && $rows) {
-                $arr = [];
-                foreach ($rows as $r) {
-                    $arr[$r[$key]] = $r;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $stmt = $link->query($sql);
+                $rows = $stmt->fetchAll();
+                if ($key && $rows) {
+                    $arr = [];
+                    foreach ($rows as $r) {
+                        $arr[$r[$key]] = $r;
+                    }
+                    return $arr;
                 }
-                return $arr;
+                return $rows;
+            } catch (PDOException $e) {
+                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
+                    $this->dropDeadLink($link);
+                    $link = $this->routeLink($sql);
+                    if ($link) continue;
+                }
+                $this->error($e->getCode(), $e->getMessage());
+                if ($this->strictTxException) throw $e;
+                return false;
             }
-            return $rows;
-        } catch (PDOException $e) {
-            $this->error($e->getCode(), $e->getMessage());
-            if ($this->strictTxException) throw $e;
-            return false;
         }
+        return false;
     }
 
     /**
@@ -534,44 +580,63 @@ class PdoDriver
     {
         $link = $this->routeLink($sql);
         if (!$link) return false;
-        try {
-            $this->logSql($sql);
-            $isSelect = (bool)preg_match('/^\s*\(?\s*SELECT\b/i', $sql);
-            $isInsert = preg_match('#^\s*(INSERT|REPLACE)#i', $sql);
-            $n = $link->exec($sql);
-            if ($n === false) return false;
-            if (!$isSelect) $this->markWrite();
-            if ($isInsert) {
-                try { return (int)$link->lastInsertId(); } catch (\Throwable $e) { return 0; }
+        $this->logSql($sql);
+        $isReadOnly = (bool)preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql);
+        $isInsert = (bool)preg_match('#^\s*(INSERT|REPLACE)#i', $sql);
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $n = $link->exec($sql);
+                if ($n === false) return false;
+                if (!$isReadOnly) $this->markWrite();
+                if ($isInsert) {
+                    try { return (int)$link->lastInsertId(); } catch (\Throwable $e) { return 0; }
+                }
+                return $n;
+            } catch (PDOException $e) {
+                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
+                    $this->dropDeadLink($link);
+                    $link = $this->routeLink($sql);
+                    if ($link) continue;
+                }
+                $this->error($e->getCode(), $e->getMessage());
+                if ($this->strictTxException) throw $e;
+                return false;
             }
-            return $n;
-        } catch (PDOException $e) {
-            $this->error($e->getCode(), $e->getMessage());
-            if ($this->strictTxException) throw $e;
-            return false;
         }
+        return false;
     }
 
-    /**
-     * 预编译执行
-     */
     /** @return PDOStatement|false */
     public function prepare_execute(string $sql, array $params = [])
     {
+        foreach ($params as $pk => $pv) {
+            if (is_bool($pv)) {
+                $params[$pk] = $pv ? 1 : 0;
+            }
+        }
         $link = $this->routeLink($sql);
         if (!$link) return false;
-        try {
-            $this->logSql($sql);
-            $stmt = $link->prepare($sql);
-            $stmt->execute($params);
-            // 写后粘滞：非 SELECT 成功执行即开启写后窗口（读你的写）
-            if (!preg_match('/^\s*\(?\s*SELECT\b/i', $sql)) $this->markWrite();
-            return $stmt;
-        } catch (PDOException $e) {
-            $this->error($e->getCode(), $e->getMessage());
-            if ($this->strictTxException) throw $e;
-            return false;
+        $this->logSql($sql);
+        $isReadOnly = (bool)preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql);
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $stmt = $link->prepare($sql);
+                $stmt->execute($params);
+                // 写后粘滞：非只读语句成功执行即开启写后窗口（读你的写）
+                if (!$isReadOnly) $this->markWrite();
+                return $stmt;
+            } catch (PDOException $e) {
+                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
+                    $this->dropDeadLink($link);
+                    $link = $this->routeLink($sql);
+                    if ($link) continue;
+                }
+                $this->error($e->getCode(), $e->getMessage());
+                if ($this->strictTxException) throw $e;
+                return false;
+            }
         }
+        return false;
     }
 
     /**
@@ -580,7 +645,7 @@ class PdoDriver
      */
     public function quote(string $val)
     {
-        $link = $this->getWriteLink();
+        $link = $this->wlink ?: $this->rlink ?: $this->getWriteLink() ?: $this->getReadLink();
         if (!$link) return false;
         return $link->quote($val);
     }
@@ -613,7 +678,7 @@ class PdoDriver
     public function find($table, $cond = [], $orderby = [], $page = 1, $pagesize = 10, $key = '', $col = [])
     {
         $page = max(1, $page);
-        $condadd = db_cond_to_sqladd($cond);
+        $condadd = db_cond_to_sqladd($cond, $this);
         $orderadd = db_orderby_to_sqladd($orderby);
         $offset = ($page - 1) * $pagesize;
         $cols = $this->selectColsSql($col);
@@ -632,7 +697,7 @@ class PdoDriver
      */
     public function find_one($table, $cond = [], $orderby = [], $col = [])
     {
-        $condadd = db_cond_to_sqladd($cond);
+        $condadd = db_cond_to_sqladd($cond, $this);
         $orderadd = db_orderby_to_sqladd($orderby);
         $cols = $this->selectColsSql($col);
         $sql = "SELECT $cols FROM {$this->tablepre}$table $condadd $orderadd LIMIT 1";
@@ -660,9 +725,9 @@ class PdoDriver
         $parts = array();
         foreach ($col as $c) {
             if (!is_string($c) || '' === $c) continue;
-            if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $c)) {
+            if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $c)) {
                 $parts[] = $this->qi($c);
-            } elseif (preg_match('#^([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)$#', $c, $m)) {
+            } elseif (preg_match('#^([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)$#D', $c, $m)) {
                 $parts[] = $this->qi($m[1]) . '.' . $this->qi($m[2]);
             } elseif ('*' === $c) {
                 $parts[] = '*';
@@ -697,7 +762,7 @@ class PdoDriver
      */
     public function count($table, $cond = [])
     {
-        $condadd = db_cond_to_sqladd($cond);
+        $condadd = db_cond_to_sqladd($cond, $this);
         $r = $this->sql_find_one("SELECT COUNT(*) AS n FROM {$table} $condadd");
         return $r ? (int)$r['n'] : 0;
     }

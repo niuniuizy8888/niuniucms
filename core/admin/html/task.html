@@ -25,7 +25,7 @@
                     <?php foreach ($cronLinks as $row) { ?>
                         <tr>
                             <td><?php echo htmlspecialchars($row['name'], ENT_QUOTES, 'UTF-8'); ?></td>
-                            <td><button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#scheduleModal" data-source="<?php echo xn_h($row['code']); ?>" data-name="<?php echo xn_h($row['name']); ?>" <?php echo !$row['ready']?'disabled':''; ?>>配置 / 复制命令</button><?php if(!$row['ready']) { ?><span class="small text-muted"> 请先绑定分类</span><?php } ?></td>
+                            <td><?php if (1 === intval($gid ?? 0)) { ?><button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#scheduleModal" data-source="<?php echo xn_h($row['code']); ?>" data-name="<?php echo xn_h($row['name']); ?>" <?php echo !$row['ready']?'disabled':''; ?>>配置 / 复制命令</button><?php } else { ?><span class="small text-muted">定时命令仅超级管理员可见</span><?php } ?><?php if(!$row['ready']) { ?><span class="small text-muted"> 请先绑定分类</span><?php } ?></td>
                         </tr>
                     <?php } ?>
                     </tbody>
@@ -69,7 +69,7 @@
                 <div class="alert alert-info">新版 curl 命令会自动开始采集。同一来源有未完成任务时会继续原任务，完成后再次执行会创建新记录。</div>
                 <?php if (!empty($queueError)) { ?><div class="alert alert-danger"><?php echo xn_h($queueError); ?></div><?php } ?>
                 <?php if (($queueWaitMinutes ?? 0) >= 5) { ?><div class="alert alert-warning">最早的采集任务已等待 <?php echo (int)$queueWaitMinutes; ?> 分钟。请重新复制定时采集命令替换宝塔中的旧命令，并检查执行日志；也可点击「继续采集」。</div><?php } ?>
-                <div class="d-flex gap-3 mb-3 small">
+                <div class="d-flex flex-wrap gap-2 mb-3 small">
                     <span class="badge bg-warning text-dark">等待采集 <?php echo intval($queueStats['pending'] ?? 0); ?></span>
                     <span class="badge bg-info">正在采集 <?php echo intval($queueStats['running'] ?? 0); ?></span>
                     <span class="badge bg-success">已完成 <?php echo intval($queueStats['finished'] ?? 0); ?></span>
@@ -86,7 +86,7 @@
                         <?php foreach ($queueList as $q) { ?>
                             <tr>
                                 <td><?php echo intval($q['id'] ?? 0); ?></td>
-                                <td><?php echo xn_h($q['source_name'] ?: ($q['type'] ?? '')); ?><div class="small text-muted">最近 <?php echo (int)$q['hours']; ?> 小时</div><div class="small text-muted"><?php echo xn_h($q['progress_text'] ?? ''); ?></div></td>
+                                <td><?php echo xn_h($q['source_name'] ?: ($q['type'] ?? '')); ?><?php if (!empty($q['hours'])) { ?><div class="small text-muted">最近 <?php echo (int)$q['hours']; ?> 小时</div><?php } elseif ('attachment_sync' === ($q['type'] ?? '')) { ?><div class="small text-muted">图片附件处理</div><?php } ?><div class="small text-muted"><?php echo xn_h($q['progress_text'] ?? ''); ?></div><?php if (!empty($q['skip_text'])) { ?><div class="small text-danger"><?php echo xn_h($q['skip_text']); ?></div><?php } ?></td>
                                 <td>
                                     <?php
                                     $qs = intval($q['status'] ?? 0);

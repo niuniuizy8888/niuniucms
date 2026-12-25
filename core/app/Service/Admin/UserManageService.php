@@ -28,11 +28,11 @@ class UserManageService
         $srchtype = array_key_exists('srchtype', $cond) ? $cond['srchtype'] : $srchtype;
         unset($cond['srchtype']);
 
-        $keyword !== '' and $extra['keyword'] = urlencode($keyword);
+        $keyword !== '' and $extra['keyword'] = $keyword;
         $srchtype !== '' and $extra['srchtype'] = $srchtype;
 
-        $n = user_count($cond);
-        $userlist = user_find($cond, array('uid' => -1), $page, $pagesize);
+        $n = \App\Repository\RepositoryFactory::user()->count($cond);
+        $userlist = \App\Service\Account\UserService::find($cond, array('uid' => -1), $page, $pagesize);
         if (empty($userlist)) $userlist = array();
 
         return array(
@@ -81,12 +81,12 @@ class UserManageService
     public static function create(int $uid, int $gid, int $longip, int $time): int
     {
         self::verifyToken($uid, 'admin_create_user');
-        FALSE === group_access($gid, 'managecreateuser') and message(1, lang('user_group_insufficient_privilege'));
+        FALSE === \App\Service\Account\GroupService::access($gid, 'managecreateuser') and message(1, lang('user_group_insufficient_privilege'));
 
         $payload = self::userPayload(TRUE, $gid);
         $payload['create_ip'] = $longip;
         $payload['create_date'] = $time;
-        $userId = user_create($payload);
+        $userId = \App\Service\Account\UserService::create($payload);
         FALSE === $userId and message(-1, lang('create_failed'));
 
         admin_audit_log('user_create', array('username' => $payload['username'], 'email' => $payload['email'], 'gid' => $payload['gid']));
@@ -103,7 +103,7 @@ class UserManageService
      */
     public static function updatePage(int $targetUid, array $grouplist, int $uid): array
     {
-        $user = user_read($targetUid);
+        $user = \App\Service\Account\UserService::read($targetUid);
         empty($user) and message('username', lang('uid_not_exists'));
 
         return array(
@@ -129,9 +129,9 @@ class UserManageService
     public static function update(int $targetUid, int $uid, int $gid): array
     {
         self::verifyToken($uid, 'admin_update_user');
-        FALSE === group_access($gid, 'manageupdateuser') and message(1, lang('user_group_insufficient_privilege'));
+        FALSE === \App\Service\Account\GroupService::access($gid, 'manageupdateuser') and message(1, lang('user_group_insufficient_privilege'));
 
-        $old = user_read($targetUid);
+        $old = \App\Service\Account\UserService::read($targetUid);
         empty($old) and message('username', lang('uid_not_exists'));
         // 先检查目标当前权限，不能通过提交一个低权限组来重置高权限账号。
         if (!self::canManageGroup($gid, intval($old['gid']))) {
@@ -139,8 +139,12 @@ class UserManageService
         }
 
         $payload = self::userPayload(FALSE, $gid, $targetUid);
+        if (1 === intval($old['gid']) && 1 !== intval($payload['gid'])
+            && \App\Repository\RepositoryFactory::user()->count(array('gid' => 1)) <= 1) {
+            throw new \DomainException('这是唯一的超级管理员，不能调整到其他用户组；请先把另一个账号设为超级管理员');
+        }
         $update = array_diff_value($payload, $old);
-        !empty($update) && FALSE === user_update($targetUid, $update) and message(-1, lang('update_failed'));
+        !empty($update) && FALSE === \App\Service\Account\UserService::update($targetUid, $update) and message(-1, lang('update_failed'));
 
         admin_audit_log('user_update', array('uid' => $targetUid, 'fields' => array_keys($update)));
         return $update;
@@ -157,16 +161,16 @@ class UserManageService
      */
     public static function delete(int $targetUid, int $uid, int $gid): int
     {
-        FALSE === group_access($gid, 'managedeleteuser') and message(1, lang('user_group_insufficient_privilege'));
+        FALSE === \App\Service\Account\GroupService::access($gid, 'managedeleteuser') and message(1, lang('user_group_insufficient_privilege'));
         self::verifyToken($uid, 'admin_user_delete');
 
-        $user = user_read($targetUid);
+        $user = \App\Service\Account\UserService::read($targetUid);
         empty($user) and message(-1, lang('user_not_exists'));
         (1 == intval($user['gid'])) and message(-1, lang('user_admin_cant_be_deleted'));
         if (!self::canManageGroup($gid, intval($user['gid']))) {
             message(1, lang('user_group_insufficient_privilege'));
         }
-        FALSE === user_delete($targetUid) and message(-1, lang('delete_failed'));
+        FALSE === \App\Service\Account\UserService::delete($targetUid) and message(-1, lang('delete_failed'));
 
         admin_audit_log('user_delete', array('uid' => $targetUid));
         return $targetUid;
@@ -179,16 +183,22 @@ class UserManageService
      * @param int $uid 当前管理员 uid
      * @return array header/grouplist/system_group/maxgid/safe_token('admin_save_groups' 场景)
      */
-    public static function groupListPage(array $grouplist, array $systemGroup, int $uid): array
+    public static function groupListPage(array $grouplist, array $systemGroup, int $uid, int $gid = 1): array
     {
+        if (1 !== $gid && FALSE === \App\Service\Account\GroupService::access($gid, 'managegroup') && FALSE === \App\Service\Account\GroupService::access($gid, 'manageupdategroup')) {
+            message(1, lang('user_group_insufficient_privilege'));
+        }
+        $visibleGroups = (1 === $gid)
+            ? $grouplist
+            : (isset($grouplist[$gid]) ? array($gid => $grouplist[$gid]) : array());
         return array(
             'header' => array(
                 'title' => lang('group_admin'),
                 'mobile_title' => lang('group_admin'),
             ),
-            'grouplist' => $grouplist,
+            'grouplist' => $visibleGroups,
             'system_group' => $systemGroup,
-            'maxgid' => group_maxid(),
+            'maxgid' => \App\Service\Account\GroupService::maxId(),
             // 场景绑定：仅供分组批量保存表单使用
             'safe_token' => bull_token_set($uid, 'admin_save_groups'),
         );
@@ -207,41 +217,72 @@ class UserManageService
      * @param array $systemGroup 保护组 gid 列表
      * @param int $uid 操作者 uid
      * @param int $gid 操作者组（越权判定）
-     * @return void 失败路径经 message() 终止请求；返回即表示已落库
+     * @return bool FALSE=写库失败；权限与参数错误经 message() 终止请求
+     * @throws \DomainException 要删除的组仍有会员，消息可直接展示
      */
-    public static function saveGroups(array $grouplist, array $systemGroup, int $uid, int $gid): void
+    public static function saveGroups(array $grouplist, array $systemGroup, int $uid, int $gid): bool
     {
         self::verifyToken($uid, 'admin_save_groups');
-        FALSE === group_access($gid, 'managegroup') and message(1, lang('user_group_insufficient_privilege'));
         // 批量增删改全量用户组仅限超级管理员（gid===1）；子管理员仅可通过单组编辑页修改本组
-        1 !== intval($gid) and message(1, lang('user_group_insufficient_privilege'));
+        if (1 !== intval($gid) || FALSE === \App\Service\Account\GroupService::access($gid, 'managegroup')) {
+            message(1, lang('user_group_insufficient_privilege'));
+        }
 
         $rows = self::groupBatchPayload($grouplist);
         if (empty($rows)) {
             message(1, lang('parameter_error'));
         }
         $deletearr = array_diff_key($grouplist, $rows);
+        // 先于任何写入核对：删掉仍有会员的组后，这些会员在前台看不到任何内容
+        $deleteGids = array_values(array_diff(array_map('intval', array_keys($deletearr)), array_map('intval', $systemGroup)));
+        if ($deleteGids) {
+            $members = \App\Repository\RepositoryFactory::user()->builder()->select(array('gid', 'COUNT(*) AS n'))->whereIn('gid', $deleteGids)->groupBy('gid')->get();
+            if (FALSE === $members) return FALSE;
+            $inUse = array();
+            foreach ((array)$members as $m) {
+                $inUse[] = '「' . ($grouplist[$m['gid']]['name'] ?? $m['gid']) . '」' . intval($m['n']) . ' 人';
+            }
+            if ($inUse) throw new \DomainException('以下用户组还有会员，请先把会员调整到其他用户组再删除：' . implode('、', $inUse));
+        }
         foreach ($rows as $row) {
             $perm = array();
+            $cbKey = $row['row_id'] ?? $row['gid'];
             foreach (self::GROUP_PERM_KEYS as $p) {
                 $vals = param($p, array());
-                $perm[$p] = (is_array($vals) && !empty($vals[$row['gid']])) ? 1 : 0; // 组权限复选框读写
+                $perm[$p] = (is_array($vals) && (!empty($vals[$cbKey]) || !empty($vals[$row['gid']]))) ? 1 : 0; // 组权限复选框读写（兼容新增行改 GID 后按原 row_id 提交）
             }
             $perm = self::clampPermsToOperator($perm, $gid);
-            $row['name'] = filter_all_html($row['name']); // 组名入库净化（防后台存储型 XSS）
+            $hasAdminPerm = array_sum($perm) > 0;
             if (!empty($row['exists'])) {
-                group_update($row['gid'], array('gid' => $row['gid'], 'name' => $row['name']) + $perm);
+                $upd = array('gid' => $row['gid'], 'name' => $row['name']) + $perm;
+                if ($hasAdminPerm && !in_array((int)$row['gid'], $systemGroup, true) && empty($grouplist[$row['gid']]['intoadmin'])) {
+                    $upd['intoadmin'] = 1;
+                }
+                if (FALSE === \App\Service\Account\GroupService::update($row['gid'], $upd)) {
+                    return FALSE;
+                }
             } else {
-                group_create(array('gid' => $row['gid'], 'name' => $row['name']) + $perm);
+                $newGroup = array(
+                    'gid' => $row['gid'],
+                    'name' => $row['name'],
+                    'allowread' => 1,
+                    'intoadmin' => $hasAdminPerm ? 1 : 0,
+                ) + $perm;
+                if (FALSE === \App\Service\Account\GroupService::create($newGroup)) {
+                    return FALSE;
+                }
             }
         }
         foreach ($deletearr as $groupId => $group) {
             if (in_array($groupId, $systemGroup)) continue;
-            group_delete($groupId);
+            if (FALSE === \App\Service\Account\GroupService::delete($groupId)) {
+                return FALSE;
+            }
         }
-        group_list_cache_delete();
+        \App\Service\Account\GroupService::listCacheDelete();
 
         admin_audit_log('group_save_batch', array('saved' => count($rows), 'deleted' => count($deletearr)));
+        return TRUE;
     }
 
     /**
@@ -252,7 +293,7 @@ class UserManageService
     private static function clampPermsToOperator(array $want, int $gid): array
     {
         if (1 == $gid) return $want;
-        $op = group_read($gid);
+        $op = \App\Service\Account\GroupService::read($gid);
         foreach (self::GROUP_PERM_KEYS as $p) {
             $want[$p] = (!empty($want[$p]) && !empty($op[$p])) ? 1 : 0;
         }
@@ -275,9 +316,11 @@ class UserManageService
      */
     public static function groupUpdatePage(int $targetGid, int $uid, int $gid): array
     {
-        $group = group_read($targetGid);
+        $group = \App\Service\Account\GroupService::read($targetGid);
         empty($group) and message(-1, lang('group_not_exists'));
-        FALSE === group_access($gid, 'manageupdategroup') and message(1, lang('user_group_insufficient_privilege'));
+        if (FALSE === \App\Service\Account\GroupService::access($gid, 'manageupdategroup') || (1 != $gid && $targetGid != $gid)) {
+            message(1, lang('user_group_insufficient_privilege'));
+        }
 
         return array(
             'header' => array(
@@ -310,7 +353,7 @@ class UserManageService
             'managevod' => '视频管理', 'manageart' => '文章管理', 'managecate' => '分类管理',
             'managecontent' => '内容管理', 'managelink' => '链接管理', 'managehot' => '热词管理',
             'manageapi' => '采集管理', 'manageset' => '系统设置', 'managetmpl' => '模板管理',
-            'managead' => '广告管理',
+            'managead' => '广告管理', 'manageplugin' => '插件管理',
         );
         $out = array();
         foreach (self::GROUP_PERM_KEYS as $p) {
@@ -329,14 +372,14 @@ class UserManageService
      * @param int $gid 操作者组
      * @return void 失败路径经 message() 终止请求
      */
-    public static function updateGroup(int $targetGid, int $uid, int $gid): void
+    public static function updateGroup(int $targetGid, int $uid, int $gid): bool
     {
         self::verifyToken($uid, 'admin_update_group');
-        FALSE === group_access($gid, 'manageupdategroup') and message(1, lang('user_group_insufficient_privilege'));
+        FALSE === \App\Service\Account\GroupService::access($gid, 'manageupdategroup') and message(1, lang('user_group_insufficient_privilege'));
 
         // 非超级管理员只能编辑自己所在组，防提权式越组配置（审计修复）
         (1 != $gid && $targetGid != $gid) and message(1, lang('user_group_insufficient_privilege'));
-        $name = filter_all_html(admin_param_text('name', '', 50)); // 组名入库净化（防后台存储型 XSS）
+        $name = trim(mb_substr(filter_all_html(admin_param_text('name', '', 100)), 0, 20, 'UTF-8')); // 组名入库净化并按 varchar(20) 列宽截断
         !$name and message(1, lang('group_name_empty'));
         $arr = array(
             'name' => $name,
@@ -351,8 +394,11 @@ class UserManageService
         // 权限位自授 manageplugin（插件上传=RCE）/manageset/manageuser 等，等效自升全权管理员。
         // 现与操作者自身权限位取交集：只能保留自己已持有的位，不能新增。
         $arr = self::clampPermsToOperator($arr, $gid);
-        group_update($targetGid, $arr);
+        if (FALSE === \App\Service\Account\GroupService::update($targetGid, $arr)) {
+            return FALSE;
+        }
         admin_audit_log('group_update', array('gid' => $targetGid, 'name' => $name));
+        return TRUE;
     }
 
     /**
@@ -412,12 +458,14 @@ class UserManageService
 
         empty($email) and message('email', lang('please_input_email'));
         $email && !is_email($email, $err) and message('email', $err);
-        $username && !is_username($username, $err) and message('username', $err);
+        // 用户名没改就不再按现行规则校验：旧版安装器允许 32 位管理员名，否则这类账号连邮箱、密码都改不了
+        $current = $excludeUid > 0 ? \App\Service\Account\UserService::read($excludeUid) : array();
+        $username && $username !== (string)($current['username'] ?? '') && !is_username($username, $err) and message('username', $err);
         $passwordRaw === '' && $isCreate and message('password', lang('please_input_password'));
 
-        $_user = user_read_by_email($email);
+        $_user = \App\Service\Account\UserService::readByEmail($email);
         $_user && intval($_user['uid']) !== $excludeUid and message('email', $isCreate ? lang('email_is_in_use') : lang('email_already_exists'));
-        $_user = user_read_by_username($username);
+        $_user = \App\Service\Account\UserService::readByUsername($username);
         $_user && intval($_user['uid']) !== $excludeUid and message('username', lang('user_already_exists'));
 
         $arr = array(
@@ -427,7 +475,7 @@ class UserManageService
         );
         if ($passwordRaw !== '') {
             // 按未转义原文校验长度（防 HTML 实体膨胀绕过 6/12 位下限），入库哈希仍保持 param() 转义口径兼容全站验密
-            if (TRUE === group_access($_gid, 'intoadmin')) {
+            if (TRUE === \App\Service\Account\GroupService::access($_gid, 'intoadmin')) {
                 $len = strlen($passwordRaw);
                 $len < 12 and message('password', '可进入后台的用户组密码至少 12 位');
                 ($len > 4096 || strlen((string)$password) > 4096) and message('password', '密码长度不能超过4096个字符');
@@ -507,7 +555,7 @@ class UserManageService
     private static function groupBatchPayload(array $grouplist): array
     {
         $gidarr = param('_gid', array(0));
-        $namearr = param('name', array(''));
+        $namearr = param('name', array(''), FALSE);
         if (!is_array($gidarr) || !is_array($namearr)) {
             return array();
         }
@@ -515,11 +563,14 @@ class UserManageService
         $rows = array();
         foreach ($gidarr as $rowId => $postedGid) {
             $rowId = intval($rowId);
-            $name = trim((string)array_value($namearr, $rowId, ''));
+            $rawName = str_replace(array("\0", "\r", "\n", "\t"), '', (string)array_value($namearr, $rowId, ''));
+            $name = trim(mb_substr(filter_all_html($rawName), 0, 20, 'UTF-8'));
             $name === '' and message(1, lang('group_name_empty'));
 
             if (isset($grouplist[$rowId])) {
+                if (intval($postedGid) !== $rowId) throw new \DomainException('已有用户组的 ID 不能修改；需要新 ID 时请添加一行');
                 $rows[$rowId] = array(
+                    'row_id' => $rowId,
                     'gid' => $rowId,
                     'name' => $name,
                     'exists' => TRUE,
@@ -528,11 +579,12 @@ class UserManageService
             }
 
             $targetGid = intval($postedGid);
-            $targetGid <= 0 and message(1, lang('parameter_error'));
+            ($targetGid <= 0 || $targetGid > 65535) and message(1, lang('parameter_error'));
             if (isset($rows[$targetGid]) || isset($grouplist[$targetGid])) {
                 message(1, lang('save_failed'));
             }
             $rows[$targetGid] = array(
+                'row_id' => $rowId,
                 'gid' => $targetGid,
                 'name' => $name,
                 'exists' => FALSE,

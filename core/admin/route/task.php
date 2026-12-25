@@ -11,10 +11,14 @@ if ('GET' == $method) {
 } elseif ('POST' == $method) {
     $type = admin_param_int('type');
     if (1 == $type) {
-        \App\Service\Admin\TaskManageService::cronRunOnce($uid);
+        $result = \App\Service\Admin\TaskManageService::cronRunOnce($uid);
+        message($result['code'], $result['message']);
     } elseif (2 == $type) {
         // 队列化：手动执行采集队列（最多 20 条）
-        \App\Service\Admin\TaskManageService::queueRunOnce($uid);
+        $result = \App\Service\Admin\TaskManageService::queueRunOnce($uid);
+        message($result['code'], $result['message']);
+    } else {
+        message(-1, lang('parameter_error'));
     }
 }
 

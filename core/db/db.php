@@ -64,12 +64,13 @@ function db_new($dbconf)
  */
 function _db_escape($val, $d = null)
 {
+    if (is_bool($val)) return $val ? '1' : '0';
     if ($d === null) $d = $_SERVER['db'] ?? null;
     if ($d && method_exists($d, 'quote')) {
         $quoted = $d->quote((string)$val);
         if ($quoted !== false) return $quoted;
     }
-    return "'" . addslashes($val) . "'";
+    throw new \RuntimeException('DB quote unavailable in _db_escape');
 }
 
 /**
@@ -87,7 +88,7 @@ function _db_escape_ident($name, $d = null)
  */
 function _db_is_valid_ident($name): bool
 {
-    return is_string($name) && preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $name);
+    return is_string($name) && preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $name);
 }
 
 /**
@@ -173,7 +174,7 @@ function db_exec($sql, $d = NULL)
     $db = $_SERVER['db'];
     $d = $d ? $d : $db;
     if (!$d) return FALSE;
-    2 == DEBUG and xn_log($sql, 'db_exec');
+    // SQL 留痕由驱动 exec() 内的 logSql() 统一记录，这里再记会让 DEBUG=2 时每条语句出现两遍
     $n = $d->exec($sql);
     db_errno_errstr($n, $d, $sql);
     return $n;
@@ -200,14 +201,15 @@ function db_replace($table, $arr, $d = NULL)
     $db = $_SERVER['db'];
     $d = $d ? $d : $db;
     if (!$d) return FALSE;
-    $sqladd = db_array_to_insert_sqladd($arr);
+    if (!_db_is_valid_ident($table)) throw new \InvalidArgumentException('Invalid table: ' . $table);
+    $sqladd = db_array_to_insert_sqladd($arr, $d);
     if (!$sqladd) return FALSE;
     return db_exec("REPLACE INTO {$d->tablepre}$table $sqladd", $d);
 }
 /**
  * @deprecated 旧过程式 helper（文件头禁令，现仅安装器等在用）：拼 UPDATE 语句交 db_exec 执行。
  * 列名经 _db_is_valid_ident 白名单剥非法项、值经 PDO::quote；列名 +/- 后缀=自增表达式（db_array_to_update_sqladd）。
- * ⚠ 与 QueryBuilder::update 不同：$cond 为空时 WHERE 段为空串 = **全表更新，不抛异常**——新代码必须走 db_table()/RepositoryFactory。
+ * 与 QueryBuilder::update 一致：$cond 为空直接抛 InvalidArgumentException，不做全表更新。新代码走 db_table()/RepositoryFactory。
  * @param string $table 表名（不含前缀）
  * @param array $cond 条件数组（db_cond_to_sqladd 语法）
  * @param array $update 更新数组（全部列非法致 SET 空串时短路返回 FALSE）
@@ -219,16 +221,18 @@ function db_update($table, $cond, $update, $d = NULL)
     $db = $_SERVER['db'];
     $d = $d ? $d : $db;
     if (!$d) return FALSE;
-    $condadd = db_cond_to_sqladd($cond);
-    $sqladd = db_array_to_update_sqladd($update);
+    if (!_db_is_valid_ident($table)) throw new \InvalidArgumentException('Invalid table: ' . $table);
+    $condadd = db_cond_to_sqladd($cond, $d);
+    if ('' === $condadd) throw new \InvalidArgumentException('db_update requires a condition');
+    $sqladd = db_array_to_update_sqladd($update, $d);
     if (!$sqladd) return FALSE;
     return db_exec("UPDATE {$d->tablepre}$table SET $sqladd $condadd", $d);
 }
 /**
  * @deprecated 旧过程式 helper（文件头禁令）：拼 DELETE 语句交 db_exec 执行。
- * ⚠ $cond 为空 ⇒ 无 WHERE **全表删除，不抛异常**（对比 QueryBuilder::delete 的防误写抛异常）——调用方必须自带非空条件。
+ * 与 QueryBuilder::delete 一致：$cond 为空直接抛 InvalidArgumentException；要清空整表请用 db_truncate()。
  * @param string $table 表名（不含前缀）
- * @param array $cond 条件数组（非法列名被静默跳过，可能把条件收窄成更宽的范围）
+ * @param array $cond 条件数组（非法列名抛 InvalidArgumentException）
  * @param object|null $d 连接对象（NULL=$_SERVER['db']）
  * @return int|false 影响行数；无连接/执行失败 FALSE
  */
@@ -237,7 +241,9 @@ function db_delete($table, $cond, $d = NULL)
     $db = $_SERVER['db'];
     $d = $d ? $d : $db;
     if (!$d) return FALSE;
-    $condadd = db_cond_to_sqladd($cond);
+    if (!_db_is_valid_ident($table)) throw new \InvalidArgumentException('Invalid table: ' . $table);
+    $condadd = db_cond_to_sqladd($cond, $d);
+    if ('' === $condadd) throw new \InvalidArgumentException('db_delete requires a condition');
     return db_exec("DELETE FROM {$d->tablepre}$table $condadd", $d);
 }
 /*
@@ -409,12 +415,13 @@ function db_cond_to_sqladd($cond, $d = null)
     $wherearr = array();
     if (!empty($cond)) {
         foreach ($cond as $k => $v) {
-            // 校验列名格式：只允许字母数字下划线
-            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $k)) continue;
+            // 列名只允许字母数字下划线；非法列名直接报错，丢掉条件会让语句的范围变宽
+            if (!_db_is_valid_ident($k)) throw new \InvalidArgumentException('Invalid condition column: ' . $k);
             if (!is_array($v)) {
                 if ($v === null) {
                     $wherearr[] = "`$k` IS NULL";
                 } else {
+                    if (is_bool($v)) $v = (int)$v;
                     $v = (is_int($v) || is_float($v)) ? $v : _db_escape($v, $d);
                     $wherearr[] = "`$k`=$v";
                 }
@@ -427,14 +434,17 @@ function db_cond_to_sqladd($cond, $d = null)
                 $in = array();
                 foreach ($v as $v1) {
                     $v1 = isset($v1) ? $v1 : '';
+                    if (is_bool($v1)) $v1 = (int)$v1;
                     $in[] = (is_int($v1) || is_float($v1)) ? $v1 : _db_escape($v1, $d);
                 }
                 $wherearr[] = "`$k` IN (" . implode(',', $in) . ')';
             } else {
                 foreach ($v as $k1 => $v1) {
                     $v1 = isset($v1) ? $v1 : '';
+                    if (is_bool($v1)) $v1 = (int)$v1;
                     // 校验操作符格式
-                    $k1 = in_array(trim($k1), array('<', '>', '<=', '>=', '!=', '<>', 'LIKE', 'NOT LIKE'), true) ? " $k1 " : '=';
+                    $op = trim((string)$k1);
+                    $k1 = in_array($op, array('<', '>', '<=', '>=', '!=', '<>', 'LIKE', 'NOT LIKE'), true) ? " $op " : '=';
                     if (str_contains($k1, 'LIKE')) {
                         // 修复（VULN-L01）：先转义转义符本身，再转义通配符（原实现只做后者）
                         $v1 = function_exists('like_escape') ? like_escape($v1) : str_replace(array('\\', '%', '_'), array('\\\\', '\\%', '\\_'), $v1);
@@ -501,6 +511,7 @@ function db_array_to_update_sqladd($arr, $d = null)
     $s = '';
     foreach ($arr as $k => $v) {
         $v = isset($v) ? $v : '';
+        if (is_bool($v)) $v = (int)$v;
         $op = substr($k, -1);
         if ('+' == $op || '-' == $op) {
             $k = substr($k, 0, -1);
@@ -531,6 +542,7 @@ function db_array_to_insert_sqladd($arr, $d = null)
     foreach ($arr as $k => $v) {
         if (!_db_is_valid_ident($k)) continue;
         $v = isset($v) ? $v : '';
+        if (is_bool($v)) $v = (int)$v;
         $keys[] = _db_escape_ident($k, $d);
         $v = (is_int($v) || is_float($v)) ? $v : _db_escape($v, $d);
         $values[] = $v;
@@ -593,7 +605,7 @@ function db_find_field($table, $field)
 {
     if ($table && $field) {
         // 字段名白名单（防 `$field` 反引号逃逸注入）
-        if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $field)) return FALSE;
+        if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $field)) return FALSE;
         $table_ident = _db_escape_ident($table);
         $r = db_sql_find_one("DESCRIBE $table_ident `$field`");
         if (!empty($r) && $r['Field'] == $field) return TRUE;
@@ -611,8 +623,8 @@ function db_find_field($table, $field)
  */
 function db_column_type($table, $field)
 {
-    if (!is_string($table) || '' === $table || !preg_match('#^[A-Za-z0-9_]+$#', $table)) return FALSE;
-    if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', $field)) return FALSE;
+    if (!is_string($table) || '' === $table || !preg_match('#^[A-Za-z0-9_]+$#D', $table)) return FALSE;
+    if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $field)) return FALSE;
     $r = db_sql_find_one("DESCRIBE " . _db_escape_ident($table) . " `$field`");
     return (!empty($r) && !empty($r['Type'])) ? (string)$r['Type'] : FALSE;
 }

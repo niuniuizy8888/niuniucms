@@ -5,9 +5,9 @@ class ConfigBootstrapService
 {
     /**
      * 保存伪静态档位——**启动期配置例外**：请求入口在 KV 注入前就依赖 url_rewrite_on/path/cookie_path，
-     * 故本方法物理改写 core/config/config.php（file_replace_var），不走 config_runtime_* 的 KV 运行时层（CLAUDE.md「当前架构·配置分层」）。
+     * 故本方法物理改写 core/config/config.php（file_replace_var），不走 config_runtime_* 的 KV 运行时层。
      * 档位同时决定站点 path 与 cookie 域：0/1 ⇒ './' + cookie_path 置空；2/3 ⇒ '/' + cookie_path '/'。
-     * 改档后旧 URL 形态立即失效（前台链接全部按新档位重建），需 nginx 伪静态同步跟上（见 .skills/deploy）。
+     * 改档后旧 URL 形态立即失效（前台链接全部按新档位重建），需 Web 服务器伪静态规则同步匹配。
      * @param int $rewrite 档位 0-3（调用方 SetManageService::saveRewrite 已用 admin_param_int 钳在 0..3）
      * 写入成功后走「设置→缓存」同一入口清 KV/页缓存与编译产物（导航等缓存里的旧形态链接随之失效）；
      * 切到 2/3（需 nginx 伪静态规则）时提示先确认服务器规则已配置——本机自探测会被出站内网闸拦截，故只提示不探测。
@@ -103,7 +103,8 @@ class ConfigBootstrapService
         $domain['site'] = $site;
         // 站群域名属启动期配置（index.php 入口在 KV 注入前读取 domain.php 覆盖 $conf），保留物理写
         if (!self::writeDomainConfig($domain)) {
-            return array('success' => false, 'msg' => '保存失败：core/config/domain.php 无法写入，请检查文件权限（需运行 PHP 的用户可写）');
+            $target = \nncms_runtime_path_w('domain.php');
+            return array('success' => false, 'msg' => '保存失败：' . $target . ' 无法写入，请检查文件权限（需运行 PHP 的用户可写）');
         }
         admin_audit_log('domain_update', array('site_domain' => $site_domain));
         $msg = $old_domain === '' ? '添加成功' : '更新成功';
@@ -174,7 +175,8 @@ class ConfigBootstrapService
         if ($added > 0) {
             $domain['site'] = $site;
             if (!self::writeDomainConfig($domain)) {
-                return array('success' => false, 'added' => 0, 'msg' => '保存失败：core/config/domain.php 无法写入，请检查文件权限');
+                $target = \nncms_runtime_path_w('domain.php');
+                return array('success' => false, 'added' => 0, 'msg' => '保存失败：' . $target . ' 无法写入，请检查文件权限');
             }
         }
         $msg = '批量添加完成，共添加 ' . $added . ' 条记录';
@@ -249,11 +251,17 @@ class ConfigBootstrapService
         return htmlspecialchars(mb_substr($name, 0, 100, 'UTF-8'), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
-    /** 写 core/config/domain.php（file_replace_var 返回写入字节数，失败为 FALSE/0）。 */
+    /** 写 domain.php（file_replace_var 返回写入字节数，失败为 FALSE/0）；文件缺失时先建空站群文件，file_replace_var 只改已有文件。 */
     private static function writeDomainConfig(array $domain): bool
     {
-        $r = file_replace_var(\nncms_runtime_path_w('domain.php'), $domain);
-        return $r !== FALSE && intval($r) > 0;
+        $target = \nncms_runtime_path_w('domain.php');
+        if (!is_file($target) && !file_put_contents_try($target, "<?php\r\nreturn array('site' => array());\r\n")) {
+            return false;
+        }
+        $r = file_replace_var($target, $domain);
+        $ok = ($r !== FALSE && intval($r) > 0);
+        $ok && function_exists('page_cache_bump') and page_cache_bump(true);
+        return $ok;
     }
 
     /**
@@ -274,7 +282,8 @@ class ConfigBootstrapService
         $domain['site'] = $site;
         // 启动期配置，同上：保留物理写
         if (!self::writeDomainConfig($domain)) {
-            return array('success' => false, 'msg' => '删除失败：core/config/domain.php 无法写入，请检查文件权限');
+            $target = \nncms_runtime_path_w('domain.php');
+            return array('success' => false, 'msg' => '删除失败：' . $target . ' 无法写入，请检查文件权限');
         }
         admin_audit_log('domain_delete', array('domain' => $site_domain));
         return array('success' => true, 'msg' => '删除成功');

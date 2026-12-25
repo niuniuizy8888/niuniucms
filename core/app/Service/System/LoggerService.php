@@ -61,10 +61,18 @@ class LoggerService
     private static function maskSecrets(string $text): string
     {
         if ('' === $text) return $text;
-        $text = preg_replace('#((?:https?|ftp)://)[^/@\s"\']+@#i', '$1***@', $text);
-        $text = preg_replace('#([?&](?:safe_token|access_token|token|api_key|apikey|auth_key|password|pass|secret|key|sign|signature)=)[^&\s"\']*#i', '$1***', $text);
-        $text = preg_replace('#\b((?:authorization|x-api-key|api[_-]?key|auth[_-]?key|safe[_-]?token|token|password|pass|secret)\s*[:=]\s*)([^\s,"\']+)#i', '$1***', $text);
-        $text = preg_replace('#("(?:safe_token|token|api_key|apikey|auth_key|password|pass|secret)"\s*:\s*")[^"]*(")#i', '$1***$2', $text);
+        foreach (array(
+            // SQL：口令列的整个字面量，以及任何位置的 bcrypt/argon2 散列（INSERT 的 VALUES 里列名与值分离）
+            array('#((?<![\w])`?(?:password|salt)`?\s*=\s*)\'[^\'\\\\]*+(?:(?:\\\\.|\'\')[^\'\\\\]*+)*+\'#is', '$1\'***\''),
+            array('#\$(?:2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}|argon2(?:id|i|d)\$[A-Za-z0-9+/=,$]+)#', '***'),
+            array('#((?:https?|ftp)://)[^/@\s"\']+@#i', '$1***@'),
+            array('#([?&](?:safe_token|access_token|token|api_key|apikey|auth_key|password|pass|secret|key|sign|signature)=)[^&\s"\']*#i', '$1***'),
+            array('#\b((?:authorization|x-api-key|api[_-]?key|auth[_-]?key|safe[_-]?token|token|password|pass|secret)\s*[:=]\s*)([^\s,"\']+)#i', '$1***'),
+            array('#("(?:safe_token|token|api_key|apikey|auth_key|password|pass|secret)"\s*:\s*")[^"]*(")#i', '$1***$2'),
+        ) as $rule) {
+            $replaced = preg_replace($rule[0], $rule[1], $text);
+            if (is_string($replaced)) $text = $replaced;
+        }
         return $text;
     }
 
@@ -99,7 +107,7 @@ class LoggerService
      * @param string $msg 日志内容
      * @param array $context 结构化上下文（可选）
      */
-    public static function write(string $channel, string $level, string $msg, array $context = array())
+    public static function write(string $channel, string $level, string $msg, array $context = array()): void
     {
         // 上线前安全审计加固：通道名归一化白名单。
         // 通道直接拼进日志文件名（$logpath/$channel.php）。现有约 190 处调用点（xn_log 约 67 +
@@ -125,11 +133,19 @@ class LoggerService
             ? (string)$conf['log_path']
             : (defined('APP_PATH') ? APP_PATH . 'runtime/log/' : './runtime/log/');
         $logpath = rtrim($logBase, '/\\') . '/' . $day;
-        !is_dir($logpath) and @mkdir($logpath, 0750, true);
+        if (!is_dir($logpath)) {
+            @mkdir($logpath, 0750, true);
+            if (function_exists('ensure_dir_deny_htaccess')) {
+                ensure_dir_deny_htaccess(rtrim($logBase, '/\\'));
+            }
+        }
 
         $s = str_replace(array("\r\n", "\n", "\r", "\t"), ' ', self::maskSecrets((string)$msg));
         if (!empty($context)) {
-            $s .= "\t" . self::maskSecrets(xn_json_encode($context));
+            $ctxJson = json_encode($context, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+            if (is_string($ctxJson)) {
+                $s .= "\t" . self::maskSecrets($ctxJson);
+            }
         }
         $s = "<?php exit;?>\t$mtime\t$level\t$ip\t$url\t$uid\t$s\r\n";
 
@@ -144,7 +160,7 @@ class LoggerService
     /**
      * 本服务原生 API：通道 + 级别 + 消息（需要「通道与消息分离」时用这个）
      */
-    public static function channel(string $channel, string $level, string $msg, array $context = array())
+    public static function channel(string $channel, string $level, string $msg, array $context = array()): void
     {
         self::write($channel, $level, $msg, $context);
     }
@@ -156,55 +172,55 @@ class LoggerService
      * ======================================================================== */
 
     /** @inheritDoc */
-    public static function emergency($message, array $context = array())
+    public static function emergency($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_ERROR, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function alert($message, array $context = array())
+    public static function alert($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_ERROR, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function critical($message, array $context = array())
+    public static function critical($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_ERROR, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function error($message, array $context = array())
+    public static function error($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_ERROR, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function warning($message, array $context = array())
+    public static function warning($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_WARN, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function notice($message, array $context = array())
+    public static function notice($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_INFO, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function info($message, array $context = array())
+    public static function info($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_INFO, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function debug($message, array $context = array())
+    public static function debug($message, array $context = array()): void
     {
         self::write((string)$message, self::LEVEL_DEBUG, self::psr3Body($context), $context);
     }
 
     /** @inheritDoc */
-    public static function log($level, $message, array $context = array())
+    public static function log($level, $message, array $context = array()): void
     {
         self::write((string)$message, (string)$level, self::psr3Body($context), $context);
     }

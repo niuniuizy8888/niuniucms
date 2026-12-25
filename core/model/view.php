@@ -6,6 +6,21 @@
  *       tmpl_prewarm(true)          # 强制全部重新编译
  *       tmpl_prewarm(false, true)   # 静默模式，返回数组
  */
+/**
+ * 计算模板源文件对应的编译缓存产物路径（tmpl_prewarm 与 _file 共用单一事实源，防止强刷路径失配）。
+ */
+function view_compiled_path($srcfile): string
+{
+    $conf = _SERVER('conf');
+    $cachePath = is_array($conf) && isset($conf['cache_path']) ? (string)$conf['cache_path'] : (APP_PATH . 'runtime/cache/');
+    $normApp = rtrim(str_replace('\\', '/', APP_PATH), '/') . '/';
+    $normSrc = str_replace('\\', '/', (string)$srcfile);
+    $rel = str_starts_with($normSrc, $normApp) ? substr($normSrc, strlen($normApp)) : ltrim($normSrc, '/');
+    $safeRel = preg_replace('#[^A-Za-z0-9_.-]#', '_', $rel);
+    $extOrig = file_ext($normSrc);
+    return $cachePath . $safeRel . '.' . substr(md5($rel), 0, 8) . ($extOrig ? '.' . $extOrig : '.html');
+}
+
 function tmpl_prewarm(bool $force = false, bool $silent = false): array
 {
     // hook model_view_tmpl_prewarm_start.php
@@ -17,8 +32,9 @@ function tmpl_prewarm(bool $force = false, bool $silent = false): array
         $result['total']++;
         try {
             if ($force) {
-                $compiled = _SERVER('conf')['cache_path'] . substr(str_replace('/', '_', $srcFile), strlen(APP_PATH));
+                $compiled = view_compiled_path($srcFile);
                 if (is_file($compiled)) @unlink($compiled);
+                if (is_file($compiled . '.meta')) @unlink($compiled . '.meta');
             }
             _file($srcFile);
             $result['compiled']++;
@@ -57,18 +73,16 @@ function _file($srcfile)
     // hook model_view__file_start.php
 
     global $conf;
-    $normApp = rtrim(str_replace('\\', '/', APP_PATH), '/') . '/';
-    $normSrc = str_replace('\\', '/', (string)$srcfile);
-    $rel = str_starts_with($normSrc, $normApp) ? substr($normSrc, strlen($normApp)) : ltrim($normSrc, '/');
-    $safeRel = preg_replace('#[^A-Za-z0-9_.-]#', '_', $rel);
-    $extOrig = file_ext($normSrc);
-    $tmpfile = $conf['cache_path'] . $safeRel . '.' . substr(md5($rel), 0, 8) . ($extOrig ? '.' . $extOrig : '.html');
-    $srcM = is_file($srcfile) ? filemtime($srcfile) : 0;
+    $tmpfile = view_compiled_path($srcfile);
+    $resolvedSrc = \App\Service\System\AddonService::findOverwrite($srcfile);
+    $srcM = is_file($resolvedSrc) ? (int)filemtime($resolvedSrc) : (is_file($srcfile) ? (int)filemtime($srcfile) : 0);
     $tmpM = is_file($tmpfile) ? filemtime($tmpfile) : 0;
     // 0 字节产物（杀毒清空/磁盘配额/写一半）且源非空 ⇒ 视为失效重建，不让空产物长期驻留
-    $tmpZero = $tmpM && 0 === (int)@filesize($tmpfile) && $srcM && (int)@filesize($srcfile) > 0;
-    // 审查轮 U-1：mtime 粒度 1 秒，用「源及子模板 mtime|字节数」指纹兜底（产物旁 .meta）
-    $srcZ = $srcM ? (int)@filesize($srcfile) : 0;
+    $activeSize = is_file($resolvedSrc) ? (int)@filesize($resolvedSrc) : (is_file($srcfile) ? (int)@filesize($srcfile) : 0);
+    $tmpZero = $tmpM && 0 === (int)@filesize($tmpfile) && $srcM && $activeSize > 0;
+    // 审查轮 U-1：mtime 粒度 1 秒，用「实际生效源（含 overwrite）及子模板 mtime|字节数」指纹兜底（产物旁 .meta）
+    $srcZ = $srcM ? $activeSize : 0;
+    $mainFp = ($resolvedSrc !== $srcfile ? ('ow|' . $resolvedSrc . '|') : '') . $srcM . '|' . $srcZ;
     $metafile = $tmpfile . '.meta';
     $fpStale = false;
     if (is_file($tmpfile)) {
@@ -76,7 +90,7 @@ function _file($srcfile)
         if ($metaOld !== false) {
             $metaArr = @json_decode($metaOld, true);
             if (is_array($metaArr) && isset($metaArr['main'])) {
-                if ($metaArr['main'] !== ($srcM . '|' . $srcZ)) {
+                if ($metaArr['main'] !== $mainFp) {
                     $fpStale = true;
                 } elseif (!empty($metaArr['deps']) && is_array($metaArr['deps'])) {
                     foreach ($metaArr['deps'] as $depPath => $depSig) {
@@ -88,13 +102,12 @@ function _file($srcfile)
                         }
                     }
                 }
-            } elseif ($metaOld !== ($srcM . '|' . $srcZ)) {
+            } elseif ($metaOld !== $mainFp) {
                 $fpStale = true;
             }
         }
     }
     if (!is_file($tmpfile) || $tmpZero || $fpStale || DEBUG > 1 || ($srcM && $tmpM && $srcM > $tmpM) || \App\Service\System\AddonService::hookSigStaleFor($tmpfile)) {
-        $resolvedSrc = \App\Service\System\AddonService::findOverwrite($srcfile);
         $s = @file_get_contents($resolvedSrc);
         if (!is_string($s)) $s = '';
         if ($s !== '' && substr($s, 0, 3) === "\xEF\xBB\xBF") $s = substr($s, 3);
@@ -128,7 +141,7 @@ function _file($srcfile)
         try {
             for ($i = 0; $i < 10; ++$i) {
                 if (!str_contains($s, '<template')) break;
-                $s = preg_replace_callback('#<template\sinclude="(.*?)">(.*?)</template>#is', '_include_callback_1', $s);
+                $s = preg_replace_callback('#<template\sinclude="(.*?)">(.*?)</template>#is', array(\App\Service\System\AddonService::class, 'includeTemplateCallback'), $s);
             }
         } finally {
             \App\Service\System\AddonService::$g_include_tpl_scope = $prevIncScope;
@@ -173,13 +186,13 @@ function _file($srcfile)
         if ($allow_tpl_php && '' === $tplGateWhy) {
             $s = preg_replace('#\{php\}(.*?)\{\/php\}#s', '<?php \\1 ?>', $s);
         }
-        $s = preg_replace_callback('#\{block\:([a-zA-Z_]\w*)\040?([^\n\}]*?)\}(.*?){\/block}#s', 'process_block', $s);
+        $s = preg_replace_callback('#\{block\:([a-zA-Z_]\w*)\040?([^\r\n\}]*?)\}(.*?){\/block}#s', 'process_block', $s);
         while (preg_match('#\{loop\:\$' . $reg_arr . '(?:\040\$[a-zA-Z_]\w*){1,2}\}.*?\{\/loop\}#s', $s))
             $s = preg_replace_callback('#\{loop\:(\$' . $reg_arr . '(?:\040\$[a-zA-Z_]\w*){1,2})\}(.*?)\{\/loop\}#s', 'process_loop', $s);
-        while (preg_match('#\{if\:[^\n\}]+\}.*?\{\/if\}#s', $s))
-            $s = preg_replace_callback('#\{if\:([^\n\}]+)\}(.*?)\{\/if\}#s', 'process_if', $s);
-        // {h:$a.b} / {h:$a}：HTML 转义输出（htmlspecialchars ENT_QUOTES，不二次编码已有实体）
-        $s = preg_replace_callback('#\{h\:\$([a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+)*)\}#', 'process_vars_h', $s);
+        while (preg_match('#\{if\:[^\r\n\}]+\}.*?\{\/if\}#s', $s))
+            $s = preg_replace_callback('#\{if\:([^\r\n\}]+)\}(.*?)\{\/if\}#s', 'process_if', $s);
+        // {h:$a.b} / {h:$a['b']} / {h:$a}：HTML 转义输出（htmlspecialchars ENT_QUOTES，不二次编码已有实体）
+        $s = preg_replace_callback('#\{h\:\$([a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+|\[\'[a-zA-Z0-9_]+\'\])*)\}#', 'process_vars_h', $s);
         $s = preg_replace_callback('#\{\$([a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+)+)\}#', 'process_vars_dot', $s);
         if ($allow_tpl_expr && '' === $tplGateWhy) {
             $s = preg_replace('#\{\@([^\}]+)\}#', '<?php echo(\\1); ?>', $s);
@@ -211,8 +224,15 @@ function _file($srcfile)
                 $s = $blockedHtml;
             }
         }
-        // 6) 内联受信插件 hook（含主模板与 {inc:} 子模板中的 <!--{hook ...}--> 标记）
-        $s = \App\Service\System\AddonService::inlineHookMarkers($s);
+        // 6) 内联受信插件 hook（模板模式下仅在 T_INLINE_HTML token 内展开 <!--{hook ...}--> 并补空格防开标签重组）
+        $beforeHooks = $s;
+        $s = \App\Service\System\AddonService::inlineHookMarkers($s, $tplScope);
+        $hookErr = $s === $beforeHooks ? NULL : \App\Service\System\AddonService::artifactParseError($s);
+        if (NULL !== $hookErr) {
+            // 各钩子单独合法、拼接后才出错：整页去掉钩子输出，而不是落成空白页
+            xn_log('template hooks skipped ' . $srcfile . ' :: ' . $hookErr, 'addon_compile_error');
+            $s = preg_replace('#<!--\{hook\s+(.*?)\}-->#', ' ', $beforeHooks);
+        }
         if ($tplScope) {
             $s = '<?php $__tplconf = view_tpl_conf(isset($conf) ? $conf : null); $__tplnull = null; if (isset($user) && is_array($user) && class_exists(\App\Service\Account\UserService::class)) { $user = \App\Service\Account\UserService::safeInfo($user); } $sid = null; ?>' . $s;
         }
@@ -246,7 +266,7 @@ function _file($srcfile)
         function_exists('opcache_invalidate') && @opcache_invalidate($tmpfile, TRUE);
         if (is_file($tmpfile) && (int)@filesize($tmpfile) > 0) {
             @file_put_contents($metafile, json_encode(array(
-                'main' => $srcM . '|' . $srcZ,
+                'main' => $mainFp,
                 'deps' => $incDeps,
             ), JSON_UNESCAPED_SLASHES), LOCK_EX);
         }
@@ -294,7 +314,8 @@ function process_vars_dot($matches)
  */
 function process_vars_h($matches)
 {
-    $var = false === strpos($matches[1], '.') ? '$' . $matches[1] : dot_to_array_syntax($matches[1]);
+    $norm = preg_replace('/\[\'([a-zA-Z0-9_]+)\'\]/', '.$1', (string)$matches[1]);
+    $var = false === strpos($norm, '.') ? '$' . $norm : dot_to_array_syntax($norm);
     return "<?php echo isset($var) ? htmlspecialchars((string)$var, ENT_QUOTES, 'UTF-8', false) : ''; ?>";
 }
 /**
@@ -380,7 +401,7 @@ function process_if($matches)
     $expr = rep_double($matches[1]);
     $expr = rep_dot($expr);
     $expr = rep_vars($expr);
-    $s = preg_replace_callback('#\{elseif\:([^\n\}]+)\}#', 'rep_elseif', rep_double($matches[2]));
+    $s = preg_replace_callback('#\{elseif\:([^\r\n\}]+)\}#', 'rep_elseif', rep_double($matches[2]));
     $s = str_replace('{else}', '<?php }else{ ?>', $s);
     // hook model_view_process_if_end.php
     return "<?php if ($expr) { ?>$s<?php } ?>";
@@ -419,11 +440,13 @@ function process_loop($matches)
     $v = empty($args[1]) ? '$v' : $args[1];
     $k = empty($args[2]) ? '' : $args[2] . '=>';
     // hook model_view_process_loop_end.php
-    return "<?php if(isset($arr) && is_array($arr)) { foreach($arr as $k&$v) { ?>$s<?php }} ?>";
+    // 安全加固：按值遍历而非按引用（&$v），消除循环结束后悬空引用篡改外层同名变量
+    return "<?php if(isset($arr) && is_array($arr)) { foreach($arr as $k$v) { ?>$s<?php }} ?>";
 }
 /**
  * 编译 `{inc:文件名}` ——把子模板内容内联进主模板源。
  * 查找顺序：优先当前模板同目录（$basedir 上下文）→ 主题 html 根 → 默认主题 html 根；均未命中则返回空串。
+ * 命中的文件再经 findOverwrite() 换成插件 overwrite/ 里的替换版（与主模板一致）。
  * 文件名拒 NUL/`..`（路径穿越防线）；被引入内容统一交 process_inc_body() 收口：
  * 重剥原生 PHP + 内容闸（VULN-C02 RCE 链的封堵点，命中即整段丢弃并留痕）。
  *
@@ -447,6 +470,7 @@ function process_inc($matches, $basedir = '', $tplScope = false, &$incDeps = nul
     if ($basedir) {
         $tpl_file = $basedir . '/' . $filename;
         if (file_exists($tpl_file)) {
+            $tpl_file = \App\Service\System\AddonService::findOverwrite($tpl_file);
             if (is_array($incDeps)) $incDeps[$tpl_file] = (int)@filemtime($tpl_file) . '|' . (int)@filesize($tpl_file);
             return process_inc_body(file_get_contents($tpl_file), $tplScope);
         }
@@ -459,6 +483,7 @@ function process_inc($matches, $basedir = '', $tplScope = false, &$incDeps = nul
 
     // hook model_view_process_inc_end.php
     if (file_exists($tpl_file)) {
+        $tpl_file = \App\Service\System\AddonService::findOverwrite($tpl_file);
         if (is_array($incDeps)) $incDeps[$tpl_file] = (int)@filemtime($tpl_file) . '|' . (int)@filesize($tpl_file);
         return process_inc_body(file_get_contents($tpl_file), $tplScope);
     }
@@ -489,14 +514,11 @@ function process_inc_body($s, $tplScope = false)
     // ① 与 _file() 同口径剥离原生 PHP 与非 hook HTML 注释（{inc:} 引入的子模板不接受模板作者原生 PHP）
     $s = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $s);
     $s = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $s);
-    // ② 内容闸：与模板编辑器保存路径同口径，命中即拒绝整段内联
+    // ② 内容闸：与 view_tpl_body_gate() 同口径——仅词法扫描拦截，旧版正则仅记录不误杀三方主题
     try {
         if (class_exists('\App\Service\System\TemplateService')
             && class_exists('\App\Service\System\LexicalSafetyService')) {
-            $findings = \App\Service\System\TemplateService::legacyRegexFindings($s);
-            if (empty($findings)) {
-                $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s);
-            }
+            $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s);
             if (!empty($findings)) {
                 if (function_exists('xn_log')) {
                     $first = $findings[0];
@@ -504,6 +526,11 @@ function process_inc_body($s, $tplScope = false)
                     xn_log('template {inc:} content gate rejected: ' . $reason, 'addon_compile_error');
                 }
                 return ' ';
+            }
+            $legacy = \App\Service\System\TemplateService::legacyRegexFindings($s);
+            if (!empty($legacy) && function_exists('xn_log')) {
+                $l0 = $legacy[0];
+                xn_log('template {inc:} legacy-rule notice (not blocked): ' . (is_array($l0) ? json_encode($l0, JSON_UNESCAPED_UNICODE) : (string)$l0), 'addon_compile_error');
             }
         } else {
             if (function_exists('xn_log')) xn_log('template {inc:} content gate unavailable, fail-closed', 'addon_compile_error');
@@ -513,7 +540,8 @@ function process_inc_body($s, $tplScope = false)
         if (function_exists('xn_log')) xn_log('template {inc:} content gate error: ' . $e->getMessage(), 'addon_compile_error');
         return ' ';
     }
-    if ($tplScope) $s = view_tpl_scope_rewrite($s);
+    // 变量作用域改写（$conf -> $__tplconf 等）留给 _file() 在 assembled view_tpl_body_gate() 之后统一执行，
+    // 避免此处提前生成 $__tplconf 后在总闸复检时触发 legacyRegexFindings 对 `$_` 的误报。
     // 子模板内的 <!--{hook ...}--> 标记留给 _file() 在总闸复检与指令编译完成后统一内联，
     // 两侧补空格阻断跨文件首尾字符拼接成 PHP 标签或超全局名。
     return ' ' . $s . ' ';
@@ -583,8 +611,8 @@ function view_tpl_in_scope($srcfile)
 function view_tpl_scope_rewrite($s)
 {
     if (!is_string($s) || $s === '' || strpos($s, '$') === false) return $s;
-    // R3-1：超全局 + 引导期机密全局（$secret_* / $dbConf）→ 空变量；$conf → 脱敏副本
-    $s = preg_replace('#\$(?:GLOBALS|_(?:SERVER|SESSION|COOKIE|GET|POST|REQUEST|ENV|FILES)|secret_conf|secret_value|dbConf)\b#', '$__tplnull', $s);
+    // R3-1：超全局 + 引导期/运行期机密全局（$secret_* / $dbConf / $db / $cache / $g_multi_cache / $pdo）→ 空变量；$conf → 脱敏副本
+    $s = preg_replace('#\$(?:GLOBALS|_(?:SERVER|SESSION|COOKIE|GET|POST|REQUEST|ENV|FILES)|secret_conf|secret_value|dbConf|db|cache|g_multi_cache|pdo)\b#', '$__tplnull', $s);
     // R3-1：$sid（会话 ID）不进主题模板
     $s = preg_replace('#\$sid\b#', '$__tplnull', $s);
     return preg_replace('#\$conf\b#', '$__tplconf', $s);
@@ -637,7 +665,12 @@ function process_block($matches)
         if (isset($v)) $config_arr[strtolower($m[1][$k])] = $v;
     }
     unset($m);
-    $func_str = 'block_' . $func . '(' . var_export($config_arr, 1) . ');';
+    $blockFn = 'block_' . $func;
+    $allowBlocks = \App\Service\System\TemplateService::safeBlockCallAllowlist();
+    if (!in_array(strtolower($blockFn), $allowBlocks, true)) {
+        return '<?php $data = array(); ?>' . $s . '<?php unset($data); ?>';
+    }
+    $func_str = $blockFn . '(' . var_export($config_arr, 1) . ');';
     $before = $after = ''; 
     $before .= '<?php $data = ' . $func_str . ' ?>';
     $after .= '<?php unset($data); ?>'; 

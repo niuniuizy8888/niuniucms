@@ -12,7 +12,7 @@ class ArtBlockService
      */
     public static function single($cid, int $n): array
     {
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         $artlist = \App\Service\Content\ArtService::listByCid($cid, 1, $n, true);
         return array(
             'artlist' => $artlist ?: array(),
@@ -30,7 +30,7 @@ class ArtBlockService
      */
     public static function singleTop($cid, int $n): array
     {
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         $ranked = \App\Service\Content\QueryService::rankArtByHit('hits', $cid, 1, $n);
         return array(
             'artlist' => is_array($ranked['items'] ?? null) ? array_values($ranked['items']) : array(),
@@ -59,7 +59,7 @@ class ArtBlockService
         $aidarr = array_slice($aids, 0, $total);
         $items = \App\Service\Content\ContentVisibilityService::filter((array)\App\Service\Content\ArtService::findAsc($aidarr, $total));
         if (!$items) return NULL;
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         return array(
             'list' => $items,
             'cate_name' => $cate['name'] ?? '',

@@ -15,6 +15,7 @@ return array(
         'logout' => array('auth' => true),
     ),
     'member' => array(
+        '*' => array('auth' => true),
         'like' => array('auth' => true),
         'art_like' => array('auth' => true),
         'vod_like' => array('auth' => true),

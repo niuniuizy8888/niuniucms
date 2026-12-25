@@ -10,6 +10,11 @@ $action = param(1);
 switch ($action) {
     case 'list':
         $data = \App\Service\Front\TagService::buildList(intval(param(2, 1)), $conf);
+        if (!($data['found'] ?? false)) {
+            http_response_code(404);
+            include _include(APP_PATH . '404.html');
+            return;
+        }
         extract($data);
         $index_page = index_page($page_url, $num, $page, $pagesize);
         $_SESSION['cid'] = 0;
@@ -32,7 +37,7 @@ switch ($action) {
             $api_json['pagesize'] = $pagesize;
             $api_json['page_url'] = $page_url;
             $api_json['taglist'] = $taglist;
-            $api_json['adlist'] = array();
+            $api_json['adlist'] = $adlist;
             $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
         } else {
             include _file(view_load('tag_list'));
@@ -40,7 +45,9 @@ switch ($action) {
         break;
     default:
         // 发布前检查修复（C-3）：深分页钳制（route/list.php 同款）
-        $data = \App\Service\Front\TagService::buildDetail(intval(param(1, 0)), min(max(1, intval(param(2, 1))), max(1, intval($conf['listsize'] ?? 50))), $conf);
+        // 超过上限的页码直接 404（不查库），不再钳到末页重复输出
+        $tagPage = max(1, intval(param(2, 1)));
+        $data = $tagPage > max(1, intval($conf['listsize'] ?? 50)) ? array('found' => false) : \App\Service\Front\TagService::buildDetail(intval(param(1, 0)), $tagPage, $conf);
         if (!($data['found'] ?? false)) {
             http_response_code(404);
             include _include(APP_PATH . '404.html');

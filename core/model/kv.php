@@ -1,7 +1,7 @@
 <?php
 // hook model_kv_start.php
 /**
- * @deprecated 兼容壳（CLAUDE.md「目录规则」）：kv 表的**裸读**——按 k 列 findOne 取一行，
+ * @deprecated 兼容壳：kv 表的**裸读**——按 k 列 findOne 取一行，
  * 命中则把 v 列经 xn_json_decode 还原成 PHP 值，否则返回 NULL。
  * ⚠ 与本文件带 memo 的 kv_get() 差两件事：**本函数没有请求内 static 缓存**（每次都发一条查询，
  *   别放进循环，性能红线 §三.2），也**没有长键归一**——kv 表 k 列有宽度约束，
@@ -112,16 +112,13 @@ function kv_cache_set($k, $v, $life = 0)
 
     strlen($k) > 32 AND $k = md5($k);
     $r = kv_set($k, $v);
-    if ($r !== false) cache_set($k, $v, $life);
+    if ($r !== false) {
+        // kv_set() 已删除旧缓存（命令行下同时通知网页进程清本机缓存），这里只写新值
+        cache_set($k, $v, $life);
+    }
     // hook model_kv_kv_cache_set_end.php
     return $r;
 }
-/**
- * 兼容壳：删分布式缓存 + 删 kv 表行（kv_delete 内部还会再 cache_delete 同键，幂等重复无害）。
- * 不清 setting_get/website_get 的全局 memo——同请求内 $g_setting/$g_website 仍见旧值。
- * @param string $k 键名
- * @return int|false 透传 kv_delete：影响行数（0=无此行）
- */
 $g_setting = FALSE;
 /**
  * 兼容壳：setting 命名空间单键读。全局 $g_setting 为整档 memo，首访经
@@ -163,12 +160,6 @@ function setting_set($k, $v)
     // hook model_kv_setting_set_end.php
     return kv_cache_set('setting', $candidate);
 }
-/**
- * 兼容壳：setting 命名空间删键（全局 memo 里 unset 后整档写回）。
- * ⚠ 恒返 TRUE——kv_cache_set 的落库成败被吞掉，不能据此判断删除成功。
- * @param string $k setting 内键名（不存在也返回 TRUE，幂等）
- * @return true
- */
 $g_website = FALSE;
 /**
  * 兼容壳：website 命名空间单键读。全局 $g_website 为整档 memo，首访经

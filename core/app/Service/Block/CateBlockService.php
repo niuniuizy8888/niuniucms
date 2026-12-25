@@ -14,16 +14,19 @@ class CateBlockService
     {
         global $catelist;
         $type = empty($arr['type']) ? '' : $arr['type'];
-        $key  = block_key('cate_type', $type);
+        $vis  = \App\Service\Content\ContentVisibilityService::fingerprint();
+        $key  = block_key('cate_type', $type, 'vis' . $vis);
         return block_cache($key, 3600, function () use ($catelist, $type) {
+            $visibleIds = array_flip(\App\Service\Content\ContentVisibilityService::categoryIds());
+            $visibleMap = is_array($catelist) ? array_intersect_key($catelist, $visibleIds) : array();
             if ($type == "vod") {
-                $arrlist = arrlist_cond_orderby($catelist, array('model' => 0), array(), 1, 1000);
+                $arrlist = arrlist_cond_orderby($visibleMap, array('model' => 0), array(), 1, 1000);
             } elseif ($type == "art") {
-                $arrlist = arrlist_cond_orderby($catelist, array('model' => 1), array(), 1, 1000);
+                $arrlist = arrlist_cond_orderby($visibleMap, array('model' => 1), array(), 1, 1000);
             } else {
                 $arrlist = array();
             }
-            $arrlist = category_tree_format($arrlist);
+            $arrlist = \App\Service\Content\CateService::categoryTreeFormat($arrlist);
             return array_multisort_key($arrlist, 'rank', FALSE, 'cid');
         });
     }
@@ -37,12 +40,15 @@ class CateBlockService
         $cid  = empty($arr['cid']) ? '' : $arr['cid'];
         $cids = explode(",", $cid);
         $cids = array_filter_empty($cids);
-        $key  = block_key('type_cid', $cid);
+        $vis  = \App\Service\Content\ContentVisibilityService::fingerprint();
+        $key  = block_key('type_cid', $cid, 'vis' . $vis);
         return block_cache($key, 3600, function () use ($catelist, $cids) {
+            $visibleSet = array_flip(\App\Service\Content\ContentVisibilityService::categoryIds());
             $typelist = array();
             foreach ($cids as $_cid) {
-                if (isset($catelist[$_cid]) && is_array($catelist[$_cid])) {
-                    $typelist[] = $catelist[$_cid];
+                $id = intval($_cid);
+                if (isset($visibleSet[$id], $catelist[$id]) && is_array($catelist[$id])) {
+                    $typelist[] = $catelist[$id];
                 }
             }
             return $typelist;
@@ -59,12 +65,15 @@ class CateBlockService
         $cid  = empty($arr['cid']) ? '' : $arr['cid'];
         $cids = explode(",", $cid);
         $cids = array_filter_empty($cids);
-        $key  = block_key('cate_cids', $cid, 't' . $type);
+        $vis  = \App\Service\Content\ContentVisibilityService::fingerprint();
+        $key  = block_key('cate_cids', $cid, 't' . $type, 'vis' . $vis);
         return block_cache($key, 3600, function () use ($catelist, $cids) {
+            $visibleSet = array_flip(\App\Service\Content\ContentVisibilityService::categoryIds());
             $typelist = array();
             foreach ($cids as $_cid) {
-                if (isset($catelist[$_cid]) && is_array($catelist[$_cid])) {
-                    $typelist[] = $catelist[$_cid];
+                $id = intval($_cid);
+                if (isset($visibleSet[$id], $catelist[$id]) && is_array($catelist[$id])) {
+                    $typelist[] = $catelist[$id];
                 }
             }
             return $typelist;
@@ -80,7 +89,7 @@ class CateBlockService
         $ver = \App\Service\Content\KeywordService::cacheVersion();
         $key = block_key('hot_search', $n, 'v' . $ver);
         return block_cache($key, 3600, function () use ($n) {
-            return hot_search($n);
+            return \App\Service\Content\KeywordService::hotItems((array)_SERVER('conf'), max(1, intval($n ?: 20)));
         });
     }
 }

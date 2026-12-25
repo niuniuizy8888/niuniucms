@@ -19,8 +19,15 @@ trait ListAccessFilterTrait
     public static function listAccessFilter(&$list, $gid)
     {
         if (empty($list)) return NULL;
+        $isAdmin = defined('IN_ADMIN') && IN_ADMIN;
         foreach ($list as $id => $item) {
-            if (!\App\Service\Content\CateService::accessUser((int)($item['cid'] ?? 0), (int)$gid, 'allowread')) unset($list[$id]);
+            if (!\App\Service\Content\CateService::accessUser((int)($item['cid'] ?? 0), (int)$gid, 'allowread')) {
+                unset($list[$id]);
+                continue;
+            }
+            if (!$isAdmin && is_array($item) && !\App\Service\Content\ContentVisibilityService::videoVisible($item)) {
+                unset($list[$id]);
+            }
         }
     }
 }

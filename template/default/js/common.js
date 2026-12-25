@@ -250,7 +250,7 @@ $(function () {
     $("#trackToLeft").on("click", function () {
         var videoSourceTrack = $("#videoSourceTrack");
         var scollLeft = videoSourceTrack.scrollLeft();
-        var skewWidth = videoSourceTrack.find("#vodSource-1").outerWidth(true);
+        var skewWidth = videoSourceTrack.children("a").first().outerWidth(true) || 0;
         videoSourceTrack.scrollLeft(scollLeft - skewWidth);
         if (videoSourceTrack.scrollLeft() <= 0) {
         $(this).find("img").addClass("transparent");
@@ -261,7 +261,7 @@ $(function () {
     $("#trackToRight").on("click", function () {
         var videoSourceTrack = $("#videoSourceTrack");
         var scollLeft = videoSourceTrack.scrollLeft();
-        var skewWidth = videoSourceTrack.find("#vodSource-1").outerWidth(true);
+        var skewWidth = videoSourceTrack.children("a").first().outerWidth(true) || 0;
         videoSourceTrack.scrollLeft(scollLeft + skewWidth);
         if (
         videoSourceTrack.scrollLeft() >=
@@ -271,186 +271,181 @@ $(function () {
         }
         $("#trackToLeft").find("img").removeClass("transparent");
     });
-    const videoLength = $("#videoList").children().length
-    $("#episodeCountEnd").text(
-    videoLength >= 20
-        ? "20"
-        : videoLength
-    );
-    $(".videoEndLeavl").text($("#episodeCountEnd").text());
+    const videoLength = $("#videoList").children().length;
     if (videoLength < 2) {
-        $("#mobileVideoGroup-selected").hide()
+        $("#mobileVideoGroup-selected").hide();
     }
     $("#videoSelected").on("click", function () {
         $("#selectedList").toggleClass("hidden");
     });
+    function findActiveGroupIndex($children, skewLeave) {
+        let activeIdx = -1;
+        $children.each(function (idx) {
+            if ($(this).hasClass("style_selectedOptionCard__gDNFU") || $(this).find(".style_selectedOptionCard__gDNFU").length > 0) {
+                activeIdx = idx;
+                return false;
+            }
+        });
+        return activeIdx >= 0 ? Math.floor(activeIdx / skewLeave) : 0;
+    }
     // 初始化pc视频播放列表
     function initVideoList() {
-        // 偏移集数
         const skewLeave = 20;
-        const selectedLength = Math.ceil(
-        $("#videoList").children().length / skewLeave
-        );
+        const $children = $("#videoList").children();
+        const totalCount = $children.length;
+        const selectedLength = Math.ceil(totalCount / skewLeave);
+        const initialGroup = findActiveGroupIndex($children, skewLeave);
+        const initStart = totalCount > 0 ? initialGroup * skewLeave + 1 : 0;
+        const initEnd = totalCount > 0 ? Math.min((initialGroup + 1) * skewLeave, totalCount) : 0;
+        $("#episodeCountStart").text(initStart);
+        $("#episodeCountEnd").text(initEnd);
         if (selectedLength > 1) {
-        // 大于20集的不显示
-        $("#videoList").children().slice(skewLeave).hide();
+            $children.hide();
+            $children.slice(initialGroup * skewLeave, (initialGroup + 1) * skewLeave).show();
         }
         for (let i = 0; i < selectedLength; i++) {
-        const li = $("<li>", {
-            class:
-            i === 0
-                ? "style_radioOptionCard__ON4rV style_selectedOptionDropdownGroup__Na2am"
-                : "style_radioOptionCard__ON4rV cursor-pointer",
-            style: "width: 118px; margin-bottom: 0px;",
-        });
-
-        const label = $("<label>", {
-            for: "episodeGroup-0",
-            class: "flex flex-row space-x-1 cursor-pointer",
-        });
-
-        const span = $("<span>", {
-            class: "text-sm",
-            text: i * 20 + 1,
-        });
-
-        const span2 = $("<span>", {
-            class: "text-sm",
-            text: "-",
-        });
-
-        let span3 = $("<span>", {
-            class: "text-sm",
-            text: selectedLength <= 1 ? $("#episodeCountEnd").text() : (i + 1) * 20,
-        });
-        if (i === selectedLength - 1) {
-            const lastText = $("#videoList").children().last().find("a").text()
-            const splitText = lastText.replace(/[^0-9]/ig, '')
-            span3 = $("<span>", {
-            class: "text-sm",
-            text: splitText,
+            const groupStart = i * skewLeave + 1;
+            const groupEnd = Math.min((i + 1) * skewLeave, totalCount);
+            const li = $("<li>", {
+                class:
+                    i === initialGroup
+                        ? "style_radioOptionCard__ON4rV style_selectedOptionDropdownGroup__Na2am"
+                        : "style_radioOptionCard__ON4rV cursor-pointer",
+                style: "width: 118px; margin-bottom: 0px;",
             });
-        }
 
-        const span4 = $("<span>", {
-            class: "text-sm",
-            text: "",
-        });
+            const label = $("<label>", {
+                for: "episodeGroup-" + i,
+                class: "flex flex-row space-x-1 cursor-pointer",
+            });
 
-        label.append(span, span2, span3, span4);
+            const span = $("<span>", {
+                class: "text-sm",
+                text: groupStart,
+            });
 
-        li.append(label);
+            const span2 = $("<span>", {
+                class: "text-sm",
+                text: "-",
+            });
 
-        li.on("click", function () {
-            $(this).addClass("style_selectedOptionDropdownGroup__Na2am");
-            $(this)
-            .siblings()
-            .removeClass("style_selectedOptionDropdownGroup__Na2am");
+            const span3 = $("<span>", {
+                class: "text-sm",
+                text: groupEnd,
+            });
 
-            const i = $(this).index();
-            // 展示选中的集数
-            $("#videoList").children().hide();
-            $("#videoList")
-            .children()
-            .slice(i * skewLeave, (i + 1) * skewLeave)
-            .show();
+            const span4 = $("<span>", {
+                class: "text-sm",
+                text: "",
+            });
 
-            // 隐藏选集列表
-            $("#selectedList").toggleClass("hidden");
-            // 更新选集下拉菜单展示
-            $("#episodeCountStart").text(span.text());
-            $("#episodeCountEnd").text(span3.text());
-        });
+            label.append(span, span2, span3, span4);
+            li.append(label);
 
-        $("#selectedList").append(li);
+            li.on("click", function () {
+                $(this).addClass("style_selectedOptionDropdownGroup__Na2am");
+                $(this)
+                    .siblings()
+                    .removeClass("style_selectedOptionDropdownGroup__Na2am");
+
+                const idx = $(this).index();
+                $("#videoList").children().hide();
+                $("#videoList")
+                    .children()
+                    .slice(idx * skewLeave, (idx + 1) * skewLeave)
+                    .show();
+
+                $("#selectedList").toggleClass("hidden");
+                $("#episodeCountStart").text(groupStart);
+                $("#episodeCountEnd").text(groupEnd);
+            });
+
+            $("#selectedList").append(li);
         }
     }
 
     initVideoList();
     initMobileVideoList();
 
-    //  初始化移动端视频列表
+    // 初始化移动端视频列表
     function initMobileVideoList() {
-        // 偏移集数
         const skewLeave = 20;
-        const selectedLength = Math.ceil(
-        $("#mobileVideoWrap").children().length / skewLeave
-        );
+        const $mobileChildren = $("#mobileVideoWrap").children();
+        const $modalChildren = $("#mobileModalVideoWrap").children();
+        const totalCount = $mobileChildren.length;
+        const selectedLength = Math.ceil(totalCount / skewLeave);
+        const initialGroup = findActiveGroupIndex($mobileChildren, skewLeave);
+        const initStart = totalCount > 0 ? initialGroup * skewLeave + 1 : 0;
+        const initEnd = totalCount > 0 ? Math.min((initialGroup + 1) * skewLeave, totalCount) : 0;
+        $(".videoStartLeavl").text(initStart);
+        $(".videoEndLeavl").text(initEnd);
         if (selectedLength > 1) {
-        // 大于20集的不显示
-        $("#mobileVideoWrap").children().slice(skewLeave).hide();
-        $('#mobileModalVideoWrap').children().slice(skewLeave).hide();
+            $mobileChildren.hide();
+            $mobileChildren.slice(initialGroup * skewLeave, (initialGroup + 1) * skewLeave).show();
+            $modalChildren.hide();
+            $modalChildren.slice(initialGroup * skewLeave, (initialGroup + 1) * skewLeave).show();
         }
         for (let i = 0; i < selectedLength; i++) {
+            const groupStart = i * skewLeave + 1;
+            const groupEnd = Math.min((i + 1) * skewLeave, totalCount);
             const li = $("<li>", {
                 class:
-                i === 0
-                    ? "style_radioOptionCard__ON4rV style_selectedOptionDetailsCard__aACQa"
-                    : "style_radioOptionCard__ON4rV style_unselectedOptionDetailsCard__VSu96",
+                    i === initialGroup
+                        ? "style_radioOptionCard__ON4rV style_selectedOptionDetailsCard__aACQa"
+                        : "style_radioOptionCard__ON4rV style_unselectedOptionDetailsCard__VSu96",
             });
             const label = $("<label>", {
                 class: "flex flex-row space-x-1",
             });
-        
+
             const span = $("<span>", {
                 class: "text-sm",
-                text: i * 20 + 1,
+                text: groupStart,
             });
-        
+
             const span2 = $("<span>", {
                 class: "text-sm",
                 text: "-",
             });
-        
-            let span3 = $("<span>", {
+
+            const span3 = $("<span>", {
                 class: "text-sm",
-                text: (selectedLength <= 1 ? $("#episodeCountEnd").text() : (i + 1) * 20) + '集',
+                text: groupEnd + "集",
             });
-            if (i === selectedLength - 1) {
-                const lastText = $("#mobileModalVideoWrap").children().last().find("a").text()
-                const splitText = lastText.replace(/[^0-9]/ig, '')
-                span3 = $("<span>", {
-                class: "text-sm",
-                text: splitText + '集',
-                });
-            }
-        
+
             const span4 = $("<span>", {
                 class: "text-sm",
                 text: "",
             });
-        
+
             label.append(span, span2, span3, span4);
-        
             li.append(label);
-            
+
             li.on("click", function () {
                 $(this).removeClass("style_unselectedOptionDetailsCard__VSu96");
                 $(this).addClass("style_selectedOptionDetailsCard__aACQa");
                 $(this)
-                .siblings()
-                .removeClass("style_selectedOptionDetailsCard__aACQa")
-                .addClass("style_unselectedOptionDetailsCard__VSu96");
-        
-                const i = $(this).index();
-                // 展示选中的集数
+                    .siblings()
+                    .removeClass("style_selectedOptionDetailsCard__aACQa")
+                    .addClass("style_unselectedOptionDetailsCard__VSu96");
+
+                const idx = $(this).index();
                 $("#mobileModalVideoWrap").children().hide();
                 $("#mobileModalVideoWrap")
-                .children()
-                .slice(i * skewLeave, (i + 1) * skewLeave)
-                .show();
+                    .children()
+                    .slice(idx * skewLeave, (idx + 1) * skewLeave)
+                    .show();
                 $("#mobileVideoWrap").children().hide();
                 $("#mobileVideoWrap")
-                .children()
-                .slice(i * skewLeave, (i + 1) * skewLeave)
-                .show();
-                
-                // 更新选集下拉菜单展示
-                $(".videoStartLeavl").text(span.text().replace('集', ''));
-                $(".videoEndLeavl").text(span3.text().replace('集', ''));
+                    .children()
+                    .slice(idx * skewLeave, (idx + 1) * skewLeave)
+                    .show();
+
+                $(".videoStartLeavl").text(groupStart);
+                $(".videoEndLeavl").text(groupEnd);
             });
-            
-            $('#modalVideoSelected').append(li)
+
+            $("#modalVideoSelected").append(li);
         }
     }
 

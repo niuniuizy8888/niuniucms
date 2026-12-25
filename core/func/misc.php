@@ -48,11 +48,6 @@ function bull_longip()
     }
     return $longip;
 }
-/**
- * 输出消息（支持JSON或纯文本）
- * @param int $code 状态码
- * @param string $message 消息内容
- */
 // ============================================================================
 // [DISPLAY] 显示与消息函数
 // ============================================================================
@@ -169,26 +164,41 @@ function jump($message, $url = '', $delay = 3)
     $url = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', (string)$url));
     if ('' === $url) return $message;
     $isBack = ('back' === $url);
+    $isExternal = false;
     if ($isBack) {
         $url = 'javascript:history.back()';
     } else {
         // 先剥控制字符后再做外链识别，防 /\t/evil.com 或 ht\ttps:// 绕过；同时拒绝危险伪协议
         if (\App\Service\System\UrlSafetyService::isExternal($url)) {
+            $isExternal = true;
             if ($json) return $message;
+            $GLOBALS['_nncms_jump_meta'] = array(
+                'message' => (string)$message,
+                'url' => $url,
+                'delay' => max(1, min(30, intval($delay))),
+                'external' => true,
+            );
             return \App\Service\System\UrlSafetyService::renderJumpConfirm($message, $url, max(1, intval($delay)));
         }
         if (preg_match('/^[a-z][a-z0-9+.\-]*:/i', $url) && !preg_match('#^https?://#i', $url)) {
             $url = '/';
         }
     }
+    $GLOBALS['_nncms_jump_meta'] = array(
+        'message' => (string)$message,
+        'url' => $url,
+        'delay' => max(0, intval($delay)),
+        'external' => false,
+    );
     if ($json) {
         $GLOBALS['_nncms_jump_url'] = $url;
         return $message;
     }
     $js_url = json_encode($url, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     $html_url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+    $safe_msg = htmlspecialchars((string)$message, ENT_QUOTES, 'UTF-8');
     $htmladd = '<script>setTimeout(function() {window.location=' . $js_url . '}, ' . (max(0, intval($delay)) * 1000) . ');</script>';
-    return '<a href="' . $html_url . '">' . $message . '</a>' . $htmladd;
+    return '<a href="' . $html_url . '">' . $safe_msg . '</a>' . $htmladd;
 }
 /**
  * UTF-8 字符数（mb_strlen 封装，编码固定 'UTF-8'）
@@ -209,6 +219,22 @@ function xn_strlen($s)
 function xn_substr($s, $start, $len)
 {
     return mb_substr($s, $start, $len, 'UTF-8');
+}
+
+/**
+ * 正文摘要：先去标签再截取（先截会只剩图片标签），截断处不留半个 HTML 实体。
+ * 只取正文前段处理，长文章不必整篇过滤。
+ */
+function content_summary($html, int $len = 120): string
+{
+    $html = preg_replace('#<(script|style)\b.*?</\1\s*>#is', '', mb_substr((string)$html, 0, 20000, 'UTF-8')) ?? '';
+    // 段落、换行、标题、列表项之间补一个空格，去标签后相邻两段的文字不会粘在一起
+    // filter_all_html 会把连续空格整段删掉，所以先把空白压成单个空格；保留斜杠（「HD/中字」「1/2」）
+    $html = preg_replace('#<(?:br|/?(?:p|div|h[1-6]|li|tr|td|th|blockquote|section|article))\b[^>]*>#i', ' ', $html) ?? $html;
+    $html = preg_replace('/(?:\s|&nbsp;)+/u', ' ', $html) ?? $html;
+    $text = trim(filter_all_html($html, true));
+    if (mb_strlen($text, 'UTF-8') <= $len) return $text;
+    return (string)preg_replace('/&\#?\w{0,10}$/', '', xn_substr($text, 0, $len));
 }
 /**
  * 宽容 JSON 编码：PHP 5.4 及以上直接走内置 json_encode，固定带
@@ -387,11 +413,6 @@ function humansize($num)
         return $num . 'B';
     }
 }
-/**
- * 获取客户端IP地址
- * 开启CDN时信任 CDN 转发的头信息
- * @return string IP地址
- */
 // 不安全的获取 IP 方式，在开启 CDN 的时候，如果被人猜到真实 IP，则可以伪造。
 /**
  * 记录日志（原注释「日志记录」）：兼容壳，转发 `App\Service\System\LoggerService::write()`，
@@ -554,12 +575,15 @@ function http_referer()
     if (strpos($referer, url('user-login')) !== false || strpos($referer, url('user-logout')) !== false || strpos($referer, url('user-create')) !== false) {
         $referer = http_url_path();
     }
-    // 安全过滤：先剥控制字符，再拒非 http(s) scheme、协议相对 // / /\ 与跨主机（含端口归一）
+    // 安全过滤：先剥控制字符，再拒反斜杠（防 https://evil.com\@site.com / /\evil）、userinfo、非 http(s) scheme、无 host 的畸形 scheme（http:evil）与跨主机（含端口归一）
     $probe = (string)preg_replace('/[\x00-\x20\x7F]/', '', $referer);
     $parse_url = @parse_url($probe);
     if (FALSE === $parse_url
-        || (isset($parse_url['scheme']) && !in_array(strtolower($parse_url['scheme']), array('http', 'https'), TRUE))
+        || str_contains($probe, '\\')
+        || isset($parse_url['user'])
+        || isset($parse_url['pass'])
         || preg_match('#^[/\\\\]{2}#', $probe)
+        || (isset($parse_url['scheme']) && (!in_array(strtolower($parse_url['scheme']), array('http', 'https'), TRUE) || !preg_match('#^https?://#i', $probe) || empty($parse_url['host'])))
     ) {
         return './';
     }
@@ -568,7 +592,10 @@ function http_referer()
         $refScheme = strtolower((string)($parse_url['scheme'] ?? 'http'));
         $refPort = isset($parse_url['port']) ? (int)$parse_url['port'] : ($refScheme === 'https' ? 443 : 80);
         $selfRaw = (string)($_SERVER['HTTP_HOST'] ?? '');
-        $selfScheme = (function_exists('http_is_https') && http_is_https()) ? 'https' : 'http';
+        if (function_exists('http_host_allowed') && !http_host_allowed($selfRaw)) {
+            return './';
+        }
+        $selfScheme = http_is_https() ? 'https' : 'http';
         $selfParsed = @parse_url($selfScheme . '://' . $selfRaw);
         $selfHost = is_array($selfParsed) ? strtolower(trim((string)($selfParsed['host'] ?? ''), '[]')) : '';
         $selfPort = (is_array($selfParsed) && isset($selfParsed['port'])) ? (int)$selfParsed['port'] : ($selfScheme === 'https' ? 443 : 80);
@@ -603,6 +630,8 @@ function http_referer()
 function check_runlevel()
 {
     global $conf, $method, $gid;
+    // 后台有自己的登录与权限门禁，命令行只跑站长自己的任务：站点关闭/只读只约束前台访客
+    if ((defined('IN_ADMIN') && IN_ADMIN) || PHP_SAPI === 'cli') return;
     $rules = array(
         'user' => array('login', 'create', 'logout', 'sendinitpw', 'resetpw', 'resetpw_sendcode', 'resetpw_complete', 'synlogin')
     );
@@ -662,20 +691,16 @@ function message($code, $message, $extra = array())
         }
         unset($GLOBALS['_nncms_jump_url']);
     }
-    if (is_string($message) && preg_match('#<script>setTimeout\(function\(\) \{window\.location=("(?:[^"\\\\<]|\\\\u[0-9a-fA-F]{4}|\\\\/)+"|\'[^<\'\\\\]*\')\}, (\d+)\);</script>#s', $message, $_m)) {
-        $_rawLoc = $_m[1];
-        $_delayMs = intval($_m[2]);
-        $_jurl = ($_rawLoc[0] === '"')
-            ? (string)json_decode($_rawLoc, true)
-            : substr($_rawLoc, 1, -1);
-        $_jurl = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', $_jurl));
-        if (preg_match('#^(.*?)<div class="jump-external"[\s\S]*?</div>#s', $message, $_extMatch)
-            && preg_match('#^https?://#i', $_jurl)
-            && \App\Service\System\UrlSafetyService::isExternal($_jurl)) {
-            $_plainText = html_entity_decode(trim(strip_tags((string)$_extMatch[1])), ENT_QUOTES, 'UTF-8');
-            $arr['message'] = $_plainText;
+    // 优先消费 jump() 写入的结构化跳转元数据，避免对远端消息正文做正则解析导致跳转目标被伪造
+    if (!empty($GLOBALS['_nncms_jump_meta']) && is_array($GLOBALS['_nncms_jump_meta'])) {
+        $_jm = $GLOBALS['_nncms_jump_meta'];
+        unset($GLOBALS['_nncms_jump_meta']);
+        $_jurl = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', (string)($_jm['url'] ?? '')));
+        $_delaySec = max(0, min(30, intval($_jm['delay'] ?? 3)));
+        if (!empty($_jm['external']) && preg_match('#^https?://#i', $_jurl) && \App\Service\System\UrlSafetyService::isExternal($_jurl)) {
+            $arr['message'] = (string)($_jm['message'] ?? '');
             $_safeExtUrl = htmlspecialchars($_jurl, ENT_QUOTES, 'UTF-8');
-            $_delaySec = max(1, min(30, intval(round($_delayMs / 1000))));
+            $_delaySec = max(1, $_delaySec);
             $arr['jump_confirm_html'] = '<div class="jump-external" style="padding:12px 0;word-break:break-all;">'
                 . '<p style="margin:0 0 8px;color:#856404;">即将离开本站，前往外部链接：</p>'
                 . '<p style="margin:0 0 12px;font-size:13px;color:#666;">' . $_safeExtUrl . '</p>'
@@ -697,9 +722,8 @@ function message($code, $message, $extra = array())
             if ($_jurl_ok) {
                 $arr['jump_url'] = $_jurl;
                 $_safeJsUrl = json_encode($_jurl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-                $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . max(0, $_delayMs) . ');</script>';
-                $_msg_noscript = preg_replace('#<script\b[^>]*>.*?</script>#is', '', $message);
-                $arr['message'] = trim(strip_tags((string)$_msg_noscript));
+                $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . ($_delaySec * 1000) . ');</script>';
+                $arr['message'] = (string)($_jm['message'] ?? '');
             }
         }
     }
@@ -761,22 +785,35 @@ function message($code, $message, $extra = array())
  */
 function xn_lock_start($lockname = '', $life = 10)
 {
-    global $conf, $time;
-    // 上线前安全审计修复（F-16）：锁名白名单——$lockname 直拼缓存路径，
-    // 含 ../ 时可穿越出 runtime/cache 写/删任意 lock_*.lock（当前全站调用方均为常量名，防未来误用）。
+    global $conf;
     $lockname = preg_replace('#[^A-Za-z0-9_-]#', '', (string)$lockname);
     $lockfile = $conf['cache_path'] . 'lock_' . $lockname . '.lock';
+    $now = time();
+    // 原子排他创建（O_CREAT|O_EXCL），消除并发 is_file + file_put_contents TOCTOU 竞态
+    $fp = @fopen($lockfile, 'xb');
+    if ($fp !== FALSE) {
+        $written = @fwrite($fp, (string)$now);
+        @fclose($fp);
+        return $written !== FALSE ? $written : 1;
+    }
+    clearstatcache(true, $lockfile);
     if (is_file($lockfile)) {
-        // 大于 $life 秒，删除锁
-        if ($time - filemtime($lockfile) > $life) {
-            xn_unlink($lockfile);
-        } else {
-            // 锁存在，上锁失败。
-            return FALSE;
+        $mtime = @filemtime($lockfile);
+        if ($mtime !== FALSE && ($now - $mtime) > $life) {
+            // 原子重命名回收过期锁，仅胜出进程重新抢占创建
+            $stale = $lockfile . '.stale.' . getmypid() . '.' . mt_rand(1000, 9999);
+            if (@rename($lockfile, $stale)) {
+                @unlink($stale);
+                $fp2 = @fopen($lockfile, 'xb');
+                if ($fp2 !== FALSE) {
+                    $written = @fwrite($fp2, (string)$now);
+                    @fclose($fp2);
+                    return $written !== FALSE ? $written : 1;
+                }
+            }
         }
     }
-    $r = file_put_contents($lockfile, $time, LOCK_EX);
-    return $r;
+    return FALSE;
 }
 /**
  * 删除锁（原注释「删除锁」）：按与 xn_lock_start() 完全相同的拼名规则（`cache_path` + `lock_` 前缀 +
@@ -796,78 +833,6 @@ function xn_lock_end($lockname = '')
     xn_unlink($lockfile);
 }
 include CORE_PATH . 'lib/html_safe.php';
-/**
- * 前台访问 view 目录（模板资源目录 conf['view_url']，出厂 template/）的 URL 前缀，
- * 「支持分离」= 模板目录可以挂到独立地址/子目录上，因此前缀要跟着伪静态形态变
- * （原注释：前台访问 view 目录下文件路径/支持分离）。
- * 规则：conf['url_rewrite_on'] 大于 1（开了伪静态）才前置 conf['path']，否则直接返回 view_url；
- * 结果按 static 键 view_path 缓存到请求结束，同一请求内只算一次。
- * ⚠ 值取自 _SERVER('conf') 门面（§二.5），不读物理 config.php 的副本。
- * ⚠ 本函数与 admin_view_path()/admin_attach_path() 在当前仓库里**都没有调用点**
- * （conf['attach_on'] 的注释仍引用它们），属遗留的前台路径 helper；改动前先确认是否还留作插件用。
- * @return string 模板资源 URL 前缀（如 `template/` 或 `<站点路径>template/`）；不保证结尾带斜杠，
- *                 取决于 conf['view_url'] 自身的写法
- */
-function view_path()
-{
-    static $path = array();
-    if (isset($path['view_path'])) return $path['view_path'];
-    $conf = _SERVER('conf');
-    $conf_path = $conf['url_rewrite_on'] > 1 ? $conf['path'] : '';
-    $path['view_path'] = $conf_path . $conf['view_url'];
-    return $path['view_path'];
-}
-/**
- * 后台访问 view 目录（模板资源目录）的相对路径前缀（原注释「后台访问 view 目录下文件路径/支持分离」）：
- * 后台页面在 `.../core/admin/xxx` 层级下，所以 conf['view_url'] 恰好是出厂值 `view/` 形态时要前置 `../`
- * 抬一级，否则（站点装在子目录、或 view_url 已是绝对/改写过的值）原样返回。
- * 与前台 view_path() 的差别就在这里：前台不看目录层级，后台靠「../」补偿相对深度；
- * 结果同样按 static 键缓存到请求结束。
- * ⚠ 上方那行「附件路径/支持分离 $attach_on 为传入标识，默认不传入读取 $conf['attach_on']」是
- * 相邻的附件路径 helper 被移走后留下的错位注释（本函数不读 attach_on，也没有 $attach_on 形参）；
- * attach_on 的语义现在由下面的 admin_attach_path() 承担。
- * ⚠ 本函数在当前仓库无调用点（与 view_path()/admin_attach_path() 同属遗留 helper）。
- * @return string 后台页面可用的 view 目录相对路径（如 `../view/` 或原样的 conf['view_url']）
- */
-function admin_view_path()
-{
-    static $path = array();
-    if (isset($path['admin_view_path'])) return $path['admin_view_path'];
-    $conf = _SERVER('conf');
-    $path['admin_view_path'] = 'view/' == $conf['view_url'] ? '../' . $conf['view_url'] : $conf['view_url'];
-    return $path['admin_view_path'];
-}
-/**
- * 后台页面引用附件（upload 目录）时用的相对路径前缀：
- *  - conf['attach_on'] 为 0（附件未与站点分离）时返回「回一级」的前缀——伪静态未开到 2 以上给 `../`，
- *    已开伪静态（URL 少一级目录）给不带尾斜杠的 `..`，两种形态对应不同的目录深度；
- *  - attach_on 非 0（附件/云存储分离，见 conf 注释）时返回空串 ⇒ 附件地址由调用方用绝对 URL 拼，
- *    本前缀不再参与。
- * 结果按 static 键缓存到请求结束（注意缓存前先置空再算，所以异常路径也会固化一个空串）。
- * ⚠ 紧邻的两行原注释「后台处理头像或主题缩略图、自定义图标」「后台处理内容图、附件路径」是相邻
- * helper（头像/缩略图/内容图取路径）被移走后留下的错位说明，本函数只做上面这一件事。
- * ⚠ 本函数与 view_path()/admin_view_path() 在当前仓库均无调用点；conf['attach_on'] 的说明仍引用它，
- * 现存同类能力请走 StorageService/file_path() 一侧。
- * @return string 相对路径前缀：`../`、`..` 或空串（附件分离/未命中分支）
- */
-function admin_attach_path()
-{
-    global $conf;
-    static $cache = array();
-    $key = 'admin_attach_path';
-    if (isset($cache[$key])) return $cache[$key];
-    $cache[$key] = '';
-    // 未分离图片
-    if (0 == $conf['attach_on']) {
-        // 伪静态 1 追加 ../
-        if ($conf['url_rewrite_on'] < 2) {
-            $cache[$key] = '../';
-        } else {
-            $cache[$key] = '..';
-        }
-    }
-    return $cache[$key];
-}
 /*
  * @param $uid 当前用户UID
  * @param $token 获取的token
@@ -877,15 +842,6 @@ function admin_attach_path()
  */
 // 格式化数字 1k
 //---------------表单安全过滤---------------
-/**
- * 安全获取表单参数（支持多维数组）
- * @param string|int $key 参数名
- * @param mixed $defval 默认值
- * @param array $filter 需要按字符串处理的key数组，如 array('name','message')
- * @param bool $htmlspecialchars 是否进行HTML转义
- * @param bool $addslashes 是否转义引号
- * @return array|string|int 过滤后的参数值
- */
 /*
  * 专门处理表单多维数组安全过滤 指定最终级一维数组key为字符串安全处理
     $filter 为需要按照字符串处理的key数组 array('key1','key2')
@@ -902,19 +858,6 @@ function admin_attach_path()
  * @return string
  */
 /**
- * 检查插件是否已安装并启用
- * 支持 plugin/ 和 addons/ 两种目录结构
- * @param string $dir 插件目录名
- * @param string $file 可选，读取插件内指定文件内容
- * @param bool $return 返回文件内容时是否进行 HTML 转义
- * @return bool|string 插件启用状态或文件内容
- */
-/**
- * 获取插件信息（从 conf.json 读取）
- * @param string $dir 插件目录名
- * @return array|false 插件配置数组，失败返回 FALSE
- */
-/**
  * UA 设备探测，返回设备码（原注释口径：**0=pc、1=wechat、2=pad、3=mobile**）。
  * 判定按优先级短路：UA 含 MicroMessenger 记 1；含 pad/Pad 记 2；
  * 否则命中 `HTTP_X_WAP_PROFILE`、`HTTP_VIA` 含 wap、或 UA 含 phone/mobile/ipod 记 3；都不沾记 0。
@@ -927,7 +870,7 @@ function admin_attach_path()
  */
 function get_device()
 {
-    $agent = _SERVER('HTTP_USER_AGENT');
+    $agent = (string)_SERVER('HTTP_USER_AGENT');
     static $cache = array();
     $md5 = md5($agent);
     if (isset($cache[$md5])) return $cache[$md5];
@@ -1015,46 +958,6 @@ function https_request($url, $post = '', $cookie = '', $timeout = 30, $ms = 0, $
     // The handle is automatically closed when it goes out of scope.
     return $output;
 }
-/**
- * 递归扫描目录并**直接 echo** 可疑脚本文件（原注释「搜索目录下的文件 比对文件后缀」）：
- * scandir 逐项走，`.`/`..` 跳过，子目录递归自身，文件的扩展名（file_ext() 取、转小写）命中
- * php / asp / jsp / cgi / exe / dll 之一就打印「异常文件：+路径」。用途是手工排查可疑脚本与
- * 遗留可执行文件（红线 §二.7/§二.10 的「可写目录禁执行 PHP」自检可以借它一把）。
- *
- * ⚠ 现状与边界，接手前必读：
- *  - **无任何调用点**（只有自身递归），属手工/调试工具；不要把它接进 Web 请求路径：
- *    输出没有转义、路径是服务器绝对路径（泄露敏感信息，§二.10），大目录还会跑满执行时间；
- *  - 只比扩展名，不看内容/MIME，判不出的变形（如 phtml、phar、大小写混排以外的绕过名）不算检出；
- *  - 不跟随软链判定、不做权限与体积统计，也不返回任何结果（无 return，靠 echo 呈现）。
- * ⚠ 紧邻上一行「计算字串宽度：剧中对齐(字体大小/字串内容/字体链接/背景宽度/倍数)」是相邻函数
- * 被移除后留下的错位注释（全仓已无该宽度计算 helper），与本函数无关。
- * @param string $path 起始目录路径（取证：调用点传 APP_PATH 一类的绝对目录串；非目录时函数静默返回）
- * @return void 无返回值（检出项直接 echo）
- */
-function search_directory($path)
-{
-    if (is_dir($path)) {
-        $paths = scandir($path);
-        foreach ($paths as $val) {
-            $sub_path = $path . '/' . $val;
-            if ('.' == $val || '..' == $val) {
-                continue;
-            } else if (is_dir($sub_path)) {
-                //echo '目录名:' . $val . '<br/>';
-                search_directory($sub_path);
-            } else {
-                //echo ' 最底层文件: ' . $path . '/' . $val . ' <hr/>';
-                $ext = strtolower(file_ext($sub_path));
-                if (in_array($ext, array('php', 'asp', 'jsp', 'cgi', 'exe', 'dll'), TRUE)) {
-                    echo '异常文件：' . $sub_path . ' <hr/>';
-                }
-            }
-        }
-    }
-}
-// 一维数组转字符串 $sign待签名字符串 $url为urlencode转码GET参数字符串
-// Array to xml array('appid' => 'appid', 'code' => 'success')
-// Xml to array
 $g_dir_file = FALSE;
 // 无 Notice 方式的获取超级全局变量中的 key
 //字符编码转换
@@ -1062,10 +965,6 @@ $g_dir_file = FALSE;
 
 // ==== Route Helpers (extracted from route/vod.php + route/play.php) ====
 
-/**
- * Ensure video has tags (auto-generate from metadata) and fetch related videos.
- * Extracted from duplicated logic in route/vod.php and route/play.php .
- */
 // ============================================================================
 // [ROUTE] 路由辅助函数
 // ============================================================================
@@ -1081,7 +980,7 @@ $g_dir_file = FALSE;
 function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, $items, $conf, $extra = array()) {
     // 修复：模板头部 {if:(group_access($gid, 'intoadmin'))}（后台入口）在本函数作用域内读不到 $gid/$admin_entry——
     // 分类/列表页管理员看不到「后台管理」入口，且每次渲染刷 Undefined variable $gid 警告
-    global $json, $seo, $api_json, $cate_nav, $path_tpl, $nncms, $search_url, $user_logout, $pku_url, $nav_active, $nav_route, $nav_home, $nav_pku, $uid, $gid, $user, $admin_entry;
+    global $json, $seo, $api_json, $cate_nav, $path_tpl, $nncms, $search_url, $user_logout, $user_logout_token, $pku_url, $nav_active, $nav_route, $nav_home, $nav_pku, $uid, $gid, $user, $admin_entry, $lang, $sitemap_url;
     $_SESSION['cid'] = $cid;
     $_SESSION['num'] = $num;
     $_SESSION['page'] = $page;
@@ -1124,7 +1023,6 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     $req_year = array_value($extra, 'req_year', '');
     $cup = array_value($extra, 'cup', $cate['cup'] ?? 0);
     $pageurl = str_replace('{page}', $page, $page_url);
-    $adlist = $adlist;
 
     if ($json) {
         $api_json['cid'] = $cid;
@@ -1146,69 +1044,38 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     }
 }
 
-/**
- * 页面级缓存-起点：命中直接输出并返回 TRUE，未命中开启输出缓冲返回 FALSE
- * 仅 DEBUG=0 线上模式启用；双层防御 !== null && !== false，避免缓存驱动异常导致空白页
- * @param string $cacheKey 缓存键
- * @param callable|null $onHit 命中输出前的回调（如设置响应头）
- * @return bool TRUE=命中已输出
- */
 // ============================================================================
 // [CACHE] 页面缓存函数
 // ============================================================================
 
 /**
- * page_cache 键成分归一（上线审核轮 P1-5）：
- * 旧键=md5(原始 REQUEST_URI)——扫描器对真实路由追加随机参数即造无界新键（每键一次完整渲染+回填）。
- * 归一只保留路由层真实消费的查询段：
- *   ① 裸 token 段（本站路由主形态 ?user-login.html / ?vodplay-…html；路由不命中根本到不了缓存调用，键空间天然有界）；
- *   ② 数字命名段（?0=…&1=… param 式路由）；
- *   ③ 命名参数白名单（分页/搜索词）。
+ * page_cache 键成分归一：路径 + 路由真正读取到的参数，其余查询参数一律不入键
+ * （否则扫描器追加随机参数即可造无界新键）。
+ * 参数取自 core.php 合并完成的 $_REQUEST，与 param() 看到的完全一致；不再自行切分原始查询串——
+ * `?%32=3`、`?+2=3`、`?list-1.html?2=3` 这类写法两边解析不同，会把别的页写进正常地址的缓存。
+ *   ① 数字键 0..63（param(N) 路由段，xn_request_merge 已丢弃更大的下标）；
+ *   ② 命名白名单：page/p/cid（intval）、keyword。json 由调用方以 _j 档位入键。
  * ⚠ 未来任何影响渲染结果的具名 query 参数必须同步白名单，否则不同参数页面会共享同一缓存。
  */
-function page_cache_uri_key($uri)
+function page_cache_uri_key($uri, $params = NULL)
 {
-    // 安全审查 U-3（2026-10-24）收紧：键只含路由真实消费的成分，其余一律丢弃——
-    //   ① 裸 token：只在路径无路由段（以 / 结尾或 *.php 入口）时保留**第一个**（?vod-1.html 形态的路由本体）；
-    //      其后的裸 token 经 parse_str 只会变成无人读取的具名空参数，不入键；
-    //   ② 数字命名段 0..63（param(N) 式路由；更大的下标无路由读取）；
-    //   ③ 命名白名单：page/p（intval）、cid（intval）、keyword（>64 字节摘要化）。
-    //      wd/q/k/jsoncallback 全仓无读取点，删除；json 已由调用方以 _j 档位入键，删除。
-    // ⚠ 未来任何影响渲染结果的具名 query 参数必须同步白名单，否则不同参数页面会共享同一缓存。
-    $uri = (string)$uri;
-    $q = strpos($uri, '?');
-    if (FALSE === $q) return strlen($uri) > 256 ? md5($uri) : $uri;
-    $path = substr($uri, 0, $q);
-    $query = substr($uri, $q + 1);
+    $path = explode('?', (string)$uri, 2)[0];
     if (strlen($path) > 256) $path = md5($path);
-    if ('' === $query) return $path;
-    $last = (string)substr($path, (int)strrpos('/' . $path, '/'));
-    $routeInQuery = ('' === $last || '.php' === substr($last, -4));
+    is_array($params) or $params = $_REQUEST;
     $keep = array();
-    $bareTaken = FALSE;
-    foreach (explode('&', $query) as $kv) {
-        if ('' === $kv) continue;
-        $eq = strpos($kv, '=');
-        $k = FALSE === $eq ? $kv : substr($kv, 0, $eq);
-        $v = FALSE === $eq ? NULL : substr($kv, $eq + 1);
-        if (preg_match('/^\d{1,2}$/', $k) && (int)$k < 64) {
-            $keep[] = $k . '=' . (NULL === $v ? '' : (strlen($v) > 64 ? substr(md5($v), 0, 16) : $v));
-            continue;
+    foreach ($params as $k => $v) {
+        if (!is_int($k) && !in_array($k, array('page', 'p', 'cid', 'keyword'), TRUE)) continue;
+        if (is_array($v)) {
+            $v = md5(serialize($v));
+        } elseif (is_int($k) || 'keyword' === $k) {
+            $v = (string)$v;
+            $v = strlen($v) > 64 ? md5($v) : rawurlencode($v);
+        } else {
+            $v = intval($v);
         }
-        if (NULL === $v) {
-            if ($routeInQuery && !$bareTaken) {
-                $bareTaken = TRUE;
-                $keep[] = strlen($kv) > 128 ? md5($kv) : $kv;
-            }
-            continue;
-        }
-        $lk = strtolower($k);
-        if ('page' === $lk || 'p' === $lk || 'cid' === $lk) {
-            $keep[] = $lk . '=' . intval($v);
-        } elseif ('keyword' === $lk) {
-            $keep[] = 'keyword=' . (strlen($v) > 64 ? md5($v) : $v);
-        }
+        $keep[$k] = $k . '=' . $v;
     }
+    ksort($keep, SORT_STRING);
     $key = $path . (array() === $keep ? '' : '?' . implode('&', $keep));
     return strlen($key) > 256 ? ($path . '?' . md5($key)) : $key;
 }
@@ -1263,7 +1130,7 @@ function page_cache_unpack($cached)
  * 内容版本令牌（内容写失效专项 R6-04）
  *
  * 背景：页缓存同时落 nncms_cache 表 / Redis db1 / **各 FPM worker 独立 APCu 段**，
- * 内容写后无法逐键删除其他 worker 的 APCu 条目（见 CLAUDE.md 永久结论「页缓存多层独立」）。
+ * 内容写后无法逐键删除其他 worker 的 APCu 条目。
  * 解法：把版本号并进页缓存键——写入侧推进版本，所有 worker 随即查不到旧键（旧键按 TTL 自然过期），
  * 从而跨 worker 即时失效，无需枚举删除。
  *
@@ -1282,10 +1149,27 @@ function page_cache_version()
     return $ver;
 }
 
-/** 页缓存键叠加内容版本 + 站群站点（start/end 必须同口径） */
+/**
+ * 页码是否超出末页（第 1 页永远有效，没有内容也不算越界）。
+ * 越界页应回 404：照常输出空页或末页内容，会让搜索引擎收录无限多个页码。
+ */
+function page_out_of_range($page, $num, $pagesize): bool
+{
+    if ($pagesize <= 0) return false;
+    return $page > 1 && $page > (int)ceil($num / $pagesize);
+}
+
+/** 页缓存键叠加内容版本 + 站群站点 + 终端分桶（start/end 必须同口径） */
 function page_cache_vkey($cacheKey)
 {
-    return $cacheKey . page_cache_site_suffix() . '_cv' . page_cache_version();
+    $devSuffix = '';
+    $tplMode = intval($GLOBALS['config']['setting']['tpl_mode'] ?? 0);
+    if ($tplMode > 0 && function_exists('get_device')) {
+        $det = intval(get_device());
+        $bucket = $det === 0 ? 'pc' : (($tplMode === 2 && $det === 2) ? 'pad' : 'm');
+        $devSuffix = '_d' . $bucket;
+    }
+    return $cacheKey . page_cache_site_suffix() . $devSuffix . '_cv' . page_cache_version();
 }
 
 /**
@@ -1295,24 +1179,21 @@ function page_cache_vkey($cacheKey)
  */
 function page_cache_site_suffix()
 {
-    static $suffix = NULL;
-    if (NULL !== $suffix) return $suffix;
-    // 上线前审计 WEB-01：所有站点页缓存键都带 Host 后缀（不只站群），避免 Host 头投毒污染共享缓存
-    $host = '';
-    if (function_exists('get_host_name')) {
-        $host = (string)get_host_name();
+    // 所有站点页缓存键直接对完整基址 http_url_path()（协议 + 主机 + 有效端口 + 子目录）做摘要，
+    // 确保带端口与无端口、不同协议或不同站群域名严格分键，避免端口剥离不一致造成同键缓存投毒。
+    $base = function_exists('http_url_path') ? (string)http_url_path() : '';
+    if ('' === $base) {
+        $host = function_exists('get_host_name') ? (string)get_host_name() : '';
+        if ('' === $host) $host = (string)($GLOBALS['hosts'] ?? '');
+        if ('' === $host) {
+            $raw = (string)($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? 'default');
+            $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $raw);
+        }
+        if ('' === $host) $host = 'default';
+        $scheme = http_is_https() ? 'https' : 'http';
+        $base = $scheme . '://' . strtolower($host) . '/';
     }
-    if ('' === $host) {
-        $host = (string)($GLOBALS['hosts'] ?? '');
-    }
-    if ('' === $host) {
-        $raw = (string)($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? 'default');
-        $host = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $raw);
-    }
-    if ('' === $host) $host = 'default';
-    $scheme = (function_exists('http_is_https') && http_is_https()) ? 'https' : 'http';
-    $suffix = '_h' . substr(md5($scheme . '|' . strtolower($host)), 0, 12);
-    return $suffix;
+    return '_h' . substr(md5(strtolower($base)), 0, 12);
 }
 
 /**
@@ -1349,20 +1230,73 @@ function page_cache_host_cacheable(): bool
     if ($rawHost === '') {
         return true;
     }
-    if (function_exists('http_host_allowed') && !http_host_allowed($rawHost)) {
+    // 站群主域名、cookie_domain 下未登记的子域可以访问但不进整页缓存：子域名可任意编造，收录会写爆缓存
+    if (function_exists('http_host_match') && in_array(http_host_match($rawHost), array('', 'site', 'cookie'), true)) {
         return false;
     }
     $conf = function_exists('_SERVER') ? _SERVER('conf') : ($GLOBALS['conf'] ?? array());
+    // 兼容 [IPv6]:port、裸 IPv6 与 host:port 拆分，拒绝尾点（example.com.）及与 SERVER_PORT 不符的任意伪造端口（防同键投毒）
+    $reqName = $rawHost;
+    $reqPort = 0;
+    if (preg_match('/^\[([^\]]+)\](?::(\d+))?$/', $rawHost, $hm)) {
+        $reqName = $hm[1];
+        $reqPort = isset($hm[2]) ? (int)$hm[2] : 0;
+    } elseif (substr_count($rawHost, ':') === 1 && preg_match('/^([^:]+):(\d+)$/', $rawHost, $hm)) {
+        $reqName = $hm[1];
+        $reqPort = (int)$hm[2];
+    }
+    if (str_ends_with($reqName, '.')) {
+        return false;
+    }
+    $srvPort = (int)($_SERVER['SERVER_PORT'] ?? 0);
+    $isHttps = http_is_https(is_array($conf) ? $conf : array());
+    $nativeHttps = http_is_native_https();
+    $proxiedHttps = ($isHttps && !$nativeHttps);
+    $defaultPort = $isHttps ? 443 : 80;
+    if ($reqPort > 0 && (($proxiedHttps && $reqPort !== $defaultPort) || (!$proxiedHttps && $srvPort > 0 && $reqPort !== $srvPort))) {
+        $explicitPortOk = false;
+        if (is_array($conf)) {
+            $cfgHosts = array();
+            if (!empty($conf['site_host'])) $cfgHosts[] = (string)$conf['site_host'];
+            if (!empty($conf['allowed_hosts'])) {
+                $rawAh = $conf['allowed_hosts'];
+                $cfgHosts = array_merge($cfgHosts, is_array($rawAh) ? $rawAh : preg_split('/[\s,]+/', (string)$rawAh, -1, PREG_SPLIT_NO_EMPTY));
+            }
+            $lowRaw = strtolower($rawHost);
+            foreach ($cfgHosts as $ch) {
+                if (strtolower(trim((string)$ch)) === $lowRaw) {
+                    $explicitPortOk = true;
+                    break;
+                }
+            }
+        }
+        if (!$explicitPortOk) {
+            return false;
+        }
+    }
+    $reqName = strtolower(rtrim($reqName, '.'));
     $hasExplicitAllow = is_array($conf) && (!empty($conf['site_host']) || !empty($conf['allowed_hosts']));
     if (!$hasExplicitAllow) {
-        $srvName = strtolower(rtrim(preg_replace('/:\d+$/', '', trim((string)($_SERVER['SERVER_NAME'] ?? ''))), '.'));
-        if ($srvName !== '' && !in_array($srvName, array('_', '*', '0.0.0.0', '::', 'localhost', '127.0.0.1'), true)) {
-            $reqName = strtolower(rtrim(preg_replace('/:\d+$/', '', $rawHost), '.'));
-            $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
-            $inDomainMap = !empty($domain['site']) && is_array($domain['site']) && isset($domain['site'][$reqName]);
-            if ($reqName !== $srvName && !$inDomainMap) {
-                return false;
-            }
+        $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
+        $inDomainMap = !empty($domain['site']) && is_array($domain['site']) && isset($domain['site'][$reqName]);
+        if ($inDomainMap) {
+            return true;
+        }
+        $srvRaw = trim((string)($_SERVER['SERVER_NAME'] ?? ''));
+        $srvName = $srvRaw;
+        if (preg_match('/^\[([^\]]+)\](?::\d+)?$/', $srvRaw, $sm)) {
+            $srvName = $sm[1];
+        } elseif (substr_count($srvRaw, ':') === 1 && preg_match('/^([^:]+):\d+$/', $srvRaw, $sm)) {
+            $srvName = $sm[1];
+        }
+        $srvName = strtolower(rtrim($srvName, '.'));
+        // 未显式配置 site_host/allowed_hosts 且服务端为通配默认虚拟主机（_/*/0.0.0.0/::/空）时 fail-closed，
+        // 阻断匿名请求携带海量随机 Host 写爆页缓存；具名 SERVER_NAME（含 localhost/127.0.0.1/::1）须精确匹配。
+        if ($srvName === '' || in_array($srvName, array('_', '*', '0.0.0.0', '::'), true)) {
+            return false;
+        }
+        if ($reqName !== $srvName) {
+            return false;
         }
     }
     return true;
@@ -1370,7 +1304,7 @@ function page_cache_host_cacheable(): bool
 
 function page_cache_start($cacheKey, $onHit = NULL)
 {
-    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || !page_cache_host_cacheable()) return FALSE;
+    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'GET' || !page_cache_host_cacheable()) return FALSE;
     $cacheKey = page_cache_vkey($cacheKey);
     try {
         $cached = cache_get($cacheKey);
@@ -1428,12 +1362,13 @@ function page_cache_start($cacheKey, $onHit = NULL)
  */
 function page_cache_end($cacheKey, $ttl = 1800)
 {
-    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || !page_cache_host_cacheable()) return;
+    if (DEBUG != 0 || intval($GLOBALS['uid'] ?? 0) > 0 || strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'GET' || !page_cache_host_cacheable()) return;
     $cacheKey = page_cache_vkey($cacheKey);
     $out = ob_get_clean();
     if ($out !== false) {
         // 空输出不回填缓存：把空串写进页缓存=此后所有命中都是空白页
         if ('' !== $out) {
+            $ttl = max(1, min($ttl, $GLOBALS['page_cache_ttl_cap'] ?? $ttl)); // 页内广告到期前必须重新生成
             try { cache_set($cacheKey, page_cache_pack($out), $ttl); } catch (\Throwable $e) {}
         }
         echo $out;
@@ -1463,5 +1398,18 @@ function slide_items_decorate(array $list): array
         $list[$i]['slide_type'] = '' !== $ps ? 'poster' : 'thumb';
     }
     return $list;
+}
+
+/** HTML/script 上下文安全 JSON 编码（避免散抄四组 HEX 防逃逸标志） */
+function json_html_safe($value): string
+{
+    $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+    return is_string($encoded) ? $encoded : 'null';
+}
+
+/** 将历史入库已 HTML 转义的文本统一单次还原为原文，避免各处 flags 不一致导致二次转义 */
+function decode_stored_text(string $s): string
+{
+    return html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 }
 

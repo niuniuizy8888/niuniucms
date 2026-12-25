@@ -15,6 +15,7 @@
 
             <?php if(isset($conf['es']['host']) && $conf['es']['host']): ?>
             <div class="card-body">
+                <?php if (!empty($es_blocked_hint)): ?><div class="alert alert-warning"><?php echo xn_h($es_blocked_hint); ?></div><?php endif; ?>
                 <div class="table-responsive">
                     <table class="table">
                         <thead>
@@ -147,6 +148,7 @@
 
                     <h6>五、常见排查</h6>
                     <ul class="mb-0">
+                        <li>ES 在本机或内网：默认不允许访问，需在站点配置文件中加入 <code>'es_private_origin' => 'http://127.0.0.1:9200'</code>（换成你的实际地址）</li>
                         <li>主机不可达：先在服务器上确认 ES 端口能连通</li>
                         <li>账号认证失败：检查用户名、密码或 API Key 是否正确</li>
                         <li>创建索引失败：确认 ES 账号具备创建索引权限</li>

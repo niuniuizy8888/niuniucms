@@ -17,10 +17,14 @@ class VideoCategoryCatalog
             $item['api'] = $configured[$code]['api'] ?? $item['api'] ?? '';
             if ($item['api'] !== '') $sources[$code] = $item + ['name'=>$code, 'type'=>''];
         }
+        $players = _SERVER('conf')['vodplayer'] ?? [];
         foreach ($configured as $code => $item) {
             if (isset($sources[$code]) || !preg_match('/^[A-Za-z0-9_.-]{1,32}$/D', (string)$code)
                 || !isset($item['model']) || (int)$item['model'] !== 0 || empty($item['api'])) continue;
-            $sources[$code] = $item + ['code'=>(string)$code, 'name'=>(string)$code, 'type'=>'已配置'];
+            // 自定义源的名称保存在同名播放器的显示名里（配置加载时 name 会被补成代码本身，等同于没起名）；都没有才显示代码
+            $name = trim((string)($item['name'] ?? ''));
+            if ($name === '' || $name === (string)$code) $name = trim((string)(is_array($players[$code] ?? null) ? ($players[$code]['show'] ?? '') : ''));
+            $sources[$code] = ['name'=>$name !== '' ? $name : (string)$code] + $item + ['code'=>(string)$code, 'type'=>'已配置'];
         }
         return $sources;
     }

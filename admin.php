@@ -27,13 +27,17 @@ define('ADMIN_PATH', __DIR__ . '/core/admin/');
 header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: same-origin');
+// script-src 只挡外站脚本；后台页面仍有内联脚本，去掉 'unsafe-inline' 需要先逐页改成 nonce
+header("Content-Security-Policy: script-src 'self' 'unsafe-inline'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'");
 $url_access = TRUE;
 // API AJAX 端点提前开启输出缓冲（框架加载前就用 $_GET 检测）
 $is_api = ('api' === ($_GET[0] ?? '') && in_array($_GET[1] ?? '', ['cate', 'newcreate', 'setdel', 'auto', 'create'], TRUE));
 $is_api and ob_start();
 include 'index.php';
-defined('ADMIN_URL') or define('ADMIN_URL', './');
+defined('ADMIN_URL') or define('ADMIN_URL', url('index', '', TRUE));
 include _include(ADMIN_PATH . 'admin.func.php');
+// 写请求先查来源（登录、退出也在内）：跨站页面即使拿到会话也提交不进来
+admin_assert_same_origin();
 // 后台登录/退出入口放行；已持有 admin_token 的会话放行（admin_token_check 会做有效性校验）
 admin_token_check();
 // 上线前审计修复（L-A3）：匿名请求会被 admin_token_check 改写进 index/login 分支，
@@ -84,5 +88,5 @@ $route_map = array(
 );
 // 后台入口不执行计划任务：前身遗留的 `//cron_run();`（同步阻塞形态）本仓已无 cron_run() 定义，永久废弃。
 // 现行任务通道：api.php?route=cron（机器通道入队）+ TaskQueueService 请求尾消费（仅 DEBUG=0）；
-// 后台「任务管理」页的 cron URL 由 TaskManageService 生成。口径见 CLAUDE.md「开发约定·远程下载/出网」。
+// 后台「任务管理」页的 cron URL 由 TaskManageService 生成。
 admin_include_route(ADMIN_PATH . 'route/', $route, $route_map, 'index');

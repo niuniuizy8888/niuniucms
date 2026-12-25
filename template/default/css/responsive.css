@@ -92,3 +92,58 @@
 .nn-empty{text-align:center;padding:64px 16px;color:var(--text-secondary)}
 .nn-empty-sub{font-size:13px;color:var(--text-tertiary);margin-top:6px}
 .nn-empty-btn{display:inline-block;margin-top:16px;padding:8px 22px;border-radius:999px;background:var(--color-primary);color:var(--bg-base);font-weight:600}
+
+/* 广告位 */
+.nn-ads{display:flex;flex-direction:column;gap:10px;padding-top:12px;padding-bottom:12px}
+/* 播放页、详情页的广告在左栏内，与栏内其他内容对齐 */
+.nn-ads-col .nn-ads{padding-left:0;padding-right:0}
+.nn-ad{position:relative;overflow:hidden;border-radius:10px;background:var(--bg-surface)}
+.nn-ad img{display:block;width:100%;height:auto;max-height:240px;object-fit:contain}
+.nn-ad-text{display:block;padding:12px 56px 12px 14px;color:var(--text-secondary);font-size:14px}
+.nn-ad-tag{position:absolute;right:6px;bottom:6px;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;line-height:1.5;pointer-events:none}
+
+/* style.css 里 lg（≥960px）媒体块排在 md（≥768px）之前，同优先级时后写的 md:grid-cols-4 覆盖了 lg:grid-cols-6，
+   大屏海报列表只剩 4 列、卡片过大。本文件在 style.css 之后加载，这里按原断点补回 */
+@media (min-width:960px){.lg\:grid-cols-6{grid-template-columns:repeat(6,minmax(0,1fr))}}
+
+/* 768–1023px：logo + 搜索框 + 导航（登录管理员时多两项）放不下，「退出登录」会被挤出屏幕 */
+@media (min-width:768px) and (max-width:1023.98px){
+ #header .header-search-input-desktop{width:10rem}
+ #menu{font-size:14px;min-width:0}
+ #menu .header-tab,#menu .nav-item{padding-left:.4rem;padding-right:.4rem}
+}
+
+/* 详情页、播放页：style.css 在 ≤1200px 把主栏设成占满整行，而右侧栏从 960px 起就显示，
+   960–1200px（1024 笔记本、横屏平板）右侧栏被挤出屏幕——播放页的选集列表就在右侧栏里，这个宽度下没法换集 */
+@media (min-width:960px) and (max-width:1200px){.video-player{flex:1 1 0%;width:auto;min-width:0}}
+
+/* 详情页简介：过长时由 portal.js 折叠成几行并给出「展开全部」（脚本不运行时保持完整显示） */
+.nn-intro.nn-intro-collapsed{max-height:7.5em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 60%,transparent);mask-image:linear-gradient(#000 60%,transparent)}
+.nn-intro-toggle{align-self:flex-start;margin-top:6px;padding:2px 0;font-size:13px;color:var(--color-primary);background:none;border:0;cursor:pointer}
+.nn-intro-toggle:hover{color:var(--color-primary-hover)}
+
+/* 详情页海报：固定比例，不随右侧简介高度被拉伸 */
+.nn-detail-poster{align-self:flex-start;flex-shrink:0}
+.nn-detail-poster img{width:230px;aspect-ratio:230/300;object-fit:cover;background:var(--bg-elevated)}
+
+/* 海报加载失败时的占位（portal.js 替换成 images/nopic.svg 并加此类） */
+img.nn-img-failed{object-fit:contain;background:var(--bg-elevated)}
+
+/* 卡片下方片名改为链接：保持原来的样式 */
+a.nn-card-title{display:-webkit-box}
+a.nn-card-title:hover{color:var(--color-primary)}
+
+/* 跨页面淡入切换交给浏览器原生实现（替代原先拦截所有链接点击的脚本） */
+@view-transition{navigation:auto}
+
+/* 搜索页头部：预编译样式里这个类的背景图指向 /_next/static/media/...（原站构建路径，本程序里不存在），
+   每次打开搜索页都多一个 404 请求；改为无背景，头部保持主题底色 */
+.style_containerHeader__hXI_t{background-image:none}
+
+/* 预编译样式里 .inset-0 带 position:absolute 且排在 .fixed 之后，把 fixed 覆盖成 absolute：
+   手机导航遮罩被限制在 56px 高的吸顶头部里，点页面其他位置关不掉菜单。两个类同时出现时以 fixed 为准 */
+.fixed.inset-0{position:fixed}
+
+/* 文章列表卡片：手机上封面和标题左右排（原来上下排，一张卡占半屏）；标题最多两行 */
+.topic-details-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
+@media (max-width:639px){.topic-details-title{font-size:16px}}

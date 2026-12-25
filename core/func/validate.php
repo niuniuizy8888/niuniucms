@@ -43,7 +43,7 @@ function is_username($username, &$err = '')
  * 密码强度/形态校验：非空 + 长度 6-64 + 拒绝「空串 MD5」与「32 位纯 hex 裸摘要」两种历史误传形态。
  * 长度用的是 strlen（**字节数**，非 mb_strlen）⇒ 中文密码按 UTF-8 每字 3 字节计，最少 2 字即达 6。
  * 背景：旧规则要求恰好 32 字符（前端预 MD5 时代遗留），现行注册/改密页直传原文，故改成区间并显式拒裸摘要。
- * 本函数只做形态校验，不做强度评估；落库散列由 password_hash_custom() 负责（CLAUDE.md「安全红线·认证与加密」）。
+ * 本函数只做形态校验，不做强度评估；落库散列由 password_hash_custom() 负责。
  * @param mixed $password 待校验密码（无类型声明，按 strlen/正则消费 ⇒ 需字符串形态）
  * @param mixed $err      引用输出：失败时置错误文案；通过时不写
  * @return bool TRUE=通过；FALSE=失败（原因见 $err）

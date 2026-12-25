@@ -30,7 +30,7 @@ class SetManageService
     /**
      * 保存路由别名（POST）：先 verifyToken 复核场景令牌 admin_set_route（不通过即 message 终止，fail-closed），
      * 再把 $_POST['data'] 原样交 ConfigRuntimeService::saveRoutes() 写入 **KV 运行时配置层**
-     * （config_runtime_set_values，不物理改写 config.php，CLAUDE.md「当前架构·配置分层」）。
+     * （config_runtime_set_values，不物理改写 config.php）。
      * ⚠ 取参用 _POST() 而非 admin_param_*：不做转义也不做类型归一，值形态完全由表单决定。
      * ⚠ 历史缺陷（已修）：底层曾按「行数组（每行含 id/rank）」消费表单，而 set_route.html 提交的是
      *   `data[路由名]=别名` 扁平映射 ⇒ PHP 8 下 TypeError，路由页保存 100% 失败。
@@ -46,7 +46,9 @@ class SetManageService
         self::verifyToken($uid, 'admin_set_route');
         $post = _POST('data');
         $result = ConfigRuntimeService::saveRoutes(is_array($post) ? $post : array());
-        $result['success'] || message(-1, $result['msg']);
+        if (empty($result['success'])) {
+            return array('code' => -1, 'message' => $result['msg']);
+        }
         return array('code' => 0, 'message' => $result['msg']);
     }
 
@@ -185,7 +187,9 @@ class SetManageService
         $fresh = \App\Service\System\CloudOpsService::cloudVersionFresh();
         if (is_string($fresh) && '' !== $fresh) $cloudVersion = $fresh;
         $result = SystemMaintenanceService::upgrade($cloudVersion, $cachePath);
-        $result['success'] || message(-1, $result['msg']);
+        if (empty($result['success'])) {
+            return array('code' => -1, 'message' => $result['msg']);
+        }
         return array('code' => 0, 'message' => jump($result['msg'], url('set-upgrade', array(), TRUE), 3));
     }
 
@@ -235,62 +239,73 @@ class SetManageService
      */
     public static function repPage(int $uid): array
     {
-        $codes = \App\Service\System\CloudOpsService::cloudPayload();
+        $conf = (array)_SERVER('conf');
+        $storePushOn = (1 === intval($conf['store_push_on'] ?? 0));
         $sources = array();
-        foreach ((array)($codes['api'] ?? array()) as $code => $v) {
-            if (!is_array($v)) continue;
-            $sources[] = array(
-                'code' => (string)$code,
-                'id'   => intval($v['id'] ?? 0),
-                'name' => (string)($v['name'] ?? $code),
-            );
+        if ($storePushOn) {
+            $codes = \App\Service\System\CloudOpsService::cloudPayload();
+            foreach ((array)($codes['api'] ?? array()) as $code => $v) {
+                if (!is_array($v)) continue;
+                $sources[] = array(
+                    'code' => (string)$code,
+                    'id'   => intval($v['id'] ?? 0),
+                    'name' => (string)($v['name'] ?? $code),
+                );
+            }
+        }
+        $prefillTypeRaw = strtolower(admin_param_text('type', 'play', 10));
+        $prefillType = in_array($prefillTypeRaw, array('pic', 'img'), true) ? 'pic' : 'play';
+        $prefillOld = trim((string)admin_param_text('old', '', 255));
+        $prefillNew = trim((string)admin_param_text('new', '', 255));
+        if ($prefillOld !== '' && !\App\Service\Content\DomainReplaceService::validDomain($prefillOld)) {
+            $prefillOld = '';
+        }
+        if ($prefillNew !== '' && !\App\Service\Content\DomainReplaceService::validDomain($prefillNew)) {
+            $prefillNew = '';
         }
         return array(
             'header' => array(
                 'title' => lang('rep'),
             ),
             'sources' => $sources,
+            'store_push_on' => $storePushOn,
+            'prefill_type' => $prefillType,
+            'prefill_old' => $prefillOld,
+            'prefill_new' => $prefillNew,
             'safe_token' => bull_token_set($uid, 'admin_set_rep'),
         );
     }
 
     /**
-     * 执行替换（POST）：**先本地执行、再上报商店**（按用户口径重构）
-     *
-     * 流程：① 校验（场景令牌 + 域名格式 + old≠new + 超时归一）
-     *       ② **本地立即生效**——调用 `DomainReplaceService::run()`，与机器通道
-     *          `api.php?route=replace` **完全同一代码路径**（列白名单 play_url/pic、
-     *          预编译 REPLACE、单次可放宽 PHP 执行时限）
-     *       ③ 上报商店 `?api=replace` 登记（勾选"立即推送"则商店登记后向**其它**站点推送）
-     * 两步结果分别回报：本地成功而商店上报失败时**不回滚本地**，但明确告知（避免"以为没生效"）。
-     *
-     * 为什么是"直接调用同一服务"而不是 HTTP 回环打自己的 api.php：本站地址多为内网/回环
-     * （实测 192.0.2.100:8744），而出站闸 `outbound_url_safe()` 对私网/回环是硬拦的
-     * （红线不允许绕过）——回环请求会被自己的安全闸挡下，且多一份 DNS 依赖与超时预算。
+     * 执行替换（POST）：站长默认直接替换本站数据库；仅当站点显式开启 store_push_on=1 且勾选上报时才同步上报商店。
      */
     public static function replaceSubmit(int $uid): array
     {
         self::verifyToken($uid, 'admin_set_rep');
         $old = trim((string)admin_param_text('old_domain', '', 255));
         $new = trim((string)admin_param_text('new_domain', '', 255));
-        $type = ('pic' === admin_param_text('type', 'play', 10)) ? 'pic' : 'play';
+        $rawType = strtolower(admin_param_text('type', 'play', 10));
+        $type = in_array($rawType, array('pic', 'img'), true) ? 'pic' : 'play';
         $code = admin_param_text('code', '', 32);
         $sid = admin_param_int('source_id', 0, 0);
         $remark = admin_param_text('remark', '', 255);
-        $push = admin_param_int('push', 1, 0, 1);
+        $push = admin_param_int('push', 0, 0, 1);
+        $reportStore = admin_param_int('report_store', 0, 0, 1);
+        $conf = (array)_SERVER('conf');
+        $storePushOn = (1 === intval($conf['store_push_on'] ?? 0));
         $timeout = \App\Service\Content\DomainReplaceService::normalizeTimeout(admin_param_int('timeout', 0, 0, 3600));
-        if ('' === $code && $sid <= 0) {
-            return array('code' => -1, 'message' => '请选择资源站（替换记录必须归属某个采集源）');
+        if ($storePushOn && $reportStore && '' === $code && $sid <= 0) {
+            return array('code' => -1, 'message' => '上报商店时请选择归属资源站');
         }
         if (!\App\Service\Content\DomainReplaceService::validDomain($old)
             || !\App\Service\Content\DomainReplaceService::validDomain($new)) {
             return array('code' => -1, 'message' => '域名格式非法：只允许字母数字点横线，可带端口（不含 http:// 与路径）');
         }
-        if ($old === $new) {
+        if (strtolower($old) === strtolower($new)) {
             return array('code' => -1, 'message' => '新旧域名相同，无需替换');
         }
 
-        // ② 本地立即执行（与 api.php?route=replace 同一服务）
+        // 本地立即执行（支持精确主机名及 *.old_domain 子域名匹配）
         $local = \App\Service\Content\DomainReplaceService::run(array(
             'type' => $type, 'old_domain' => $old, 'new_domain' => $new, 'timeout' => $timeout,
         ));
@@ -299,7 +314,19 @@ class SetManageService
             return array('code' => -1, 'message' => '本地替换失败：' . $local['msg']);
         }
 
-        // ③ 上报商店（登记 + 可选推送其它站点）
+        $colLabel = ('play' === $type ? '播放地址 play_url' : '图片地址 pic');
+        $localMsg = '本站已替换 ' . intval($local['updated']) . ' 行（' . $colLabel . '：' . $old . ' → ' . $new . '）';
+
+        // 普通站长站点（store_push_on=0）或单行一键替换（report_store=0）：仅执行本站替换，不反向往商店上报
+        if (!$storePushOn || !$reportStore) {
+            admin_audit_log('set_rep_submit', array(
+                'type' => $type, 'old' => $old, 'new' => $new,
+                'timeout' => $timeout, 'local_updated' => intval($local['updated']),
+            ));
+            return array('code' => 0, 'message' => $localMsg);
+        }
+
+        // 仅在显式开启 store_push_on=1 且勾选上报商店时执行
         $up = \App\Service\System\CloudOpsService::storeReplaceSubmit(array(
             'source_id' => $sid, 'code' => $code, 'type' => $type,
             'old_domain' => $old, 'new_domain' => $new, 'remark' => $remark, 'push' => $push,
@@ -309,38 +336,62 @@ class SetManageService
             'timeout' => $timeout, 'local_updated' => intval($local['updated']),
             'store_ok' => $up['ok'] ? 1 : 0, 'store_msg' => mb_substr((string)$up['msg'], 0, 200),
         ));
-        $localMsg = '本站已替换 ' . intval($local['updated']) . ' 行（' . ('play' === $type ? 'play_url' : 'pic') . '，时限 ' . $timeout . 's）';
         if (!$up['ok']) {
             return array('code' => 0, 'message' => $localMsg . '；⚠️ 商店上报失败：'
-                . ($up['msg'] !== '' ? $up['msg'] : '商店无响应') . '（本站已生效，不影响其它站点由商店侧补登）');
+                . ($up['msg'] !== '' ? $up['msg'] : '商店无响应') . '（本站已生效）');
         }
         $tail = !empty($up['data']['pushed']) ? '；商店已开始向其它站点推送' : '（未触发推送，可在商店后台「替换管理」手动推送）';
         return array('code' => 0, 'message' => $localMsg . '；商店已登记：' . ($up['msg'] !== '' ? $up['msg'] : 'ok') . $tail);
     }
 
     /**
-     * 「从商店拉取并应用」——局域网/内网部署的替换落地通道
-     *
-     * 为什么需要：商店的**推送**通道（worker `/push-replacements`）按 M4 安全审查**无条件拒绝私网目标**
-     * （推送会携带该站安装令牌，属刻意收紧，Go 侧 `TestFetchAndPushIPPolicy` 锁定该口径），因此当商店与
-     * 站点同处局域网时推送必然失败（真机实测 `replace_pushes`：`目标 IP 被 SSRF 闸拒绝：192.0.2.100`）。
-     * 站点主动拉取不受此限，且不需要商店能反向访问站点。
-     *
-     * 应用口径与接收链 `api.php?route=store_push` **完全一致**：列白名单（play→`play_url` / pic→`pic`）、
-     * 域名格式闸、old≠new、`REPLACE(col, old, new) WHERE col LIKE %old%`（预处理绑定）。
+     * 「一键应用全部云端替换记录」——合并商店 api=replacements 与 ?macapi replist 去重后本地批量改写
      */
     public static function replacePull(int $uid): array
     {
         self::verifyToken($uid, 'admin_set_rep');
         list($rows, $err) = \App\Service\System\CloudOpsService::storeReplacements();
-        if ('' !== $err) return array('code' => -1, 'message' => '拉取失败：' . $err);
-        if (!$rows) return array('code' => 0, 'message' => '商店最近 30 天没有替换记录，无需应用');
+        $mac = \App\Service\System\CloudOpsService::niuniuzsCodes(FALSE);
+        $macRows = (is_array($mac) && isset($mac['replist']) && is_array($mac['replist'])) ? $mac['replist'] : array();
+        $merged = array();
+        $seen = array();
+        foreach ((array)$rows as $r) {
+            if (!is_array($r)) continue;
+            $t = in_array(strtolower((string)($r['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+            $o = trim((string)($r['old_domain'] ?? ($r['old'] ?? '')));
+            $n = trim((string)($r['new_domain'] ?? ($r['new'] ?? '')));
+            if ($o === '' || $n === '') continue;
+            $k = $t . '|' . strtolower($o) . '|' . strtolower($n);
+            if (isset($seen[$k])) continue;
+            $seen[$k] = true;
+            $merged[] = array('type' => $t, 'old_domain' => $o, 'new_domain' => $n);
+        }
+        foreach ($macRows as $mr) {
+            if (!is_array($mr)) continue;
+            $t = in_array(strtolower((string)($mr['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+            $o = trim((string)($mr['old'] ?? ''));
+            $n = trim((string)($mr['new'] ?? ''));
+            if ($o === '' || $n === '') continue;
+            $k = $t . '|' . strtolower($o) . '|' . strtolower($n);
+            if (isset($seen[$k])) continue;
+            $seen[$k] = true;
+            $merged[] = array('type' => $t, 'old_domain' => $o, 'new_domain' => $n);
+        }
+        if (empty($merged) && '' !== $err) return array('code' => -1, 'message' => '拉取失败：' . $err);
+        if (empty($merged)) return array('code' => 0, 'message' => '当前没有可应用的云端替换记录');
         $timeout = \App\Service\Content\DomainReplaceService::normalizeTimeout(admin_param_int('timeout', 0, 0, 3600));
-        $r = \App\Service\Content\DomainReplaceService::runBatch($rows, $timeout);
+        $r = \App\Service\Content\DomainReplaceService::runBatch($merged, $timeout);
+        $failedCnt = intval($r['failed'] ?? 0);
+        $ok = (0 === intval($r['code'] ?? 0) && 0 === $failedCnt);
         admin_audit_log('set_rep_pull', array(
-            'rows' => intval($r['rows']), 'applied' => intval($r['applied']),
-            'changed' => intval($r['changed']), 'skipped' => intval($r['skipped']), 'timeout' => $timeout,
+            'rows' => intval($r['rows'] ?? 0), 'applied' => intval($r['applied'] ?? 0),
+            'changed' => intval($r['changed'] ?? 0), 'skipped' => intval($r['skipped'] ?? 0),
+            'failed' => $failedCnt, 'timeout' => $timeout,
         ));
+        if (!$ok) {
+            $errMsg = !empty($r['msg']) ? (string)$r['msg'] : ("拉取应用部分失败：失败 {$failedCnt} 条");
+            return array('code' => -1, 'message' => $errMsg);
+        }
         return array('code' => 0, 'message' => '已拉取 ' . intval($r['rows']) . ' 条替换并应用：命中 ' . intval($r['applied']) . ' 条，'
             . '实际改写 ' . intval($r['changed']) . ' 行' . ($r['skipped'] ? '，跳过非法/无效 ' . intval($r['skipped']) . ' 条' : '')
             . '（时限 ' . $timeout . 's）');
@@ -377,28 +428,21 @@ class SetManageService
      */
     public static function clearData(array $conf, int $uid): array
     {
-        self::verifyToken($uid, 'admin_rm');
+        $nextToken = self::verifyToken($uid, 'admin_rm');
         if ('清空' !== trim((string)param('confirm_word', '', FALSE))) {
-            return array('code' => 1, 'message' => '请在确认框中输入「清空」两个字后再提交');
+            return array('code' => 1, 'message' => '请在确认框中输入「清空」两个字后再提交', 'extra' => array('safe_token' => $nextToken));
         }
         $result = SystemMaintenanceService::clearAllData(
             admin_param_int('clear_data', 0, 0, 1),
             $conf['cache_path']
         );
-        $result['success'] || message(-1, $result['msg']);
+        if (empty($result['success'])) {
+            return array('code' => -1, 'message' => $result['msg'], 'extra' => array('safe_token' => $nextToken));
+        }
         return array('code' => 0, 'message' => $result['msg']);
     }
 
-    /**
-     * 本类写操作的统一 CSRF/会话校验（fail-closed）：param('safe_token') 取值后交 admin_bull_token_guard。
-     * 校验不通过时由 guard 按失败分类（stale_token/session_expired/session_empty/other_session）
-     * 写对应审计并 `message()` 输出提示页 + exit ⇒ **不返回、不抛异常**，调用方无需判返回值。
-     * 令牌绑 uid + 管理员密码哈希 + ip/UA/时效（S-7），场景名必须与页面签发时一致，否则环里查不到即拒。
-     * @param int    $uid   目标管理员 uid
-     * @param string $scene 会话场景指纹键（如 admin_set_seo / admin_rm）
-     * @return void
-     */
-    /**
+/**
      * 「设置 → 密钥轮换」页数据（GET，仅超级管理员；门禁在 route/set.php）。
      * 只展示当前 api 派生令牌的掩码，auth_key 本体不出现在页面。
      * @return array {header, safe_token, api_token_mask, legacy_on}
@@ -424,18 +468,19 @@ class SetManageService
      */
     public static function rotateAuthKey(int $uid): array
     {
-        self::verifyToken($uid, 'admin_authkey');
+        $nextToken = self::verifyToken($uid, 'admin_authkey');
         if ('更换' !== trim((string)param('confirm_word', '', FALSE))) {
-            return array('code' => 1, 'message' => '请在确认框中输入「更换」两个字后再提交');
+            return array('code' => 1, 'message' => '请在确认框中输入「更换」两个字后再提交', 'extra' => array('safe_token' => $nextToken));
         }
         $file = \nncms_runtime_path_w('config.php');
         if (!is_file($file) || !is_writable($file)) {
-            return array('code' => 1, 'message' => '更换失败：core/config/config.php 不可写，请检查文件权限（需运行 PHP 的用户可写）');
+            return array('code' => 1, 'message' => '更换失败：' . $file . ' 不可写，请检查文件权限（需运行 PHP 的用户可写）', 'extra' => array('safe_token' => $nextToken));
         }
         $newKey = bin2hex(random_bytes(32));
         // M-2 part2：商店关系令牌与 auth_key 解耦——轮换时若本站尚无（或非法）store_report_token
         // 则补生成一枚随机值一并落盘（此后商店身份不随 auth_key 轮换漂移）；已有合法值则保留不动。
         $conf0 = (array)_SERVER('conf');
+        $oldKey = (string)($conf0['auth_key'] ?? '');
         $curStoreTok = isset($conf0['store_report_token']) ? (string)$conf0['store_report_token'] : '';
         $vars = array('auth_key' => $newKey);
         $newStoreTok = '';
@@ -448,7 +493,7 @@ class SetManageService
         function_exists('opcache_invalidate') && @opcache_invalidate($file, TRUE);
         $check = @include $file;
         if (FALSE === $r || !is_array($check) || !hash_equals($newKey, (string)($check['auth_key'] ?? ''))) {
-            return array('code' => 1, 'message' => '更换失败：写入 core/config/config.php 后回读不一致，auth_key 未变更');
+            return array('code' => 1, 'message' => '更换失败：写入 ' . $file . ' 后回读不一致，auth_key 未变更', 'extra' => array('safe_token' => $nextToken));
         }
         // 当前请求内切到新密钥：派生新的 api 令牌、补登记（如启用了安装上报）都按新值计算
         $conf = (array)_SERVER('conf');
@@ -457,6 +502,14 @@ class SetManageService
         class_exists('App', FALSE) and \App::set('conf', $conf);
         $_SERVER['conf'] = $conf;
         $GLOBALS['conf'] = $conf;
+        // FTP 密码与附件里的存储凭据是用 auth_key 加密的，须趁旧密钥还在手里时换成新密钥加密
+        try {
+            set_time_limit(0);
+            $unreadable = \App\Service\System\AttachmentStorage::rekey($oldKey);
+        } catch (\Throwable $e) {
+            $unreadable = -1;
+            xn_log('attachment credentials re-encryption failed: ' . $e->getMessage(), 'attachment_error');
+        }
         $newApi = (string)api_wire_token('collect');
         $newReplace = (string)api_wire_token('replace');
         // 所有会话下线（前台 + 后台）：清空会话表并同步销毁当前请求内存会话与前台免登录 Cookie，防止 shutdown 写回复活
@@ -472,21 +525,22 @@ class SetManageService
         $reg = '';
         if (!empty($conf['install_report']) && class_exists('\\App\\Service\\System\\CloudOpsService')) {
             $res = \App\Service\System\CloudOpsService::storeInstallRegister(FALSE);
-            $reg = !empty($res['ok']) ? '<br>已向商店补登记新的采集令牌。' : '<br>商店补登记未完成（' . htmlspecialchars((string)($res['msg'] ?? ''), ENT_QUOTES, 'UTF-8') . '），云端采集首次失败时会自动补登记。';
+            $reg = !empty($res['ok']) ? "\n已向商店补登记新的采集令牌。" : "\n商店补登记未完成（" . (string)($res['msg'] ?? '') . "），云端采集首次失败时会自动补登记。";
         }
         $msg = 'auth_key 已更换。所有用户与管理员（包括你）都需要重新登录。'
-            . '<br>新的采集令牌（仅显示这一次）：<code>' . htmlspecialchars($newApi, ENT_QUOTES, 'UTF-8') . '</code>'
-            . '<br>地址替换专用令牌（仅供超级管理员使用）：<code>' . htmlspecialchars($newReplace, ENT_QUOTES, 'UTF-8') . '</code>'
-            . '<br>请在采集页面、附件管理中重新复制计划任务命令，替换宝塔中的旧命令。不同用途的令牌不能混用。'
-            . ((1 === intval($conf['api_legacy_token'] ?? 0)) ? '<br>注意：api_legacy_token=1，旧的「auth_key 原文当 token」用法同样已失效。' : '')
-            . (($s1 && $s2) ? '' : '<br>会话表清空失败，已登录用户可能要到会话过期才下线。')
+            . "\n新的采集令牌（仅显示这一次）：" . $newApi
+            . "\n地址替换专用令牌（仅供超级管理员使用）：" . $newReplace
+            . "\n请在采集页面、附件管理中重新复制计划任务命令，替换宝塔中的旧命令。不同用途的令牌不能混用。"
+            . ((1 === intval($conf['api_legacy_token'] ?? 0)) ? "\n注意：api_legacy_token=1，旧的「auth_key 原文当 token」用法同样已失效。" : '')
+            . (($s1 && $s2) ? '' : "\n会话表清空失败，已登录用户可能要到会话过期才下线。")
+            . (0 === $unreadable ? '' : "\n部分 FTP 凭据没能换成新密钥，请到附件管理重新填写并保存 FTP 密码。")
             . $reg;
         return array('code' => 0, 'message' => $msg);
     }
 
-    private static function verifyToken(int $uid, string $scene): void
+    private static function verifyToken(int $uid, string $scene): string
     {
         $safeToken = param('safe_token');
-        admin_bull_token_guard($uid, $scene, $safeToken);
+        return (string)admin_bull_token_guard($uid, $scene, $safeToken);
     }
 }

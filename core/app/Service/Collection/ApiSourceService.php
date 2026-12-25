@@ -55,12 +55,12 @@ class ApiSourceService
             return ['success' => false, 'msg' => '采集源地址必须为 http/https 协议'];
         }
 
-        // 播放器解析地址 scheme 白名单校验
-        if (!empty($play)) {
-            $parsed_play = parse_url($play);
-            $scheme_play = strtolower($parsed_play['scheme'] ?? '');
-            if (!in_array($scheme_play, ['http', 'https'], true)) {
-                return ['success' => false, 'msg' => '播放器解析地址必须为 http/https 协议'];
+        // 播放器解析地址校验：与 player_parse_kind() 同口径，拒绝引号/尖括号/控制字符与非法协议
+        $play = trim($play);
+        if ('' !== $play) {
+            $kind = function_exists('player_parse_kind') ? player_parse_kind($play) : (preg_match('#^https?://[^\s<>"\'`\\\\\x00-\x1F\x7F]+$#i', $play) ? 'remote' : 'bad');
+            if ('bad' === $kind) {
+                return ['success' => false, 'msg' => '播放器解析地址格式无效（支持留空内置播放、站内 / 路径或 http/https 地址）'];
             }
         }
 

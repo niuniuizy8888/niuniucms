@@ -1,8 +1,14 @@
 <!-- menu -->
 <div class="menu">
+    <?php
+    $_nnMenuLogoRel = !empty($path_tpl) ? ltrim((string)$path_tpl, '/') : '';
+    $_nnMenuLogo = ($_nnMenuLogoRel !== '' && is_file(APP_PATH . $_nnMenuLogoRel . 'images/logo.svg'))
+        ? (string)$path_tpl . 'images/logo.svg'
+        : '/template/default/images/logo.png';
+    ?>
     <div class="menu-header">
         <a href="/" class="menu-header-logo">
-            <img src="/template/default/images/logo.png" alt="<?php echo htmlspecialchars((string)($nncms['site_name'] ?? 'NiuNiuCms'), ENT_QUOTES, 'UTF-8');?>">
+            <img src="<?php echo htmlspecialchars($_nnMenuLogo, ENT_QUOTES, 'UTF-8'); ?>" alt="<?php echo htmlspecialchars((string)($nncms['site_name'] ?? 'NiuNiuCms'), ENT_QUOTES, 'UTF-8', false);?>" decoding="async">
         </a>
         <a href="#" class="btn btn-sm menu-close-btn">
             <i class="bi bi-x"></i>
@@ -95,7 +101,12 @@
             <?php if(group_access($gid, 'intoadmin')){?>
             <li><a href="/<?php echo $admin_entry ?? 'admin.php';?>" target="_blank"><span class="nav-link-icon"><i class="bi bi-gear"></i></span><span>后台管理</span></a></li>
             <?php }?>
-            <li><a href="<?php echo url('user-logout', array('safe_token' => bull_token_set(array_value($user, 'uid', 0), 'user_logout')));?>"><span class="nav-link-icon"><i class="bi bi-box-arrow-right"></i></span><span>退出登录</span></a></li>
+            <li>
+                <form method="post" action="<?php echo htmlspecialchars(url('user-logout'), ENT_QUOTES, 'UTF-8');?>" class="m-0">
+                    <input type="hidden" name="safe_token" value="<?php echo htmlspecialchars((string)bull_token_set(array_value($user, 'uid', 0), 'user_logout'), ENT_QUOTES, 'UTF-8');?>">
+                    <button type="submit" class="nn-menu-logout"><span class="nav-link-icon"><i class="bi bi-box-arrow-right"></i></span><span>退出登录</span></button>
+                </form>
+            </li>
         </ul>
     </div>
 </div>

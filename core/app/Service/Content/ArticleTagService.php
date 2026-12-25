@@ -9,6 +9,7 @@ class ArticleTagService
     private static $revision = 0;
 
     public static function revision(): int { return self::$revision; }
+    public static function bumpRevision(): void { self::$revision++; }
     public static function map(string $json): array
     {
         $out = [];
@@ -73,7 +74,13 @@ class ArticleTagService
             $marks = implode(',', array_fill(0, count($chunk), '?'));
             $tag = Schema::table('tag'); $vod = Schema::table('tag_id'); $art = Schema::table('tag_art');
             Schema::sql('UPDATE ' . $tag . ' t SET t.`count`=(SELECT COUNT(DISTINCT v.vid) FROM ' . $vod . ' v WHERE v.tagid=t.tagid)+(SELECT COUNT(*) FROM ' . $art . ' a WHERE a.tagid=t.tagid) WHERE t.tagid IN (' . $marks . ')', $chunk);
-            foreach ($chunk as $id) cache_delete('web_tag_' . $id);
+            $tagKeys = array();
+            foreach ($chunk as $id) $tagKeys[] = 'web_tag_' . $id;
+            if (function_exists('cache_delete_multiple')) {
+                cache_delete_multiple($tagKeys);
+            } else {
+                foreach ($tagKeys as $tk) cache_delete($tk);
+            }
         }
         if ($bumpPageCache && $ids && function_exists('page_cache_bump')) page_cache_bump(true);
     }
@@ -87,8 +94,8 @@ class ArticleTagService
         foreach (array_unique(explode(',', $str)) as $name) {
             $name = TagFlowService::normalizeName($name);
             if ($name === '' || count($map) >= $limit) continue;
-            $row = tag_read_name($name);
-            $id = $row ? (int)$row['tagid'] : (int)tag_create(['name' => $name, 'count' => 0]);
+            $row = \App\Service\Content\TagService::readByName($name);
+            $id = $row ? (int)$row['tagid'] : (int)\App\Service\Content\TagService::create(['name' => $name, 'count' => 0]);
             if ($id <= 0) throw new \RuntimeException('文章标签保存失败，请重试');
             $map[$id] = $name;
         }
@@ -177,7 +184,7 @@ class ArticleTagService
         $cids = ContentVisibilityService::categoryIds();
         if (!$ids || !$cids) return ['', []];
         $where = 'r.tagid IN (' . self::marks($ids) . ') AND c.cid IN (' . self::marks($cids) . ')';
-        $query = 'SELECT DISTINCT r.tagid,0 AS kind,r.vid AS content_id FROM ' . Schema::table('tag_id') . ' r JOIN ' . Schema::table('vod') . ' c ON c.vid=r.vid WHERE ' . $where . self::legacyVideoCondition();
+        $query = 'SELECT DISTINCT r.tagid,0 AS kind,r.vid AS content_id FROM ' . Schema::table('tag_id') . ' r JOIN ' . Schema::table('vod') . ' c ON c.vid=r.vid WHERE ' . $where . ' AND ' . ContentVisibilityService::videoStatusSql('c.status') . self::legacyVideoCondition();
         $args = array_merge($ids, $cids);
         if (!$videoOnly && Schema::ready()) {
             $query .= ' UNION ALL SELECT DISTINCT r.tagid,1 AS kind,r.aid AS content_id FROM ' . Schema::table('tag_art') . ' r JOIN ' . Schema::table('art') . ' c ON c.aid=r.aid WHERE ' . $where;
@@ -212,7 +219,7 @@ class ArticleTagService
         $cids = ContentVisibilityService::categoryIds();
         if (!$cids) return ['count' => 0, 'rows' => []];
         $size = max(1, min(100, $size)); $offset = (max(1, $page) - 1) * $size;
-        $where = 'EXISTS (SELECT 1 FROM ' . Schema::table('tag_id') . ' r JOIN ' . Schema::table('vod') . ' c ON c.vid=r.vid WHERE r.tagid=t.tagid AND c.cid IN (' . self::marks($cids) . ')' . self::legacyVideoCondition() . ')';
+        $where = 'EXISTS (SELECT 1 FROM ' . Schema::table('tag_id') . ' r JOIN ' . Schema::table('vod') . ' c ON c.vid=r.vid WHERE r.tagid=t.tagid AND ' . ContentVisibilityService::videoStatusSql('c.status') . ' AND c.cid IN (' . self::marks($cids) . ')' . self::legacyVideoCondition() . ')';
         $args = $cids;
         if (Schema::ready()) {
             $where .= ' OR EXISTS (SELECT 1 FROM ' . Schema::table('tag_art') . ' r JOIN ' . Schema::table('art') . ' c ON c.aid=r.aid WHERE r.tagid=t.tagid AND c.cid IN (' . self::marks($cids) . '))';

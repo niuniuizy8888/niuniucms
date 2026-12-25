@@ -4,6 +4,10 @@ namespace App\Service\Collection;
 class ApiImportService
 {
     use \App\Service\Collection\Traits\ApiImportFastDbTrait;
+
+    private const FASTDB_MAX_BYTES = 67108864;
+    private const FASTDB_SNAPSHOT_TTL = 3600;
+
     /**
      * 快速采集 - 预览阶段
      * 
@@ -13,7 +17,7 @@ class ApiImportService
      */
     public static function preview(string $code, string $updateScope, bool $forceRefresh = false): array
     {
-        api_import_batch_require_tables();
+        \App\Service\Collection\ApiBatchService::requireTables();
         $preview = self::fastDbPreview($code, 12, $updateScope, $forceRefresh);
         $updateScopeOptions = self::fastDbUpdateScopeOptions();
         
@@ -46,7 +50,7 @@ class ApiImportService
      */
     public static function prepare(string $code, int $limit, string $updateMode, string $updateScope, int $uid, bool $canCreateCategories = false): array
     {
-        api_import_batch_require_tables();
+        \App\Service\Collection\ApiBatchService::requireTables();
         if ($limit < 1 || $limit > 50000 || !in_array($updateMode, ['skip','update'], true)
             || !array_key_exists($updateScope, self::fastDbUpdateScopeOptions())) throw new \InvalidArgumentException('快速采集策略无效');
         $categories = self::fastCat($code, $canCreateCategories);
@@ -54,7 +58,7 @@ class ApiImportService
         // 在创建批次事务前确保本地快照已就绪并锁定 sha256 摘要，保证后续 import 阶段快照一致性
         self::fastDbLoadList($code, true, false);
         $digest = self::fastDbSnapshotDigest($code);
-        $sourceMeta = api_import_batch_source_meta($code);
+        $sourceMeta = \App\Service\Collection\ApiBatchRiskService::sourceMeta($code);
         
         $note = $updateMode === 'update' 
             ? '快速采集批次已创建，策略：新增并更新差异字段，范围：' . (self::fastDbUpdateScopeOptions()[$updateScope] ?? $updateScope) 
@@ -63,7 +67,7 @@ class ApiImportService
         $db = _SERVER('db');
         if ($db->inTransaction() || !$db->beginTransaction()) throw new \RuntimeException('无法创建采集批次');
         try {
-            $batchId = api_import_batch_create(array(
+            $batchId = \App\Service\Collection\ApiBatchService::create(array(
                 'source_code' => $code,
                 'source_name' => $sourceMeta['name'] ?? $code,
                 'uid' => $uid,
@@ -104,15 +108,15 @@ class ApiImportService
      */
     public static function import(string $code, int $page, int $limit, int $batchId, string $updateMode, string $updateScope): array
     {
-        api_import_batch_require_tables();
         try {
+            \App\Service\Collection\ApiBatchService::requireTables();
             $result = self::fastDbRun($code, $page, $limit, $batchId, $updateMode, $updateScope);
-        } catch (\RuntimeException $e) {
+        } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
             return ['error'=>true, 'msg'=>$e instanceof \PDOException ? '批次保存失败，请重试当前页' : $e->getMessage()];
         }
         
         if (($result['status'] ?? '') === 'done') {
-            $batch = api_import_batch_read($batchId);
+            $batch = \App\Service\Collection\ApiBatchService::read($batchId);
             admin_audit_log('api_fastdb_finish', array(
                 'code' => $code, 
                 'batch_id' => intval($batchId), 
@@ -120,7 +124,7 @@ class ApiImportService
             ));
             
             $doneMsg = '批次导入完成，累计新增 ' . intval($batch['imported_num'] ?? 0) . ' 条';
-            if (api_import_batch_supports_updated_num()) {
+            if (\App\Service\Collection\ApiBatchService::supportsUpdatedNum()) {
                 $doneMsg .= '，更新 ' . intval($batch['updated_num'] ?? 0) . ' 条';
             }
             
@@ -166,7 +170,7 @@ class ApiImportService
         $_codes = \App\Service\System\CloudOpsService::cloudPayload();
         $arrlist = $_codes['api'] ?? array();
         if (empty($arrlist[$code]) || empty($arrlist[$code]['api'])) {
-            message(-1, "未在商店清单中找到可用采集源：{$code}");
+            throw new \RuntimeException("未在商店清单中找到可用采集源：{$code}");
         }
         $api = (string)$arrlist[$code]['api'];
         $_code = isset($arrlist[$code]['code']) && '' !== (string)$arrlist[$code]['code'] ? (string)$arrlist[$code]['code'] : $code;
@@ -188,41 +192,54 @@ class ApiImportService
             $apiarr = \App\Service\Collection\ApiExecutionService::sourceClassList($code, $api);
         }
         if (empty($apiarr)) {
-            message(-1, "未取到 {$code} 的分类数据（商店未配置 fast_type/fast_down，且源站 api 未返回 class）——请在商店侧补齐快速通道，或改用「采集」");
+            throw new \RuntimeException("未取到 {$code} 的分类数据（商店未配置 fast_type/fast_down，且源站 api 未返回 class）——请在商店侧补齐快速通道，或改用「采集」");
         }
-        $arr = $conf['api'] ?? array();
-        $arr[$code] = array(
-            'api' => $api,
-            'code' => $_code,
-            'model' => 0,
-        );
-        $conf['api'] = $arr;
-        $vodplayer = $conf['vodplayer'] ?? array();
-        $parse = $play;
-        $tip = '无需安装任何插件';
-        if (isset($vodplayer[$code]['parse'])) {
-            $kind = player_parse_kind($vodplayer[$code]['parse']);
-            if ('inline' === $kind || 'same' === $kind) {
-                $parse = (string) $vodplayer[$code]['parse'];
-                $tip = '站内本地播放器，无需安装任何插件';
+        $updatedKv = CollectionCategoryService::updateKvKeys(array('api', 'vodplayer'), static function (array $current) use ($code, $api, $_code, $play, $name): array {
+            $arr = is_array($current['api'] ?? null) ? $current['api'] : array();
+            $arr[$code] = array(
+                'api' => $api,
+                'code' => $_code,
+                'model' => 0,
+            );
+            $vodplayer = is_array($current['vodplayer'] ?? null) ? $current['vodplayer'] : array();
+            $parse = $play;
+            $tip = '无需安装任何插件';
+            if (isset($vodplayer[$code]['parse'])) {
+                $kind = player_parse_kind($vodplayer[$code]['parse']);
+                if ('inline' === $kind || 'same' === $kind) {
+                    $parse = (string)$vodplayer[$code]['parse'];
+                    $tip = '站内本地播放器，无需安装任何插件';
+                }
             }
+            unset($vodplayer[$code]);
+            $vodplayer[$code] = array(
+                'status' => '1',
+                'from' => $code,
+                'show' => $name,
+                'des' => $name,
+                'target' => '_self',
+                'ps' => '1',
+                'parse' => $parse,
+                'sort' => '1000',
+                'tip' => $tip,
+            );
+            return array('api' => $arr, 'vodplayer' => $vodplayer);
+        });
+        if (!$updatedKv) {
+            throw new \RuntimeException('保存资源站配置失败，请稍后重试');
         }
-        unset($vodplayer[$code]);
-        $vodplayer[$code] = array(
-            'status' => '1',
-            'from' => $code,
-            'show' => $name,
-            'des' => $name,
-            'target' => '_self',
-            'ps' => '1',
-            'parse' => $parse,
-            'sort' => '1000',
-            'tip' => $tip,
-        );
-        $conf['vodplayer'] = $vodplayer;
-        kv_set('api', $conf['api']);
-        kv_set('vodplayer', $conf['vodplayer']);
-        $res2arr = $apiarr;
+        $latestConf = _SERVER('conf');
+        if (is_array($latestConf)) {
+            $conf['api'] = $latestConf['api'] ?? ($conf['api'] ?? array());
+            $conf['vodplayer'] = $latestConf['vodplayer'] ?? ($conf['vodplayer'] ?? array());
+        }
+        // 扁平源可能省略 type_pid，统一补 0 避免 arrlist_chunk 归入 '' 导致建出 0 个分类
+        $res2arr = array();
+        foreach ($apiarr as $row) {
+            if (!is_array($row)) continue;
+            if (!isset($row['type_pid'])) $row['type_pid'] = 0;
+            $res2arr[] = $row;
+        }
         $r = arrlist_chunk($res2arr, 'type_pid');
         $typearr = array(
             'type' => 1,
@@ -261,7 +278,7 @@ class ApiImportService
         // 分类名入库转义（红线「输出到 HTML 的内容必须转义」入库侧落点，前台导航裸 echo 依赖此）；
         // 为兼容存量未转义的特殊字符分类，查重时原名/转义名双查，两查皆无才以转义名新建，避免重复分类
         $resolve_cate = function ($raw) use (&$typearr) {
-            $esc = htmlspecialchars((string)$raw, ENT_QUOTES, 'UTF-8');
+            $esc = \App\Service\Content\VideoService::fitText(htmlspecialchars((string)$raw, ENT_QUOTES, 'UTF-8'), 60);
             $find = static function ($name) use (&$typearr) {
                 return \App\Repository\RepositoryFactory::cate()->builder()->select(['cid', 'name', 'model', 'category'])
                     ->where('name', '=', $name)->where('model', '=', (int)$typearr['model'])->where('category', '<>', 2)->lock()->first();
@@ -272,7 +289,9 @@ class ApiImportService
             }
             return array($esc, $hit);
         };
+        $baseModel = intval($typearr['model'] ?? 0);
         foreach (($r[0] ?? array()) as $value) {
+            $typearr['model'] = $baseModel;
             if ($modelResolver) {
                 $m = call_user_func($modelResolver, $value);
                 $m !== NULL and $typearr['model'] = $m;
@@ -292,7 +311,7 @@ class ApiImportService
                             $typearr['category'] = 0;
                             $_cid = \App\Repository\RepositoryFactory::cate()->insert($typearr);
                             $_cid and \App\Repository\RepositoryFactory::cate()->update(array('cid' => $parentId), array('son+' => 1));
-                            cate_list_cache_delete();
+                            \App\Service\Content\CateService::deleteCache();
                         }
                     }
                 } else {
@@ -300,6 +319,7 @@ class ApiImportService
                     $typearr['name'] = $escName;
                     $typearr['category'] = 1;
                     $_cid = \App\Repository\RepositoryFactory::cate()->insert($typearr);
+                    if (empty($_cid)) continue;
                     $parentIds = $_cid;
                     $subCategories = $r[$value['type_id']];
                     foreach ($subCategories as $v) {
@@ -308,9 +328,9 @@ class ApiImportService
                             $typearr['cup'] = $parentIds;
                             $typearr['name'] = $sub[0];
                             $typearr['category'] = 0;
-                            \App\Repository\RepositoryFactory::cate()->insert($typearr);
-                            \App\Repository\RepositoryFactory::cate()->update(array('cid' => $parentIds), array('son+' => 1));
-                            cate_list_cache_delete();
+                            $_subCid = \App\Repository\RepositoryFactory::cate()->insert($typearr);
+                            $_subCid and \App\Repository\RepositoryFactory::cate()->update(array('cid' => $parentIds), array('son+' => 1));
+                            \App\Service\Content\CateService::deleteCache();
                         }
                     }
                 }
@@ -319,7 +339,9 @@ class ApiImportService
                     $typearr['cup'] = 0;
                     $typearr['name'] = $escName;
                     $typearr['category'] = 0;
-                    \App\Repository\RepositoryFactory::cate()->insert($typearr);
+                    if (\App\Repository\RepositoryFactory::cate()->insert($typearr)) {
+                        \App\Service\Content\CateService::deleteCache();
+                    }
                 }
             }
         }

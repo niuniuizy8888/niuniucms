@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>牛牛CMS - 系统检查</title>
-    <link href="../static/css/bootstrap.min.css" rel="stylesheet">
-    <link href="../static/css/install.css" rel="stylesheet">
+    <link href="./static/css/bootstrap.min.css" rel="stylesheet">
+    <link href="./static/css/install.css" rel="stylesheet">
   </head>
   <body>
     <div class="container py-4">
@@ -13,7 +13,7 @@
         <div class="col-lg-10 col-xl-8">
           <div class="install-card">
             <div class="install-card-head">
-              <a class="install-logo" target="_blank" href="../"><img src="../static/logo.png" alt="牛牛CMS"></a>
+              <a class="install-logo" target="_blank" href="./"><img src="./static/logo.png" alt="牛牛CMS"></a>
               <h2><?php echo lang('step_1_title');?></h2>
             </div>
             <div class="install-steps">
@@ -83,7 +83,7 @@
                 请在站点配置中为网站根目录开启 <code>AllowOverride All</code>（至少需要 AuthConfig、Limit），并确认 core/、runtime/、tools/、plugins/、upload/ 下的 .htaccess 文件已完整上传，然后点「重新检测」。
                 <?php } else { ?>
                 <strong>受保护目录可被直接访问：</strong>core/ 目录可以被浏览器直接访问（配置、源码、安装 SQL 可能泄露）。
-                当前 Web 服务器不读取 .htaccess，请在站点配置里禁止访问 core/、runtime/、tools/、.skills/ 目录，并禁止 upload/ 与 plugins/ 下的 PHP 执行（参考随包 nginx 部署示例），然后点「重新检测」。
+                当前 Web 服务器不读取 .htaccess，请在站点配置里禁止访问 core/、runtime/、tools/、data/ 及隐藏点目录，并禁止 upload/ 与 plugins/ 下的 PHP 执行（参考随包 nginx 部署示例），然后点「重新检测」。
                 <?php } ?>
               </div>
               <script>
@@ -104,6 +104,6 @@
         </div>
       </div>
     </div>
-    <script src="../static/js/bootstrap.bundle.min.js"></script>
+    <script src="./static/js/bootstrap.bundle.min.js"></script>
   </body>
 </html>

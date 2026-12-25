@@ -23,6 +23,15 @@ trait SetManageWebsiteTrait
         $setting = array_value($config, 'setting');
         $tplModeArr = array('0' => lang('mode_0'), '1' => lang('mode_1'), '2' => lang('mode_2'));
 
+        // 升级前存在运行时配置里的旧统计代码：只做只读提示，由超管核对后手动粘贴。
+        // 不预填进输入框（改别的设置时会被一并提交落盘），也不读缓存（缓存可被改写），直接读数据库。
+        $legacyAgg = '';
+        if (1 === intval($GLOBALS['gid'] ?? 0) && '' === (string)($conf['agg'] ?? '')) {
+            $legacyRow = \App\Repository\RepositoryFactory::table('kv', 'k')->findOne(array('k' => config_runtime_cache_key()));
+            $legacyConf = is_array($legacyRow) ? xn_json_decode((string)($legacyRow['v'] ?? '')) : NULL;
+            if (is_array($legacyConf) && is_string($legacyConf['agg'] ?? NULL)) $legacyAgg = trim($legacyConf['agg']);
+        }
+
         $rawTrusted = $conf['cdn_trusted_ips'] ?? array();
         $trustedText = is_array($rawTrusted) ? implode(', ', $rawTrusted) : (string)$rawTrusted;
 
@@ -37,7 +46,6 @@ trait SetManageWebsiteTrait
                 'sitename' => form_text('sitename', self::decodeStoredText($conf['sitename'])),
                 'logo' => form_text('logo', $conf['logo']),
                 'pagesize' => form_text('pagesize', $conf['pagesize']),
-                'postlist_pagesize' => form_text('postlist_pagesize', $conf['postlist_pagesize']),
                 'listsize' => form_text('listsize', $conf['listsize']),
                 'linksize' => form_text('linksize', $conf['linksize']),
                 'tagsize' => form_text('tagsize', $conf['tagsize']),
@@ -54,7 +62,8 @@ trait SetManageWebsiteTrait
                 'area' => form_text('area', self::decodeStoredText($conf['area'])),
                 'lang' => form_text('lang', self::decodeStoredText($conf['lang'])),
                 'year' => form_text('year', self::decodeStoredText($conf['year'])),
-                'agg' => form_textarea('agg', $conf['agg'], '', '100%', 100),
+                'agg' => 1 === intval($GLOBALS['gid'] ?? 0) ? form_textarea('agg', $conf['agg'], '', '100%', 100) : '',
+                'agg_legacy' => htmlspecialchars($legacyAgg, ENT_QUOTES, 'UTF-8'),
                 'tg' => form_text('tg', $conf['tg']),
                 'email' => form_text('email', $conf['email']),
                 'tpl_mode' => form_radio('tpl_mode', $tplModeArr, array_value($setting, 'tpl_mode', 0)),
@@ -79,14 +88,18 @@ trait SetManageWebsiteTrait
      * 逐键 admin_param_int（区间钳制）/admin_param_text（长度上限）白名单取参——
      * 只认这份键清单，外部多传键进不了落库面；转发
      * ConfigRuntimeService::saveWebsiteSettings（出口侧转义在那里做，红线 §二.4；
-     * 写 KV 运行时层，不物理改写 config.php，CLAUDE.md「当前架构·配置分层」）。
+     * 写 KV 运行时层，不物理改写 config.php）。
      * @param array $config 完整配置（作 saveWebsiteSettings 的合并底）
      * @param int $uid 管理员 UID
      * @return array {code, message} 供 message() 输出
      */
-    public static function saveWebsite(array $config, int $uid): array
+    public static function saveWebsite(array $config, int $uid, ?int $gid = null): array
     {
         self::verifyToken($uid, 'admin_set');
+        $isSuperAdmin = (1 === ($gid !== null ? intval($gid) : intval($GLOBALS['gid'] ?? 0)));
+        if (!$isSuperAdmin && (isset($_POST['cdn_on']) || isset($_POST['admin_bind_ip']) || isset($_POST['cdn_trusted_ips']))) {
+            return array('code' => 1, 'message' => '仅超级管理员可以修改 CDN 代理及后台 IP 绑定设置');
+        }
         // ⚠ 列表型字段（地区/年份/语言）**不能走 admin_param_text 的字节截断**（真机血案）：
         //   旧实现上限 area=100 / lang=50 / year=20 **字节**，而逗号列表远超此值 ⇒ 保存时被静默切断，
         //   实测 area 截到「英」（"英国"被切一半）、year 只留 4 项且尾随逗号、lang 整组为空
@@ -109,14 +122,11 @@ trait SetManageWebsiteTrait
         }
         $payload = array(
             'sitename' => admin_param_text('sitename', '', 100),
-            'logo' => admin_param_text('logo', '', 255),
             'pagesize' => admin_param_int('pagesize', 20, 1, 200),
-            'postlist_pagesize' => admin_param_int('postlist_pagesize', 20, 1, 200),
-            'listsize' => admin_param_int('listsize', 20, 1, 200),
+            'listsize' => admin_param_int('listsize', max(1, intval(_SERVER('conf')['listsize'] ?? 10000)), 1, 100000), // 最多可翻页数，出厂 10000
             'linksize' => admin_param_int('linksize', 20, 1, 200),
             'tagsize' => admin_param_int('tagsize', 20, 1, 200),
             'tag_num' => admin_param_int('tag_num', 20, 1, 200),
-            'cdn_on' => admin_param_int('cdn_on', 0, 0, 1),
             'api_on' => admin_param_int('api_on', 0, 0, 1),
             'search_on' => admin_param_int('search_on', 0, 0, 1),
             'sitemap_tag' => admin_param_int('sitemap_tag', 0, 0, 1),
@@ -126,16 +136,31 @@ trait SetManageWebsiteTrait
             'area' => $normalized['area'],
             'lang' => $normalized['lang'],
             'year' => $normalized['year'],
-            'agg' => admin_param_text('agg', '', 500),
             'tg' => admin_param_text('tg', '', 500),
             'email' => admin_param_text('email', '', 100),
             'tpl_mode' => admin_param_int('tpl_mode', 0, 0, 2),
-            'website_mode' => admin_param_int('website_mode', 0, 0, 1),
         );
-        if (isset($_POST['admin_bind_ip'])) {
+        // 统计代码会原样输出到每个前台页面（等同可执行脚本），只认超级管理员提交的值
+        if ($isSuperAdmin && isset($_POST['agg'])) {
+            $agg = trim(str_replace("\0", '', (string)param('agg', '', FALSE)));
+            if (mb_strlen($agg, 'UTF-8') > 5000) {
+                return array('code' => -1, 'message' => '统计代码过长，最多 5000 个字符');
+            }
+            $payload['agg'] = $agg;
+        }
+        if (isset($_POST['logo'])) {
+            $payload['logo'] = admin_param_text('logo', '', 255);
+        }
+        if (isset($_POST['website_mode'])) {
+            $payload['website_mode'] = admin_param_int('website_mode', 0, 0, 1);
+        }
+        if ($isSuperAdmin && isset($_POST['cdn_on'])) {
+            $payload['cdn_on'] = admin_param_int('cdn_on', 0, 0, 1);
+        }
+        if ($isSuperAdmin && isset($_POST['admin_bind_ip'])) {
             $payload['admin_bind_ip'] = admin_param_int('admin_bind_ip', 0, 0, 2);
         }
-        if (isset($_POST['cdn_trusted_ips'])) {
+        if ($isSuperAdmin && isset($_POST['cdn_trusted_ips'])) {
             $rawCdnIps = trim(admin_param_text('cdn_trusted_ips', '', 4000));
             $parsedIps = array();
             if ($rawCdnIps !== '') {
@@ -150,8 +175,13 @@ trait SetManageWebsiteTrait
                     if (str_contains($item, '/')) {
                         list($net, $bitsRaw) = explode('/', $item, 2);
                         $bin = @inet_pton(trim($net));
-                        if ($bin === false || !ctype_digit(trim($bitsRaw)) || intval($bitsRaw) > strlen($bin) * 8) {
+                        $maxBits = $bin === false ? 0 : strlen($bin) * 8;
+                        $minBits = ($maxBits === 32) ? 8 : 16;
+                        if ($bin === false || !ctype_digit(trim($bitsRaw)) || intval($bitsRaw) > $maxBits) {
                             return array('code' => -1, 'message' => 'CDN 受信回源网段格式无效：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                        }
+                        if (intval($bitsRaw) < $minBits) {
+                            return array('code' => -1, 'message' => 'CDN 受信回源网段范围过宽（前缀须至少 /' . $minBits . '）：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
                         }
                         $parsedIps[] = trim($net) . '/' . intval($bitsRaw);
                     } else {

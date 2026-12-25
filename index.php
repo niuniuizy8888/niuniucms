@@ -1,9 +1,8 @@
 <?php
 /**
- * NiuNiuCms 统一入口（入口桩；两段式拆分见 CLAUDE.md 安全红线 §二.1）
- * 本文件只做常量/配置/函数层装载，自身不参与插件编译管线（直接执行的文件里写 hook 标记注释是死点，
- * 插件系统改造轮实测定案；埋点契约与可用 hook 名清单见 .skills/插件开发.md）；全部带 index_inc_*
- * 埋点的引导逻辑在 index.inc.php，经 _include() 编译管线加载后埋点才生效。原 index.php +
+ * NiuNiuCms 统一入口（两段式引导入口桩）
+ * 本文件只做常量/配置/函数层装载，自身不参与插件编译管线（直接执行的文件里写 hook 标记注释不会展开）；
+ * 全部带 index_inc_* 埋点的引导逻辑在 index.inc.php，经 _include() 编译管线加载后埋点生效。原 index.php +
  * index.inc.php + model.inc.php 三文件合并
  * 在引导主体拆回独立文件后仍保留 model.min.php 合并缓存（在 index.inc.php 内）。
  * 后台入口（admin.php 的改名副本）同样 include 本文件——差异只在它先定义 SKIP_ROUTE/IN_ADMIN/ADMIN_PATH，
@@ -17,7 +16,7 @@
 !defined('APP_NAME') AND define('APP_NAME', 'NiuNiuCms');
 define('APP_PATH', __DIR__ . '/');
 !defined('CORE_PATH') AND define('CORE_PATH', APP_PATH . 'core/');
-require_once APP_PATH . 'core/paths.php'; // U-2è¿è¡æ¶éç½®è§£æï¼data/ ä¼åï¼åé core/configï¼
+require_once APP_PATH . 'core/paths.php'; // 运行时配置路径解析（data/ 优先，回退 core/config）
 // PHP 版本下限（与安装向导 NNCMS_PHP_MIN 一致）：低版本给出明确提示，而不是解析错误/空白 500。
 // 本文件及其之前加载的文件只用 7.x 也能解析的语法，保证这道闸在低版本上能执行到。
 if (PHP_VERSION_ID < 80000) {
@@ -97,7 +96,7 @@ include CORE_PATH . 'func/static.php';
 // 静态文件直接服务（放行动态站点地图 /sitemap.xml 及伪静态 /sitemap*.txt）
 $reqPath = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
 $reqPath = $reqPath ? rawurldecode($reqPath) : '';
-$isSitemapDynamic = ($reqPath !== '' && ('/sitemap.xml' === strtolower($reqPath) || preg_match('#^/sitemap(?:[-/][A-Za-z0-9_-]+)*\.txt$#i', $reqPath)));
+$isSitemapDynamic = ($reqPath !== '' && preg_match('#^/sitemap(?:[-/][A-Za-z0-9_-]+)*\.(?:xml|txt)$#i', $reqPath));
 if ($reqPath && !$isSitemapDynamic && strtolower(pathinfo($reqPath, PATHINFO_EXTENSION))) {
     serveStaticFile($reqPath);
 }
@@ -139,20 +138,17 @@ $conf = include $configFile;
 // 站群域名处理
 $domain = (@include nncms_runtime_path('domain.php'));
 is_array($domain) or $domain = array('site' => array());
-// 站群匹配：完整主机名（如 m.a.com）精确命中优先，未登记再回退主域名（a.com，覆盖其全部子域名）。
+// 站群匹配：完整主机名（如 m.a.com）精确命中优先，其次 www/裸域配对，再回退主域名（a.com，覆盖其全部子域名）。
 // 旧 domain.php 的键均为主域名，行为不变（安全审查第 2 轮 U-8）。
-$hosts = '';
-if (function_exists('get_host_name')) {
-    $_nn_fullhost = get_host_name();
-    if ('' !== $_nn_fullhost && isset($domain['site'][$_nn_fullhost])) $hosts = $_nn_fullhost;
-    unset($_nn_fullhost);
-}
-'' === $hosts and $hosts = function_exists('get_domain') ? get_domain() : '';
+$hosts = function_exists('site_group_key') ? site_group_key($domain, is_array($conf) ? $conf : array()) : '';
 $siteconf = array();
 // 主站（config.php）伪静态档位留底：站群站点改写 url_rewrite_on 后，单行内容缓存键据此区分档位（ContentQueryTrait::read）
 $conf['url_rewrite_base'] = intval($conf['url_rewrite_on'] ?? 0);
 if ($hosts && isset($domain['site'][$hosts]) && is_array($domain['site'][$hosts])) {
     $siteconf = $domain['site'][$hosts];
+}
+// 站群覆盖只作用于前台；后台读写的始终是主站设置
+if (!empty($siteconf) && is_array($siteconf) && !(defined('IN_ADMIN') && IN_ADMIN)) {
     // 伪静态留空（''）= 跟随主站；仅 0-3 的整数档位才覆盖
     if (isset($siteconf['site_rewrite']) && '' !== (string)$siteconf['site_rewrite'] && ctype_digit((string)$siteconf['site_rewrite']) && intval($siteconf['site_rewrite']) <= 3) {
         $conf['url_rewrite_on'] = intval($siteconf['site_rewrite']);

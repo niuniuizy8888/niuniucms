@@ -25,9 +25,10 @@
                         <label class="form-label fw-semibold">⚠️ 伪静态修改后需清理缓存</label>
                         <p class="text-muted small mb-1">nginx 伪静态规则：</p>
                         <pre class="bg-light p-3 rounded small" style="font-size:.8125rem;">
-# 伪静态1
+# 伪静态1（默认模式想用 /sitemap.xml 时，也需要其中的 sitemap 这一行）
 location / {
     if (!-e $request_filename) {
+        rewrite ^/sitemap[^/]*\.(txt|xml)$ /index.php last;
         rewrite ^((.*)/)?(.*).html$ $1/index.php last;
     }
 }

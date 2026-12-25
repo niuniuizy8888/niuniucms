@@ -22,7 +22,7 @@ class HotManageService
         $keyword = trim((string)($filters['keyword'] ?? ''));
         $result = self::findPage($keyword, $page, $pagesize);
         $extra = array('page' => '{page}');
-        $keyword !== '' and $extra['keyword'] = urlencode($keyword);
+        $keyword !== '' and $extra['keyword'] = $keyword;
 
         return array(
             'header' => array(
@@ -41,9 +41,9 @@ class HotManageService
      * + admin_param_int 取参；id<=0 走 message(-1) 中断）。删后 KeywordService::invalidateCache()
      * 失效前台热词缓存，并写 hot_delete 审计。
      * @param int $uid 当前管理员 UID（token 校验绑定）
-     * @return int 被删热词 id
+     * @return int|false 被删热词 id；0=记录已不存在；FALSE=删除失败
      */
-    public static function delete(int $uid): int
+    public static function delete(int $uid): int|false
     {
         self::assertTableReady(-1);
         self::verifyToken($uid);
@@ -51,7 +51,13 @@ class HotManageService
         $id = admin_param_int('id');
         $id <= 0 and message(-1, lang('parameter_error'));
 
-        \App\Repository\RepositoryFactory::hotKeyword()->delete(array('id' => $id));
+        $deleted = \App\Repository\RepositoryFactory::hotKeyword()->delete(array('id' => $id));
+        if (FALSE === $deleted) {
+            return FALSE;
+        }
+        if (0 === intval($deleted)) {
+            return 0; // 记录已不存在，由路由提示
+        }
         \App\Service\Content\KeywordService::invalidateCache();
         admin_audit_log('hot_delete', array('hot_id' => $id));
         return $id;
@@ -61,16 +67,19 @@ class HotManageService
      * 清空搜索热词表（表预检 + admin_hot 场景 CSRF 闸后 Repository truncate，
      * 不可逆操作，成功写 hot_truncate 审计并失效热词缓存）。
      * @param int $uid 当前管理员 UID
-     * @return void
+     * @return bool 写库结果
      */
-    public static function truncate(int $uid): void
+    public static function truncate(int $uid): bool
     {
         self::assertTableReady(-1);
         self::verifyToken($uid);
 
-        \App\Repository\RepositoryFactory::hotKeyword()->truncate();
+        if (FALSE === \App\Repository\RepositoryFactory::hotKeyword()->truncate()) {
+            return FALSE;
+        }
         \App\Service\Content\KeywordService::invalidateCache();
         admin_audit_log('hot_truncate', array('action' => 'truncate'));
+        return TRUE;
     }
 
     /**
@@ -87,10 +96,7 @@ class HotManageService
     {
         $db = self::db();
         if ($keyword !== '') {
-            // 上线前安全审计修复（F-19）：LIKE 通配符转义，对齐 ContentQueryRepository::normalizeKeyword
-            // 口径——值本就绑定无注入，但管理员的 %/_ 搜索词此前会被当通配符（搜 100% 匹配 100 任意后缀）。
-            // 修复（VULN-L01）：先转义转义符本身（原实现只转义通配符）
-            $kwEscaped = function_exists('like_escape') ? like_escape($keyword) : str_replace(array('\\', '%', '_'), array('\\\\', '\\%', '\\_'), $keyword);
+            $kwEscaped = like_escape($keyword);
             $kwLike = '%' . $kwEscaped . '%';
             $stmtCount = $db->prepare_execute(
                 'SELECT COUNT(*) AS n FROM `' . self::tableName() . '` WHERE `keyword` LIKE ?',
@@ -100,7 +106,7 @@ class HotManageService
             $count = intval($countRow['n'] ?? 0);
             $offset = ($page - 1) * $pagesize;
             $stmt = $db->prepare_execute(
-                'SELECT * FROM `' . self::tableName() . '` WHERE `keyword` LIKE ? ORDER BY `count` DESC, `update_time` DESC, `id` DESC LIMIT ' . intval($offset) . ',' . intval($pagesize),
+                'SELECT `id`, `keyword`, `count`, `create_time`, `update_time` FROM `' . self::tableName() . '` WHERE `keyword` LIKE ? ORDER BY `count` DESC, `update_time` DESC, `id` DESC LIMIT ' . intval($offset) . ',' . intval($pagesize),
                 array($kwLike)
             );
             $rows = $stmt ? $stmt->fetchAll() : array();

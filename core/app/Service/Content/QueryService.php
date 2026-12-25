@@ -42,7 +42,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array|string 文章行列表；⚠ 无结果时目标返回空字符串 ''（非空数组），调用方须按 falsy 判断
      */
-    public static function listArtByCid($cid, $page, $pagesize)
+    public static function listArtByCid($cid, $page, $pagesize): array|string
     {
         return ArtService::listByCid($cid, intval($page), intval($pagesize), true);
     }
@@ -55,7 +55,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array|string 视频行列表；⚠ 无结果时目标返回空字符串 ''（非空数组），调用方须按 falsy 判断
      */
-    public static function listVideoByCid($cid, $page, $pagesize)
+    public static function listVideoByCid($cid, $page, $pagesize): array|string
     {
         return VideoService::listByCid($cid, intval($page), intval($pagesize), true, true);
     }
@@ -70,7 +70,7 @@ class QueryService
      * @return array {items: 排行条目列表, total: int 该分类内容总数}；total 由 intval 归一
      *         （items 只有 'hits' 分支会补 n 序号；时间窗分支不补，模板不要依赖 n 恒存在）
      */
-    public static function rankArtByHit($hit, $cid, $page, $pagesize)
+    public static function rankArtByHit($hit, $cid, $page, $pagesize): array
     {
         $result = ArtService::rankByHit($hit, $cid, intval($page), intval($pagesize));
         return array('items' => $result['list'], 'total' => intval($result['total']));
@@ -85,7 +85,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items: 排行条目列表, total: int}；total 由 intval 归一（n 序号口径同 rankArtByHit）
      */
-    public static function rankVideoByHit($hit, $cid, $page, $pagesize)
+    public static function rankVideoByHit($hit, $cid, $page, $pagesize): array
     {
         $result = VideoService::rankByHit($hit, $cid, intval($page), intval($pagesize));
         return array('items' => $result['list'], 'total' => intval($result['total']));
@@ -100,7 +100,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items, total(int), child_cids(int 列表), channel_cache(array|null)}
      */
-    public static function channelArtList($cid, $catelist, $page, $pagesize)
+    public static function channelArtList($cid, $catelist, $page, $pagesize, bool $withChannelCache = true): array
     {
         $cids = self::channelArtChildCids($cid, $catelist);
         $items = ArtService::listByCid($cids, intval($page), intval($pagesize), true);
@@ -108,20 +108,11 @@ class QueryService
             'items' => $items,
             'total' => ArtService::countByCid($cids),
             'child_cids' => $cids,
-            'channel_cache' => CateService::channelArtCache($cid, $pagesize),
+            'channel_cache' => $withChannelCache ? CateService::channelArtCache($cid, $pagesize) : NULL,
         );
     }
 
-    /**
-     * 频道视频列表（自算子分类）：channelVideoChildCids() 挑子分类 → 列表 + countByCid + 频道聚合缓存。
-     * 与 channelArtList 同构，差别在子分类筛选条件（见 channelVideoChildCids）与缓存键 channel_video_*。
-     * @param mixed $cid      频道（父）分类 ID
-     * @param array $catelist 全部分类行（通常传 global $catelist）
-     * @param mixed $page     页码（内部 intval）
-     * @param mixed $pagesize 每页条数（内部 intval）
-     * @return array {items, total(int), child_cids(int 列表), channel_cache(array|null)}
-     */
-    public static function channelVideoList($cid, $catelist, $page, $pagesize)
+    public static function channelVideoList($cid, $catelist, $page, $pagesize, bool $withChannelCache = true): array
     {
         $cids = self::channelVideoChildCids($cid, $catelist);
         $items = VideoService::listByCid($cids, intval($page), intval($pagesize), true, true);
@@ -129,7 +120,7 @@ class QueryService
             'items' => $items,
             'total' => VideoService::countByCid($cids),
             'child_cids' => $cids,
-            'channel_cache' => CateService::channelVideoCache($cid, $pagesize),
+            'channel_cache' => $withChannelCache ? CateService::channelVideoCache($cid, $pagesize) : NULL,
         );
     }
 
@@ -142,7 +133,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items, total(int), child_cids(int 列表), channel_cache(array|null)}
      */
-    public static function channelArtListByCids($cid, array $cids, $page, $pagesize)
+    public static function channelArtListByCids($cid, array $cids, $page, $pagesize): array
     {
         $cids = self::normalizeCidList($cids);
         $items = ArtService::listByCid($cids, intval($page), intval($pagesize), true);
@@ -163,7 +154,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items, total(int), child_cids(int 列表), channel_cache(array|null)}
      */
-    public static function channelVideoListByCids($cid, array $cids, $page, $pagesize)
+    public static function channelVideoListByCids($cid, array $cids, $page, $pagesize): array
     {
         $cids = self::normalizeCidList($cids);
         $items = VideoService::listByCid($cids, intval($page), intval($pagesize), true, true);
@@ -184,7 +175,7 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items: 条目列表, total: int}
      */
-    public static function rankChannelArtByHit($hit, $cidarr, $page, $pagesize)
+    public static function rankChannelArtByHit($hit, $cidarr, $page, $pagesize): array
     {
         $result = ArtService::rankChannelByHit($hit, $cidarr, intval($page), intval($pagesize));
         return array('items' => $result['list'], 'total' => intval($result['total']));
@@ -199,31 +190,14 @@ class QueryService
      * @param mixed $pagesize 每页条数（内部 intval）
      * @return array {items: 条目列表, total: int}
      */
-    public static function rankChannelVideoByHit($hit, $cidarr, $page, $pagesize)
+    public static function rankChannelVideoByHit($hit, $cidarr, $page, $pagesize): array
     {
         $result = VideoService::rankChannelByHit($hit, $cidarr, intval($page), intval($pagesize));
         return array('items' => $result['list'], 'total' => intval($result['total']));
     }
 
     /**
-     * 类型（筛选项）页视频列表：转 VideoService::findByType($where, page)（vid 倒序分页 + 逐行 format），
-     * 再用 VideoService::listAccessFilter() 按 global $gid 就剔除受限栏目行（引用改参，返回同一个数组）。
-     * 每页条数不在本层指定，由 findByType 回落 conf['pagesize']（默认 20）。
-     * @param array $where 查询条件（列=>值，由 TypeService 组装的筛选条件）
-     * @param mixed $page  页码（内部 intval；findByType 声明 int，非数值字符串在 strict 关闭下按 int 强转）
-     * @return array vid 为键的视频行列表；无结果为空数组（受限栏目行已被 unset，键位不连续）
-     */
-    public static function typeVideoList(array $where, $page)
-    {
-        global $gid;
-        $videolist = VideoService::findByType($where, intval($page));
-        // 受限栏目过滤（与 list/category 链同口径；上线前审计修复）
-        VideoService::listAccessFilter($videolist, $gid);
-        return $videolist;
-    }
-
-    /**
-     * 视频关键词检索（ES 优先 + MySQL 前导通配 LIKE 回退，CLAUDE.md「开发约定·N+1 红线」）：
+     * 视频关键词检索（ES 优先 + MySQL 前导通配 LIKE 回退）：
      *  - $keyword 空 ⇒ 不发查询，直接返回空结果；
      *  - conf['es_on']==1：先 ElasticService::search()（ES 不可用/熔断/零命中一律回 '[]' ⇒ 本层判空）；
      *    ES 零命中 ⇒ 全量走 LIKE（searchKeywordIds，上限 60 条）并标记 mysql_fallback；
@@ -238,7 +212,7 @@ class QueryService
      *         ⚠ ES 正常命中（≥10 条）时 search_type 仍是 'like' ⇒ 该字段只能区分「LIKE 兜底」与「其它」，
      *           不能当「本次是否用了 ES」的判据（字段语义与实现不一致，改动前先与前台模板/SearchService 消费点对齐）
      */
-    public static function searchVideos($keyword, $conf)
+    public static function searchVideos($keyword, $conf): array
     {
         global $gid;
         $search_type = 'like';
@@ -322,7 +296,7 @@ class QueryService
      * @param array $catelist 全部分类行；空 ⇒ 结果为空数组
      * @return array 归一化后的 int 子分类 ID 列表（见 normalizeCidList）
      */
-    protected static function channelArtChildCids($cid, $catelist): array
+    public static function channelArtChildCids($cid, $catelist): array
     {
         $cids = array();
         $cidInt = intval($cid);
@@ -332,8 +306,8 @@ class QueryService
                     $cids[] = intval($val['cid'] ?? 0);
                 }
             }
-            // 扁平频道（无子分类，文章直接挂在频道自身 cid 下）回落自身 cid
-            if (empty($cids) && isset($catelist[$cidInt]) && 1 == ($catelist[$cidInt]['type'] ?? 0) && 1 == ($catelist[$cidInt]['model'] ?? 0)) {
+            // 频道自身也可能直接挂文章
+            if (isset($catelist[$cidInt]) && 1 == ($catelist[$cidInt]['type'] ?? 0) && 1 == ($catelist[$cidInt]['model'] ?? 0)) {
                 $cids[] = $cidInt;
             }
         }
@@ -343,12 +317,12 @@ class QueryService
 
     /**
      * 从全部分类行里挑出「挂在 $cid 下的可列表视频子分类」：cup==$cid 且 type==1 且 model==0 且 category==0；
-     * 若该频道无子分类（扁平分类直接挂视频），则回落自身 cid；结果与当前用户组可读分类求交集。
+     * 频道自身（可直接挂视频）也一并收录；结果与当前用户组可读分类求交集。
      * @param mixed $cid      父（频道）分类 ID
      * @param array $catelist 全部分类行；空 ⇒ 结果为空数组
      * @return array 归一化后的 int 子分类 ID 列表
      */
-    protected static function channelVideoChildCids($cid, $catelist): array
+    public static function channelVideoChildCids($cid, $catelist): array
     {
         $cids = array();
         $cidInt = intval($cid);
@@ -358,8 +332,8 @@ class QueryService
                     $cids[] = intval($val['cid'] ?? 0);
                 }
             }
-            // 扁平频道（无子分类，视频直接挂在频道自身 cid 下）回落自身 cid
-            if (empty($cids) && isset($catelist[$cidInt]) && 1 == ($catelist[$cidInt]['type'] ?? 0) && 0 == ($catelist[$cidInt]['model'] ?? 0)) {
+            // 频道自身也可能直接挂视频
+            if (isset($catelist[$cidInt]) && 1 == ($catelist[$cidInt]['type'] ?? 0) && 0 == ($catelist[$cidInt]['model'] ?? 0)) {
                 $cids[] = $cidInt;
             }
         }

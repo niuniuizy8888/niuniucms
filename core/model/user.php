@@ -100,19 +100,6 @@ function user_count($cond = array(), $d = NULL)
     return $n;
 }
 /**
- * @deprecated 兼容壳 — 批量插入用户行，转发 RepositoryFactory::user()->bigInsert()（多行 VALUES，全参数化）。
- * @param array       $arr 行列表 array(array(列=>值, ...), ...)
- * @param object|null $d   连接/从库选择器
- * @return int|FALSE 影响行数；$arr 为空时 FALSE
- */
-/**
- * @deprecated 兼容壳 — 批量更新用户行，转发 RepositoryFactory::user()->bigUpdate()（按主键 CASE WHEN）。
- * @param array       $cond   条件数组；底层只取第一个键作主键列名（此壳场景下应传 array('uid' => ...)）
- * @param array       $update 以主键值为键的更新集 array(uid => array(列=>值, ...))
- * @param object|null $d      连接/从库选择器
- * @return int|FALSE 影响行数；入参为空时 FALSE
- */
-/**
  * @deprecated 兼容壳 — 新增用户组行，转发 RepositoryFactory::group()->create()（等价 insert；不清 grouplist 缓存，业务层请用 group_create()）。
  * @param array $arr 列名=>值 的整行数据
  * @return int|FALSE 自增主键 gid；$arr 为空时 FALSE
@@ -219,18 +206,6 @@ function user_read($uid)
     return \App\Service\Account\UserService::read($uid);
 }
 /**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::readCache()：请求级静态缓存版读取，未命中回落 read()。
- * @param mixed $uid 用户 uid；0 视为游客
- * @return array 用户行；游客/未命中返回 guest() 游客结构（恒非空——与 user_read() 返回空数组的语义不同）
- */
-function user_read_cache($uid)
-{
-    // hook model_user_user_read_cache_start.php
-
-    // hook model_user_user_read_cache_end.php
-    return \App\Service\Account\UserService::readCache($uid);
-}
-/**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::delete()：删行、失效 email/username/user- 缓存并 users 计数-1。
  * @param mixed $uid 用户 uid
  * @return int|FALSE 删除的影响行数；用户不存在时提前 FALSE
@@ -282,24 +257,6 @@ function user_read_by_username($username)
     return \App\Service\Account\UserService::readByUsername($username);
 }
 /**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::maxId()：取 uid 列最大值。
- * @return int 最大 uid（无行时为 0，转发目标声明 int）
- */
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::format()：就地装配展示字段（create_ip_fmt/create_date_fmt/groupname/online_status/url 等）。
- * @param array $user 用户行，引用传递、就地修改
- * @return null 转发目标无返回值（空行直接 return），调用方不要依赖返回
- */
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::guest()：游客假行（uid=0/gid=0，请求内静态单例）。
- * @return array 游客结构（含 groupname/username 语言键文案）
- */
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::findByUids()：按 uid 串批量取用户（逐段 intval、0 滤除）。
- * @param string $uids 逗号分隔的 uid 串（转发目标签名 string）
- * @return array 以 uid 为键、format() 后的用户列表；入参为空/无有效 uid 时为空数组
- */
-/**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\UserService::safeInfo()：对外输出前脱敏。
  * @param array $user 用户行（值传递，原数组不受影响）
  * @return array 剥除 password/salt/email/资金/实名/手机号/登录 IP 等敏感字段后的副本
@@ -322,14 +279,6 @@ function user_rest()
     // hook model_user_user_rest_end.php
     return \App\Service\Account\UserAuthService::rest();
 }
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::tokenGet()：解析免登录 Cookie，无效时顺带 tokenClear()。
- * @return int|FALSE 有效 uid；FALSE=令牌缺失/校验不过（fail-closed，Cookie 已被清）
- */
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::tokenGetDo()：解密令牌并校验 30 天硬时效、可选 IP/UA 指纹、密码散列（凭据比较均 hash_equals 恒时）。
- * @return int|FALSE 有效 uid；任一校验不过即 FALSE（不抛错、不留登录态）
- */
 /**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::tokenSet()：签发免登录令牌并写 30 天 Cookie（httponly+SameSite=Lax，HTTPS 下 secure）。
  * @param mixed $uid 用户 uid
@@ -354,16 +303,11 @@ function user_token_clear()
     // hook model_user_user_token_clear_end.php
 }
 /**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::tokenGen()：组装 ip/time/uid/密码散列 md5/UA md5 五元组，xn_encrypt（AES-256-GCM）加密，请求内静态缓存。
- * @param mixed $uid 用户 uid
- * @return string 令牌密文（加密失败按全局约定抛异常，fail-closed 不降级）
- */
-/**
  * @deprecated 兼容壳：前台登录验证（原注释口径），转发 UserAuthService::loginCheck()。
  * 语义是**门禁而非查询**：只看 global $user 是否为空（$user 由引导层的会话/免登录 token 链装配），
  * 未登录即 `http_location(url('user-login'))` 302 跳登录页并 exit ⇒ **无返回值、通过时静默放行**，
  * 调用点后面不需要也不应该再写 return。
- * 挂接位置：route/member.php 的全局守卫（CLAUDE.md「开发约定·后台参数与门禁」口径：路由级守卫是主机制，
+ * 挂接位置：route/member.php 的全局守卫（路由级守卫是主机制，
  * route_meta.php 只是可选项），route/user 系也复用同一实现。
  * ⚠ 它**不判权限组、不校验 CSRF/token**：gid 相关判定走 group_access()，写操作仍必须配
  *   user_bull_token_guard（§二.6 写操作三件套），别把本函数当安全边界。
@@ -377,15 +321,6 @@ function user_login_check()
     \App\Service\Account\UserAuthService::loginCheck();
     // hook model_user_user_login_check_end.php
 }
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::httpReferer()：回跳地址消毒（剥危险字符 + http(s) 协议白名单，排除指向登录/注册/改密等敏感页）。
- * @return string 安全的跳转目标 URL；来源非法时回退站点根 $conf['path']
- */
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\UserAuthService::authCheck($token)：免登录认证链接校验（1 小时时效 + 密码散列恒时比对），失败经 message() 输出错误并终止请求。
- * @param mixed $token 形式参——转发目标实际从 param(2) 取密文，未使用该形参
- * @return array 校验通过后的用户行
- */
 /**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\GroupService::create()：新增用户组并清 grouplist 缓存。
  * @param array $arr 整行组数据（转发目标签名 array）
@@ -436,14 +371,6 @@ function group_delete($gid)
     return \App\Service\Account\GroupService::delete($gid);
 }
 /**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\GroupService::find()：分页查用户组（底层 group__find，键列固定 gid）。
- * @param array $cond     查询条件
- * @param array $orderby  排序，默认 gid 升序
- * @param int   $page     页码
- * @param int   $pagesize 每页条数（默认 1000，近似全量）
- * @return array 以 gid 为键的组列表；无结果=空数组
- */
-/**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\GroupService::name()：从全局 $grouplist 取组名（不查库）。
  * @param mixed $gid 组 gid
  * @return string 组名；$grouplist 未装载或未命中时为空字符串
@@ -455,11 +382,6 @@ function group_name($gid)
     // hook model_user_group_name_end.php
     return \App\Service\Account\GroupService::name($gid);
 }
-/**
- * @deprecated 兼容壳 — 转发 \App\Service\Account\GroupService::count()（RepositoryFactory::group()->count()）。
- * @param array $cond 查询条件，空数组=全表
- * @return int 用户组数（转发目标声明 int）
- */
 /**
  * @deprecated 兼容壳 — 转发 \App\Service\Account\GroupService::maxId()：取 gid 列最大值。
  * @return int 最大 gid（无行时为 0，转发目标声明 int）

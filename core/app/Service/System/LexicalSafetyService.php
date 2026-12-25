@@ -150,6 +150,12 @@ class LexicalSafetyService
                     if (!$okPrev) {
                         $findings[] = array('kind' => 'hook_dynamic_call', 'name' => $prev !== null ? (string)$prev[1] : '(', 'expr' => '');
                     }
+                } elseif ($tok === '[') {
+                    // 禁止字符串下标拼接绕过（如 'theme_r'[6].'theme_u'[6]... 拼出任意 KV 键）
+                    $prev = self::prevSignificant($tokens, $i - 1);
+                    if ($prev !== null && $prev[0] === T_CONSTANT_ENCAPSED_STRING) {
+                        $findings[] = array('kind' => 'hook_string_index', 'name' => '[', 'expr' => '');
+                    }
                 }
                 continue;
             }
@@ -164,13 +170,16 @@ class LexicalSafetyService
                         $findings[] = array('kind' => 'hook_call', 'name' => $tok[1], 'expr' => '');
                         continue;
                     }
-                    // kv_get / kv_set / kv_delete 首参必须为 theme_ 前缀的字符串字面量，防止读取或覆盖核心 runtime_conf/api/setting
+                    // kv_get / kv_set / kv_delete 首参必须为独立且无后缀运算的 theme_ 前缀字符串字面量，防止拼接/下标索引改写核心 KV
                     if ($low === 'kv_get' || $low === 'kv_set' || $low === 'kv_delete') {
                         $argIdx = self::nextSignificantIndex($tokens, $nextIdx + 1);
                         $argTok = $argIdx !== null ? $tokens[$argIdx] : null;
                         $keyVal = (is_array($argTok) && $argTok[0] === T_CONSTANT_ENCAPSED_STRING)
                             ? self::decodeStringLiteral($argTok[1]) : '';
-                        if ($keyVal === '' || !str_starts_with($keyVal, 'theme_')) {
+                        $afterArgIdx = $argIdx !== null ? self::nextSignificantIndex($tokens, $argIdx + 1) : null;
+                        $afterArg = $afterArgIdx !== null ? $tokens[$afterArgIdx] : null;
+                        $argTerminated = ($afterArg === ',' || $afterArg === ')');
+                        if ($keyVal === '' || !str_starts_with($keyVal, 'theme_') || !$argTerminated) {
                             $findings[] = array('kind' => 'hook_kv_scope', 'name' => $tok[1] . '(' . $keyVal . ')', 'expr' => '');
                         }
                     }
@@ -262,11 +271,10 @@ class LexicalSafetyService
                         $findings[] = array('kind' => 'var_var', 'name' => '$$' . $after[1], 'expr' => $expr);
                     }
                 }
-                // 动态可调用形态（括号包裹的字符串/拼接表达式、数组元素后直接跟调用括号）：
-                // 调用括号前的有效 token 为 ) ] 变量 或字符串字面量。
+                // 动态可调用形态（括号包裹的字符串/拼接表达式、数组元素、插值双引号串后直接跟调用括号）
                 if ($tok === '(') {
                     $prev = self::prevSignificant($tokens, $i - 1);
-                    if ($prev !== null && ($prev[1] === ')' || $prev[1] === ']' || $prev[0] === T_VARIABLE || $prev[0] === T_CONSTANT_ENCAPSED_STRING)) {
+                    if ($prev !== null && ($prev[1] === ')' || $prev[1] === ']' || $prev[1] === '}' || $prev[1] === '"' || $prev[0] === T_VARIABLE || $prev[0] === T_CONSTANT_ENCAPSED_STRING || $prev[0] === T_ENCAPSED_AND_WHITESPACE)) {
                         $findings[] = array('kind' => 'dynamic_call', 'name' => (string)$prev[1], 'expr' => $expr);
                     }
                 }
@@ -448,10 +456,40 @@ class LexicalSafetyService
             $findings[] = array('kind' => 'php_tag', 'name' => '<?', 'expr' => '<?');
         }
 
-        // 指令表达式提取（与既有深扫同口径）
+        // 指令表达式提取：与编译器 view.php 保持严格同口径（单行内闭合），拦截未闭合/嵌套跨行指令头，
+        // 阻断 {if:/*\n{if:EXPR} 通过跨行注释吞并后续指令的扫描/编译失步。
+        if (preg_match_all('#\{((?:if|elseif|loop|php|vars):[^\r\n\}]*)(?:\r|\n|$)#i', $code, $badOpen)) {
+            foreach ($badOpen[1] as $frag) {
+                $findings[] = array('kind' => 'malformed_directive', 'name' => substr($frag, 0, 32), 'expr' => $frag);
+            }
+        }
         $exprs = array();
-        if (preg_match_all('#\{(?:if|elseif|loop|php|vars):(.*?)\}#is', $code, $mm)) {
-            $exprs = array_merge($exprs, $mm[1]);
+        // 禁止 {loop:...} 将全局安全/上下文变量作为循环迭代变量覆写（如 {loop:$catelist $uid} 篡改后续插件钩子的 $uid/$gid/$conf）
+        static $protectedLoopVars = array(
+            '$uid' => 1, '$gid' => 1, '$user' => 1, '$conf' => 1, '$config' => 1,
+            '$__tplconf' => 1, '$safe_token' => 1, '$admin_entry' => 1, '$grouplist' => 1,
+            '$sid' => 1, '$nncms' => 1, '$maccms' => 1,
+        );
+        if (preg_match_all('#\{loop:([^\r\n\}]+)\}#i', $code, $loopMatches)) {
+            foreach ($loopMatches[1] as $loopSpec) {
+                $lParts = preg_split('/\s+/', trim($loopSpec));
+                foreach (array(1, 2) as $lIdx) {
+                    if (!empty($lParts[$lIdx])) {
+                        $lv = ltrim((string)$lParts[$lIdx], '&');
+                        if (isset($protectedLoopVars[$lv])) {
+                            $findings[] = array('kind' => 'loop_var_protected', 'name' => $lv, 'expr' => $loopSpec);
+                        }
+                    }
+                }
+            }
+        }
+        if (preg_match_all('#\{(?:if|elseif|loop|php|vars):([^\r\n\}]+)\}#i', $code, $mm)) {
+            foreach ($mm[1] as $rawExpr) {
+                if (strpos($rawExpr, '{') !== false) {
+                    $findings[] = array('kind' => 'malformed_directive', 'name' => '{', 'expr' => $rawExpr);
+                }
+                $exprs[] = $rawExpr;
+            }
         }
         // 上线前审计修复（I-01）：`{@EXPR}` 单独提取——view.php 的 tpl_allow_expr 分支把它编译为
         // 一段 php echo 语句。原提取正则只覆盖 `name:` 形态，`{@...}` 完全不在扫描面内
@@ -474,11 +512,16 @@ class LexicalSafetyService
         if (preg_match_all('#\{h:\$([^{}]*)\}#s', $code, $mm4)) {
             $paths = array_merge($paths, $mm4[1]);
         }
+        // 纵深防御：禁止 `<` 与 `<!--{hook` 紧邻拼接（防注释展开后与后续 `?php` 重组开标签）
+        if (preg_match('#<\s*<!--\{hook\b#i', $code, $hm)) {
+            $findings[] = array('kind' => 'malformed_hook_tag', 'name' => $hm[0], 'expr' => '');
+        }
         foreach ($paths as $expr) {
             foreach (self::varPathFindings($expr, $expr) as $f) {
                 $findings[] = $f;
             }
-            foreach (self::scanExpression($expr, false) as $f) {
+            // 补回前导 `$`，使保存期 scanExpression 也能按变量规则校验 {$conf[$v]} 等动态下标形态
+            foreach (self::scanExpression('$' . $expr, false) as $f) {
                 $findings[] = $f;
             }
         }
@@ -514,7 +557,7 @@ class LexicalSafetyService
         if ($allowTypes === null) {
             $allowTypes = array();
             foreach (array(
-                'T_OPEN_TAG', 'T_WHITESPACE', 'T_COMMENT', 'T_DOC_COMMENT', 'T_CLOSE_TAG',
+                'T_OPEN_TAG', 'T_WHITESPACE', 'T_CLOSE_TAG',
                 'T_VARIABLE', 'T_LNUMBER', 'T_DNUMBER', 'T_CONSTANT_ENCAPSED_STRING',
                 'T_ISSET', 'T_EMPTY', 'T_ARRAY', 'T_DOUBLE_ARROW',
                 'T_LOGICAL_AND', 'T_LOGICAL_OR', 'T_LOGICAL_XOR', 'T_BOOLEAN_AND', 'T_BOOLEAN_OR',
@@ -532,12 +575,12 @@ class LexicalSafetyService
             '&' => 1, '|' => 1, '^' => 1, '~' => 1, ';' => 1,
         );
         static $allowConst = array('true' => 1, 'false' => 1, 'null' => 1, 'debug' => 1);
-        // 显著 token 下标序列（跳过空白/注释），便于取前/前前 token 判断点号路径
+        // 显著 token 下标序列（仅跳过空白；注释一律视为非法 token 不予跳过，阻断注释吞并表达式）
         $sig = array();
         $n = count($tokens);
         for ($i = 0; $i < $n; $i++) {
             $t = $tokens[$i];
-            if (is_array($t) && ($t[0] === T_WHITESPACE || $t[0] === T_COMMENT || $t[0] === T_DOC_COMMENT)) continue;
+            if (is_array($t) && $t[0] === T_WHITESPACE) continue;
             $sig[] = $i;
         }
         $norm = function ($tok) { return is_array($tok) ? $tok : array(0 => $tok, 1 => (string)$tok); };
@@ -568,7 +611,22 @@ class LexicalSafetyService
                 if ($next !== null && $next[1] === '(') continue;                         // 函数调用（名单由 unknown_call 施加）
                 if (isset($allowConst[$low])) continue;                                   // true/false/null/DEBUG
                 if ($prev !== null && $prev[1] === '[' && $next !== null && $next[1] === ']') continue; // 裸词下标 $v[word]
-                if ($prev !== null && $prev[1] === '.' && $pp !== null && ($pp[0] === T_VARIABLE || $pp[0] === T_STRING)) continue; // 点号路径段
+                // 点号路径段须与 `$var.seg` 紧邻无空白（与 rep_dot 保持一致），且沿连续 `.IDENT` 回溯的链首必须是 T_VARIABLE，
+                // 防止 `true.APP_PATH` / `DEBUG.CONST` 等裸常量借 `$allowConst` (T_STRING) 混过保存期词法闸
+                if ($prev !== null && $prev[1] === '.' && $pp !== null && $sig[$p] === $sig[$p - 1] + 1 && $sig[$p - 1] === $sig[$p - 2] + 1) {
+                    $c = $p - 2;
+                    while ($c >= 2) {
+                        $cTok = $norm($tokens[$sig[$c]]);
+                        $cDot = $norm($tokens[$sig[$c - 1]]);
+                        if ($cTok[0] === T_STRING && $cDot[1] === '.' && $sig[$c] === $sig[$c - 1] + 1 && $sig[$c - 1] === $sig[$c - 2] + 1) {
+                            $c -= 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $rootTok = $norm($tokens[$sig[$c]]);
+                    if ($rootTok[0] === T_VARIABLE) continue;
+                }
                 $findings[] = array('kind' => 'bare_identifier', 'name' => $tok[1], 'expr' => $expr);
                 continue;
             }
@@ -729,7 +787,10 @@ class LexicalSafetyService
                 'T_GOTO', 'T_HALT_COMPILER', 'T_GLOBAL', 'T_STATIC', 'T_DECLARE',
                 'T_START_HEREDOC', 'T_THROW', 'T_YIELD', 'T_YIELD_FROM',
                 'T_DOUBLE_COLON', 'T_OBJECT_OPERATOR', 'T_NULLSAFE_OBJECT_OPERATOR',
-                'T_DOLLAR_OPEN_CURLY_BRACES',
+                'T_DOLLAR_OPEN_CURLY_BRACES', 'T_CURLY_OPEN', 'T_ENCAPSED_AND_WHITESPACE',
+                'T_PLUS_EQUAL', 'T_MINUS_EQUAL', 'T_MUL_EQUAL', 'T_DIV_EQUAL', 'T_CONCAT_EQUAL',
+                'T_MOD_EQUAL', 'T_AND_EQUAL', 'T_OR_EQUAL', 'T_XOR_EQUAL', 'T_SL_EQUAL',
+                'T_SR_EQUAL', 'T_COALESCE_EQUAL', 'T_POW_EQUAL', 'T_INC', 'T_DEC',
             ) as $c) {
                 if (defined($c)) {
                     $bannedTokens[constant($c)] = $c;
@@ -740,8 +801,37 @@ class LexicalSafetyService
             '$GLOBALS' => 1, '$_SERVER' => 1, '$_SESSION' => 1, '$_COOKIE' => 1,
             '$_GET' => 1, '$_POST' => 1, '$_REQUEST' => 1, '$_ENV' => 1, '$_FILES' => 1,
             '$secret_conf' => 1, '$secret_value' => 1, '$dbConf' => 1, '$sid' => 1,
+            '$db' => 1, '$cache' => 1, '$g_multi_cache' => 1, '$pdo' => 1,
+        );
+        static $allowConst = array(
+            'true' => 1, 'false' => 1, 'null' => 1, 'debug' => 1,
+            'ent_quotes' => 1, 'ent_substitute' => 1, 'ent_html5' => 1,
+            'ent_compat' => 1, 'ent_noquotes' => 1, 'ent_ignore' => 1,
+        );
+        static $allowBeforeParenTokens = null;
+        if ($allowBeforeParenTokens === null) {
+            $allowBeforeParenTokens = array();
+            foreach (array(
+                'T_IF', 'T_ELSEIF', 'T_FOREACH', 'T_ISSET', 'T_EMPTY', 'T_ARRAY', 'T_UNSET',
+                'T_ECHO', 'T_BOOLEAN_AND', 'T_BOOLEAN_OR', 'T_LOGICAL_AND', 'T_LOGICAL_OR',
+                'T_LOGICAL_XOR', 'T_IS_EQUAL', 'T_IS_NOT_EQUAL', 'T_IS_IDENTICAL',
+                'T_IS_NOT_IDENTICAL', 'T_IS_SMALLER_OR_EQUAL', 'T_IS_GREATER_OR_EQUAL',
+                'T_SPACESHIP', 'T_COALESCE', 'T_DOUBLE_ARROW', 'T_INT_CAST',
+                'T_DOUBLE_CAST', 'T_STRING_CAST', 'T_BOOL_CAST',
+            ) as $c) {
+                if (defined($c)) {
+                    $allowBeforeParenTokens[constant($c)] = true;
+                }
+            }
+        }
+        static $allowBeforeParenChars = array(
+            '(' => 1, '[' => 1, ',' => 1, '?' => 1, ':' => 1, '!' => 1, '.' => 1,
+            '+' => 1, '-' => 1, '*' => 1, '/' => 1, '%' => 1, '<' => 1, '>' => 1,
+            '&' => 1, '|' => 1, '^' => 1, '~' => 1, ';' => 1, '{' => 1,
         );
         $allowFuncs = array_fill_keys(\App\Service\System\TemplateService::safeTemplateCallAllowlist(), true);
+        $allowBlocks = array_fill_keys(\App\Service\System\TemplateService::safeBlockCallAllowlist(), true);
+        $allowVarRoots = array_fill_keys(\App\Service\System\TemplateService::templateVarRootAllowlist(), true);
         $inPhp = false;
         for ($i = 0; $i < $n; $i++) {
             $tok = $tokens[$i];
@@ -758,16 +848,41 @@ class LexicalSafetyService
                     $inPhp = false;
                     continue;
                 }
-                if (!$inPhp || $t === T_WHITESPACE || $t === T_COMMENT || $t === T_DOC_COMMENT) {
+                if (!$inPhp || $t === T_WHITESPACE) {
+                    continue;
+                }
+                if ($t === T_COMMENT || $t === T_DOC_COMMENT) {
+                    $findings[] = array('kind' => 'compiled_comment', 'name' => 'comment', 'expr' => '');
                     continue;
                 }
                 if (isset($bannedTokens[$t])) {
                     $findings[] = array('kind' => 'compiled_banned_token', 'name' => $tok[1], 'expr' => '');
                     continue;
                 }
-                if ($t === T_VARIABLE && isset($bannedVars[$tok[1]])) {
-                    $findings[] = array('kind' => 'compiled_superglobal', 'name' => $tok[1], 'expr' => '');
-                    continue;
+                if ($t === T_AS) {
+                    static $protectedCompiledLoopVars = array(
+                        '$uid' => 1, '$gid' => 1, '$user' => 1, '$conf' => 1, '$config' => 1,
+                        '$__tplconf' => 1, '$safe_token' => 1, '$admin_entry' => 1, '$grouplist' => 1,
+                        '$sid' => 1, '$nncms' => 1, '$maccms' => 1,
+                    );
+                    for ($j = $i + 1; $j < $n; $j++) {
+                        $jt = $tokens[$j];
+                        if ($jt === ')' || $jt === '{') break;
+                        if (is_array($jt) && $jt[0] === T_VARIABLE && isset($protectedCompiledLoopVars[$jt[1]])) {
+                            $findings[] = array('kind' => 'compiled_loop_var_protected', 'name' => $jt[1], 'expr' => '');
+                        }
+                    }
+                }
+                if ($t === T_VARIABLE) {
+                    if (isset($bannedVars[$tok[1]])) {
+                        $findings[] = array('kind' => 'compiled_superglobal', 'name' => $tok[1], 'expr' => '');
+                        continue;
+                    }
+                    $varRoot = substr($tok[1], 1);
+                    if (!isset($allowVarRoots[$varRoot])) {
+                        $findings[] = array('kind' => 'compiled_unknown_var', 'name' => $tok[1], 'expr' => '');
+                        continue;
+                    }
                 }
                 $isName = ($t === T_STRING)
                     || (defined('T_NAME_FULLY_QUALIFIED') && $t === T_NAME_FULLY_QUALIFIED)
@@ -780,9 +895,11 @@ class LexicalSafetyService
                     }
                     $next = self::nextSignificant($tokens, $i + 1);
                     if ($next !== null && $next[0] === '(') {
-                        if ($t !== T_STRING || (!isset($allowFuncs[$lower]) && !preg_match('/^block_[a-z0-9_]+$/', $lower))) {
+                        if ($t !== T_STRING || (!isset($allowFuncs[$lower]) && !isset($allowBlocks[$lower]))) {
                             $findings[] = array('kind' => 'compiled_unknown_call', 'name' => $tok[1], 'expr' => '');
                         }
+                    } elseif ($t !== T_STRING || !isset($allowConst[$lower])) {
+                        $findings[] = array('kind' => 'compiled_unknown_const', 'name' => $tok[1], 'expr' => '');
                     }
                 }
             } else {
@@ -791,15 +908,46 @@ class LexicalSafetyService
                 }
                 if ($tok === '`') {
                     $findings[] = array('kind' => 'compiled_backtick', 'name' => '`', 'expr' => '');
+                } elseif ($tok === '"') {
+                    $findings[] = array('kind' => 'compiled_interpolated_string', 'name' => '"', 'expr' => '');
                 } elseif ($tok === '$') {
                     $after = self::nextSignificant($tokens, $i + 1);
                     if ($after !== null && $after[0] === T_VARIABLE) {
                         $findings[] = array('kind' => 'compiled_var_var', 'name' => '$$' . $after[1], 'expr' => '');
                     }
+                } elseif ($tok === '=') {
+                    // 仅允许编译器 process_block() 生成的 `$data = block_<allowed>(...)` 或未知区块降级 `$data = array()`
+                    $prev = self::prevSignificant($tokens, $i - 1);
+                    $nextIdx = self::nextSignificantIndex($tokens, $i + 1);
+                    $next = $nextIdx !== null ? (is_array($tokens[$nextIdx]) ? $tokens[$nextIdx] : array(0 => $tokens[$nextIdx], 1 => (string)$tokens[$nextIdx])) : null;
+                    $isBlockAssign = ($prev !== null && $prev[0] === T_VARIABLE && $prev[1] === '$data'
+                        && $next !== null && $next[0] === T_STRING
+                        && isset($allowBlocks[strtolower((string)$next[1])]));
+                    $isEmptyArrayFallback = false;
+                    if (!$isBlockAssign && $prev !== null && $prev[0] === T_VARIABLE && $prev[1] === '$data'
+                        && $next !== null && $next[0] === T_ARRAY && $nextIdx !== null) {
+                        $pOpen = self::nextSignificantIndex($tokens, $nextIdx + 1);
+                        $pClose = $pOpen !== null ? self::nextSignificantIndex($tokens, $pOpen + 1) : null;
+                        $isEmptyArrayFallback = ($pOpen !== null && $tokens[$pOpen] === '(' && $pClose !== null && $tokens[$pClose] === ')');
+                    }
+                    if (!$isBlockAssign && !$isEmptyArrayFallback) {
+                        $findings[] = array('kind' => 'compiled_assignment', 'name' => '=', 'expr' => '');
+                    }
                 } elseif ($tok === '(') {
                     $prev = self::prevSignificant($tokens, $i - 1);
-                    if ($prev !== null && ($prev[1] === ')' || $prev[1] === ']' || $prev[0] === T_VARIABLE || $prev[0] === T_CONSTANT_ENCAPSED_STRING)) {
-                        $findings[] = array('kind' => 'compiled_dynamic_call', 'name' => (string)$prev[1], 'expr' => '');
+                    if ($prev !== null) {
+                        $okPrev = false;
+                        if ($prev[0] === T_STRING) {
+                            $pl = strtolower((string)$prev[1]);
+                            $okPrev = isset($allowFuncs[$pl]) || isset($allowBlocks[$pl]);
+                        } elseif (is_int($prev[0]) && isset($allowBeforeParenTokens[$prev[0]])) {
+                            $okPrev = true;
+                        } elseif (is_string($prev[0]) && isset($allowBeforeParenChars[$prev[0]])) {
+                            $okPrev = true;
+                        }
+                        if (!$okPrev) {
+                            $findings[] = array('kind' => 'compiled_dynamic_call', 'name' => (string)$prev[1], 'expr' => '');
+                        }
                     }
                 }
             }

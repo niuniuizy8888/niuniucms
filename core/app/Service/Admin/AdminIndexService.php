@@ -72,28 +72,37 @@ class AdminIndexService
         strlen($password) > 4096 and message(-1, '密码长度不能超过4096个字符');
         empty($email) and message('email', lang('email_is_empty'));
 
-        // 限流键用字符串 IP（IPv6 下 $longip≡0 会让全部 v6 出口共享一个桶；）
-        // 次数/窗口读「限速设置」（未配置 10/300）；键加 admin| 前缀，与前台登录分桶计数
+        // 限流键 IPv6 按 /64 归并；跨 IP 单账号上限仅统计**失败**尝试，并对管理员上次成功登录的同 /24 常用网段豁免全局锁死（仍受单 IP 10/300s 约束）
+        $ipBucket = ip_rate_bucket();
         list($rateMax, $rateWindow) = login_rate_limits(10, 300);
-        if (!login_rate_check('admin|' . ip(), $rateMax, $rateWindow)) {
+        if (!login_rate_check('admin|' . $ipBucket, $rateMax, $rateWindow)) {
             message(-1, '登录尝试过于频繁，请' . max(1, (int)ceil($rateWindow / 60)) . '分钟后再试');
         }
-        // 审计修复（F-06）：与前台同口径，邮箱限流键归一为小写（DB 大小写不敏感）。
-        // L-2（R4）：账户桶改为「账号+IP 组合」键，消除纯账号锁定 DoS（换 IP 猛打某邮箱不再能全局锁死受害者账号）；无验证码体系故仅 账号+IP + 每IP 两桶。
-        if ($email !== '' && !login_rate_check('admin_uip_' . mb_strtolower($email, 'UTF-8') . '|' . ip(), 10, 300)) {
+        $acctKey = mb_strtolower($email, 'UTF-8');
+        if ($acctKey !== '' && !login_rate_check('admin_uip_' . $acctKey . '|' . $ipBucket, 10, 300)) {
             message(-1, '该账户在本 IP 登录尝试过于频繁，请5分钟后再试');
         }
 
-        $_user = self::findUserForLogin($email);
-        self::verifyPassword($_user, $password);
+        $_user = self::findUserForLogin($email, $acctKey);
+        $curIp = (string)ip();
+        $lastLong = intval($_user['login_ip'] ?? 0);
+        $familiarSubnet = ($lastLong > 0
+            && false !== filter_var($curIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+            && ip_bind_subnet($curIp, false) === ip_bind_subnet(safe_long2ip($lastLong), false));
+        if (!$familiarSubnet && $acctKey !== ''
+            && (!\App\Service\System\ThrottleService::peek('login', login_account_key('admin_', $acctKey), 30, 600)
+                || !\App\Service\System\ThrottleService::peek('login', login_uid_key('admin_', intval($_user['uid'])), 30, 600))) {
+            message(-1, '该账户登录失败次数过多，请稍后再试或使用上次常用网络登录');
+        }
+        self::verifyPassword($_user, $password, $acctKey);
 
         // 安全红线：仅发放后台 token 给具备 intoadmin 权限的用户组，防止任意注册用户进入后台
-        if (FALSE === group_access(intval($_user['gid']), 'intoadmin')) {
+        if (FALSE === \App\Service\Account\GroupService::access(intval($_user['gid']), 'intoadmin')) {
             admin_audit_log('login_denied_no_admin', array('target_uid' => intval($_user['uid']), 'email' => $email), 'admin_login');
             message(-1, '该账户无后台管理权限');
         }
 
-        user_update($_user['uid'], array(
+        \App\Service\Account\UserService::update($_user['uid'], array(
             'login_date' => $time,
             'login_ip' => $longip,
         ));
@@ -105,7 +114,7 @@ class AdminIndexService
         admin_token_set(intval($_user['uid'])); // S-7：显式绑定签发 uid
         // 同步前台登录态：后台路由权限（group_access managexxx）基于前台会话 gid，
         // 仅发 admin_token 会导致后台登录后所有管理页面"权限不足"
-        user_token_set(intval($_user['uid']));
+        \App\Service\Account\UserAuthService::tokenSet(intval($_user['uid']));
         admin_audit_log('login_success', array('target_uid' => intval($_user['uid'])), 'admin_login');
 
         return array(
@@ -115,7 +124,7 @@ class AdminIndexService
     }
 
     /**
-     * 后台登出（case 'logout'，GET/POST 均接受）。
+     * 后台登出（case 'logout'，仅接受 POST）。
      * 过 admin_logout 场景 token 校验后清 admin_token + 前台 user_token、会话 uid 归 0 并轮换会话 id。
      *
      * @param mixed $uid  当前会话 uid（token 校验主体）
@@ -124,12 +133,13 @@ class AdminIndexService
      */
     public static function logout($uid, array $conf): array
     {
-        $safeToken = param('safe_token');
+        $safeToken = (string)_POST('safe_token', '');
         admin_bull_token_guard($uid, 'admin_logout', $safeToken);
 
         admin_audit_log('logout');
         admin_token_clean();
-        user_token_clear();
+        \App\Service\Account\UserAuthService::revokeTokens(intval($uid));
+        \App\Service\Account\UserAuthService::tokenClear();
         // 与前台登出对称：清除会话 uid/admin_ok 并轮换会话 id
         $_SESSION['uid'] = 0;
         $_SESSION['admin_ok'] = 0;
@@ -190,19 +200,19 @@ class AdminIndexService
                 'REMOTE_ADDR' => _SERVER('REMOTE_ADDR'),
             ),
             'stat' => array(
-                'art' => art_count(),
-                'vod' => video_count(),
-                'tag' => tag_count(),
+                'art' => \App\Service\Content\ArtService::count(),
+                'vod' => \App\Repository\RepositoryFactory::vod()->count(),
+                'vod_day' => \App\Repository\RepositoryFactory::vod()->count(array('create_date' => array('>=' => strtotime(date('Y-m-d 00:00:00'))))),
+                'art_day' => \App\Service\Content\ArtService::count(array('create_date' => array('>=' => strtotime(date('Y-m-d 00:00:00'))))),
+                'tag' => \App\Service\Content\TagService::count(),
                 'users' => isset($runtime['users']) ? $runtime['users'] : 0,
+                'onlines' => isset($runtime['onlines']) ? $runtime['onlines'] : 0,
                 'disk_free_space' => function_exists('disk_free_space') ? humansize(disk_free_space(\APP_PATH)) : lang('unknown'),
             ),
         );
     }
 
-    /**
-     * 仪表盘「最近动态」：最新视频/文章/新注册用户按时间合并
-     */
-    /**
+/**
      * 最近动态（视频/文章/用户各取最近几条，按时间归并）。
      *
      * 代码审查 #4 修复：三个来源原先都是空 `catch (\Throwable $e) {}`——任何一个模块出错
@@ -329,24 +339,20 @@ class AdminIndexService
      * @param string $email 邮箱或用户名（已由 login() 侧 filter_all_html 转义）
      * @return array 命中的用户整行；未命中经 message() 中断请求（不返回空数组）
      */
-    private static function findUserForLogin(string $email): array
+    private static function findUserForLogin(string $email, string $acctKey = ''): array
     {
         // 枚举防护：账号不存在与密码错误统一为「密码错误」文案，并以哑 bcrypt 比对拉平时序
-        if (is_email($email, $err)) {
-            $_user = user_read_by_email($email);
-            if (empty($_user)) {
+        $_user = is_email($email, $err)
+            ? \App\Service\Account\UserService::readByEmail($email)
+            : \App\Service\Account\UserService::readByUsername($email);
+        if (empty($_user)) {
+            $allowed = ($acctKey === '') || \App\Service\System\ThrottleService::peek('login', login_account_key('admin_', $acctKey), 30, 600);
+            if ($allowed) {
+                if ($acctKey !== '') login_rate_check(login_account_key('admin_', $acctKey), 30, 600);
                 password_verify($email, '$2y$12$qjmeqFrQYlWr7xeVfBY7ZOXeHzhCyOA7I6beMFOxnbLzDlM9QtdMe');
                 admin_audit_log('login_failed', array('target_uid' => 0), 'admin_login_error');
-                message('password', lang('password_incorrect'));
             }
-            return $_user;
-        }
-
-        $_user = user_read_by_username($email);
-        if (empty($_user)) {
-            password_verify($email, '$2y$12$qjmeqFrQYlWr7xeVfBY7ZOXeHzhCyOA7I6beMFOxnbLzDlM9QtdMe');
-            admin_audit_log('login_failed', array('target_uid' => 0), 'admin_login_error');
-            message('password', lang('password_incorrect'));
+            message($allowed ? 'password' : -1, $allowed ? lang('password_incorrect') : '该账户登录失败次数过多，请稍后再试');
         }
         return $_user;
     }
@@ -360,7 +366,7 @@ class AdminIndexService
      * @param string $password 明文口令
      * @return void 校验通过静默返回（迁移为副作用）
      */
-    private static function verifyPassword(array $_user, string $password): void
+    private static function verifyPassword(array $_user, string $password, string $acctKey = ''): void
     {
         $storedHash = (string)$_user['password'];
         $storedSalt = (string)$_user['salt'];
@@ -369,10 +375,12 @@ class AdminIndexService
         // 旧式 MD5 登录成功后自动迁移 bcrypt（与前台登录同口径，统一验密函数）
         if ($check && strlen($storedHash) === 32 && ctype_xdigit($storedHash)) {
             $newHash = password_hash($password, PASSWORD_BCRYPT);
-            user_update($_user['uid'], array('password' => $newHash, 'salt' => ''));
+            \App\Service\Account\UserService::update($_user['uid'], array('password' => $newHash, 'salt' => ''));
         }
 
         if (!$check) {
+            if ($acctKey !== '') login_rate_check(login_account_key('admin_', $acctKey), 30, 600);
+            login_rate_check(login_uid_key('admin_', intval($_user['uid'])), 30, 600);
             admin_audit_log('login_failed', array('target_uid' => intval($_user['uid'])), 'admin_login_error');
             message('password', lang('password_incorrect'));
         }

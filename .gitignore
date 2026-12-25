@@ -7,6 +7,7 @@ Thumbs.db
 # Local tooling artifacts
 graphify-out/
 .graphifyignore
+/preview/
 
 # Runtime / caches / logs
 runtime/*
@@ -33,10 +34,10 @@ runtime/throttle/*
 # 安全审查 M-4：随包分发的目录级防护 .htaccess（根目录 .htaccess 仍属站点本地伪静态配置，不入库）
 !/core/.htaccess
 !/runtime/.htaccess
+!/runtime/backup/.htaccess
 !/tools/.htaccess
 !/.skills/.htaccess
 !/plugins/.htaccess
-!/plugins/live/template/.htaccess
 !/upload/.htaccess
 !/template/.htaccess
 !/template/default/html/.htaccess
@@ -44,16 +45,21 @@ runtime/throttle/*
 !/data/.htaccess
 !/docker/.htaccess
 !/route/.htaccess
-404.html
+/404.html
 /index.html
 core/install.lock
 core/config/install.lock
 core/config/config.php
 core/config/database.php
+core/config/domain.php
+core/config/throttle.php
+core/config/site.php
 
-# Local maintenance records
+# Local maintenance & planning records
 .skills/更新记录.md
-.skills/claude.md
+.skills/dkewl-template-catalog.md
+.skills/plans/
+.skills/specs/
 
 # Optional package directories
 vendor/
@@ -69,13 +75,15 @@ node_modules/
 *.bak.*
 *.tmp
 
-# 商店/第三方主题：仅演示站本地使用，不入公共仓库
+# 商店/第三方主题：仅演示站/商店分发使用，不入公共仓库
 /template/[0-9]*/
 /template/9C18A*/
+/template/niuniucms_template*/
 
 # U-2 运行时数据目录(data/)：运行时配置迁移到此，和 core/config 下旧文件一样不入库
 data/config.php
 data/database.php
 data/domain.php
 data/throttle.php
+data/site.php
 data/install.lock

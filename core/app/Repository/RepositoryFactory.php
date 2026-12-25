@@ -21,7 +21,7 @@ class RepositoryFactory
     public static function table(string $table, string $primaryKey): DbTableRepository
     {
         // 表名白名单：仅允许 [a-z_][a-z0-9_]*，防任意表访问（安全红线）
-        if (!preg_match('#^[a-z_][a-z0-9_]*$#', $table)) {
+        if (!preg_match('#^[a-z_][a-z0-9_]*$#D', $table)) {
             return new DbTableRepository('', $primaryKey);
         }
         $key = $table . ':' . $primaryKey;

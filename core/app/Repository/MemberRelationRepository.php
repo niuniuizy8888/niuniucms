@@ -21,7 +21,8 @@ class MemberRelationRepository
         $content = $db->qi($db->tablepre . ($model === 1 ? 'art' : 'vod'));
         $id = $model === 1 ? 'aid' : 'vid';
         $from = ' FROM ' . $relation . ' r INNER JOIN ' . $content . ' c ON c.' . $id . '=r.' . $id
-            . ' WHERE r.uid=? AND r.model=? AND c.cid IN (' . implode(',', array_fill(0, count($categoryIds), '?')) . ')';
+            . ' WHERE r.uid=? AND r.model=? AND c.cid IN (' . implode(',', array_fill(0, count($categoryIds), '?')) . ')'
+            . ($model === 0 ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('c.status') : '');
         $args = array_merge([$uid, $model], $categoryIds);
         $count = $db->prepare_execute('SELECT COUNT(*)' . $from, $args);
         if (!$count) return $empty;

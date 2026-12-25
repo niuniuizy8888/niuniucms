@@ -38,7 +38,6 @@ $g_session_invalid = FALSE; // 0: 有效， 1：无效
 // ==================== 兼容壳（CRUD） ====================
 // @deprecated 底层 CRUD 转发到 RepositoryFactory，新代码应直接使用 RepositoryFactory
 
-/** @deprecated 兼容壳：转发 RepositoryFactory::table('session','sid')->update(array('sid' => $sid), $update, $d)（QueryBuilder 真·预编译）。⚠ 这是绕过 SessionService::putRow() 的裸写路径——没有列宽截断、没有回读确认、没有失败留痕；url/useragent 一旦超出真实列宽（install.sql 现为 varchar(255)；存量未跑列宽迁移的站点仍是 url char(32)/useragent char(128)）严格模式就报 1406，而 PdoDriver::error() 把它吞成 false ⇒ 主行静默写不进去，这正是 §七 排障表「session 主行写不进 = 严格模式 1406」的历史根因；SessionService::putRow() 的截断+回读确认+session_write_error 留痕就是为堵这条路径，本函数没有这些保护。会话主行写入请用 SessionService，新代码不要再调本函数。@param string $sid 会话 ID（char(32)） @param array $update 列=>值（列名 +/− 后缀=自增表达式） @param \PdoDriver|null $d 连接选择器 @return int|false 影响行数；空 cond/空 update 为 FALSE */
 /** @deprecated 兼容壳：转发 RepositoryFactory::table('session','sid')->findOne(array('sid' => $sid), $orderby, $col, $d)。只取 nncms_session 主行，bigdata=1 的行不会去 session_data 展开 data（那是 SessionService::read 的职责），拿到的是原始存储行、不含格式化。@param string $sid 会话 ID @param array $orderby db_find 风格 列=>1/-1 @param array $col 显式列清单；空 ⇒ SELECT * @param \PdoDriver|null $d 连接选择器 @return array|null 主行数据；无记录 NULL（QueryBuilder::first 空结果统一给 null） */
 function session_read($sid, $orderby = array(), $col = array(), $d = NULL)
 {
@@ -57,9 +56,6 @@ function session_delete($cond = array(), $d = NULL)
     // hook model_session_session_delete_end.php
     return $r;
 }
-/** @deprecated 兼容壳：转发 RepositoryFactory::table('session','sid')->find(...)，DbTableRepository::find 语义（$key 非空则按其列值重键）。在线统计已改走 SessionService::onlineCount()/onlineListCache()（Redis SCAN + mget，MySQL 兜底），新代码不要再调本函数。@param array $cond @param array $orderby 列=>1/-1 @param int $page 页码（1 起） @param int $pagesize 每页条数 @param string $key 结果重键列；空=顺序索引 @param array $col 显式列清单；空 ⇒ SELECT *（DEBUG>0 时才记 sql_star_select） @param \PdoDriver|null $d 连接选择器 @return array 行列表；无结果为空数组 */
-/** @deprecated 兼容壳：转发 RepositoryFactory::table('session','sid')->count($cond, $d)。只统计 nncms_session 主行；在线人数请用 SessionService::onlineCount()（含 Redis 侧会话）。@param array $cond 空数组=全表计数 @param \PdoDriver|null $d 连接选择器 @return int DbTableRepository::count 声明 : int */
-/** @deprecated 兼容壳：转发 RepositoryFactory::table('session_data','sid')->update(array('sid' => $sid), $update, $d)。裸 UPDATE，不经 SessionService::putData() 的「diff 先行 + 整行 REPLACE + 回读确认 + 失败留痕」三级策略。@param string $sid 会话 ID @param array $update 列=>值 @param \PdoDriver|null $d 连接选择器 @return int|false 影响行数；空参 FALSE */
 /** @deprecated 兼容壳：转发 RepositoryFactory::table('session_data','sid')->findOne(array('sid' => $sid), $orderby, $col, $d)。@param string $sid 会话 ID @param array $orderby db_find 风格 @param array $col 显式列清单；空 ⇒ SELECT * @param \PdoDriver|null $d 连接选择器 @return array|null data 行；无记录 NULL。⚠ 老库升级行 data 列可能为 NULL，消费前要 (string) 强转（SessionService::read 即如此处理，Handler::read 要求 string 返回） */
 function session_data_read($sid, $orderby = array(), $col = array(), $d = NULL)
 {
@@ -105,7 +101,6 @@ function sess_read($sid)
     // hook model_session_sess_read_end.php
     return \App\Service\Account\SessionService::read($sid);
 }
-/** @deprecated 兼容壳：转发 SessionService::newSession($sid)。职责是「新会话落地」：无 cookie_test 时只下发 cookie_test（AES-256-GCM 加密的 md5(UA+longip) 指纹）并直接返回**不写库**；已带 cookie_test 时经 hash_equals 恒时校验，不符则置 $g_session_invalid=TRUE（后续判「非法操作」的依据之一），随后把 url/useragent 原样交给 SessionService::putRow() 写主行——超长截断与 1406 留痕都在 putRow 里，不在本壳。@param string $sid 会话 ID @return NULL 底层无返回值，调用方不得消费 */
 /** @deprecated 兼容壳：转发 SessionService::write($sid, $data)，会话处理器的写入回调。要点：$data 只当**真值开关**用——为真时实际写入内容取自 session_encode()（当前 $_SESSION），不是传进来的字符串；会话未激活则退化成空串。落库经 putRow()/putData()（按真实列宽截断 + 失败重试 + session_write_error 留痕），带写入前重读按键合并（防并发覆盖 safe_token 场景键）、P-9 延迟更新短路、匿名无数据不建行三档优化。@param string $sid 会话 ID @param mixed $data 真值=按当前会话编码写入；空值=只更新主行元数据 @return bool 恒 TRUE（写失败以日志留痕表达，不上抛，调用方不能据此判定落库成功） */
 function sess_write($sid, $data)
 {
@@ -134,7 +129,6 @@ function sess_gc($maxlifetime)
 // ==================== 兼容壳（Redis 连接） ====================
 // @deprecated Redis 连接逻辑已迁入 SessionService::redisConfig() / SessionService::redis()
 
-/** @deprecated 改用 \App\Service\Account\SessionService::redisConfig() */
 /** @deprecated 改用 \App\Service\Account\SessionService::redis() */
 function _sess_redis(): ?Redis
 {
@@ -155,7 +149,6 @@ function sess_start()
     return \App\Service\Account\SessionService::start();
 }
 
-/** @deprecated 兼容壳：转发 SessionService::clearAttach()——用 global $sid 把当前会话主行的 bigdata 复位为 0 并删除 session_data 行（附件/超大上传会话用后即焚）。主行不存在或本就非 bigdata 时不动。@return bool 恒 TRUE */
 /** @deprecated 兼容壳：转发 SessionService::onlineCount()——Redis SCAN 出的 sess_* 会话数 + MySQL 侧 uid>0 的登录主行数相加，返回 max(1, 合计)（**下限 1，永不返回 0**）。不做分页缓存，每次调用都真扫。@return int 在线数（含匿名 Redis 会话） */
 function online_count()
 {
@@ -165,7 +158,6 @@ function online_count()
     return \App\Service\Account\SessionService::onlineCount();
 }
 
-/** @deprecated 兼容壳：转发 SessionService::onlineListCache()——在线用户明细列表（字段 uid/username/gid/ip_fmt/last_date_fmt/url/useragent），来源为 Redis SCAN 登录会话 + MySQL uid>0 主行按 uid 去重合并（MySQL 取最多 1000 行）。请求内 static memo + 300s 分布式缓存（键 online_list）；只收登录用户，匿名不计入。@return array 明细行列表（顺序索引）；无在线用户为空数组 */
 /** @deprecated 兼容壳：转发 SessionService::onlineUserListCache()——在线用户 UID 集合（以 uid 为键、值仅含 uid），用于「某人是否在线」判定，与 online_list_cache 同取数口径（Redis 优先、MySQL uid>0 兜底、只含登录用户），各自独立缓存键（online_user_list，TTL 300s）。@return array uid 为键的集合；无在线用户为空数组 */
 function online_user_list_cache()
 {

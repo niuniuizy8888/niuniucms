@@ -11,17 +11,19 @@
         <div class="w-full grow flex justify-center">
             <div class="flex flex-col w-full">
                 <div class="container mx-auto px-4 py-4">
+                    <h1 class="text-xl font-bold mb-3">{h:$cate.name}</h1>
                     <div class="flex flex-wrap gap-2 mb-4">
                         {loop:$sonlist $s}
                         <a class="filter-item text-nowrap {if:$cid==$s['cid']}active{/if}" href="{$s.url}">{h:$s.name}</a>
                         {/loop}
                     </div>
+                    {inc:public/ad.html}
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 w-full">
                         {loop:$artlist $v}
                         <div class="cursor-pointer">
                             <a href="{$v.url}">
                                 <div class="topic-details-card">
-                                    <div class="flex flex-col sm:flex-row gap-4">
+                                    <div class="flex flex-row gap-4">
                                         <div class="nn-cover-art" style="position: relative; overflow: hidden; border-radius: 10px; flex-shrink: 0;">
                                             <img loading="lazy" src="{h:$v.pic}" alt="{h:$v.name}" class="rounded-xl" style="position: absolute; height: 100%; width: 100%; inset: 0px; object-fit: cover;">
                                         </div>

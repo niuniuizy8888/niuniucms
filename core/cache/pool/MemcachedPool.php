@@ -21,11 +21,14 @@ class MemcachedPool
     private $maxSize;
     /** @var string */
     private $bucketKey;
+    /** @var bool */
+    private $allowPhpSerializer = false;
 
     public function __construct(array $config, string $persistentId = '')
     {
-        $this->servers       = $config['servers'] ?? [['host' => '127.0.0.1', 'port' => 11211]];
-        $this->maxSize       = (int)($config['pool_max'] ?? 10);
+        $this->servers            = $config['servers'] ?? [['host' => '127.0.0.1', 'port' => 11211]];
+        $this->maxSize            = (int)($config['pool_max'] ?? 10);
+        $this->allowPhpSerializer = !empty($config['allow_php_serializer']);
         $serverStr = implode(',', array_map(function($s) { return "{$s['host']}:{$s['port']}"; }, $this->servers));
         // ⚠ 持久连接 ID 必须绑定**服务器集合**（审查修复）：php-memcached 按 persistent_id 复用
         //   底层连接，不同服务器配置的两个驱动若共用同一 ID，后建者的 getServerList() 非空会跳过
@@ -89,12 +92,25 @@ class MemcachedPool
     {
         try {
             $mem = new Memcached($this->persistentId);
-            // 优先使用 SERIALIZER_JSON_ARRAY（保持关联数组，避免 SERIALIZER_JSON 把数组还原成 stdClass，
-            // 同时彻底消除 php-memcached 扩展层无 allowed_classes 限制的 PHP 反序列化面）。
-            // MemcachedDriver 也会在 PHP 侧对非整数值显式 serialize + allowed_classes=false 反序列化。
-            if (defined('Memcached::HAVE_JSON_SERIALIZER') && constant('Memcached::HAVE_JSON_SERIALIZER')
-                && defined('Memcached::SERIALIZER_JSON_ARRAY')) {
+            // 优先使用 SERIALIZER_JSON_ARRAY（注意 ext-memcached 真实常量名为 Memcached::HAVE_JSON，兼容旧名 HAVE_JSON_SERIALIZER），
+            // 次选无对象反序列化能力的 SERIALIZER_MSGPACK；严禁静默落回默认 SERIALIZER_PHP（防共享 Memcached 标志位触发 C 层对象注入）。
+            $hasJson = (defined('Memcached::HAVE_JSON') && constant('Memcached::HAVE_JSON'))
+                || (defined('Memcached::HAVE_JSON_SERIALIZER') && constant('Memcached::HAVE_JSON_SERIALIZER'));
+            if ($hasJson && defined('Memcached::SERIALIZER_JSON_ARRAY')) {
                 $mem->setOption(Memcached::OPT_SERIALIZER, Memcached::SERIALIZER_JSON_ARRAY);
+            } elseif ($hasJson && defined('Memcached::SERIALIZER_JSON')) {
+                $mem->setOption(Memcached::OPT_SERIALIZER, Memcached::SERIALIZER_JSON);
+            } elseif (defined('Memcached::HAVE_MSGPACK') && constant('Memcached::HAVE_MSGPACK') && defined('Memcached::SERIALIZER_MSGPACK')) {
+                $mem->setOption(Memcached::OPT_SERIALIZER, Memcached::SERIALIZER_MSGPACK);
+            }
+            if (defined('Memcached::SERIALIZER_PHP')
+                && $mem->getOption(Memcached::OPT_SERIALIZER) === Memcached::SERIALIZER_PHP
+                && !$this->allowPhpSerializer
+                && !$this->isAllLoopback()) {
+                if (function_exists('xn_log')) {
+                    xn_log('MemcachedPool disabled for non-loopback server: ext-memcached lacks JSON/MsgPack serializer (SERIALIZER_PHP blocked)', 'cache_error');
+                }
+                return null;
             }
             // 检查是否已添加过服务器（持久连接可能已存在）
             $existing = $mem->getServerList();
@@ -119,6 +135,18 @@ class MemcachedPool
      * @param Memcached $mem
      * @return void
      */
+    private function isAllLoopback(): bool
+    {
+        if (empty($this->servers) || !is_array($this->servers)) return false;
+        foreach ($this->servers as $s) {
+            $h = strtolower(trim((string)($s['host'] ?? ''), " \t\r\n[]"));
+            if ($h === '' || ($h !== '127.0.0.1' && $h !== '::1' && $h !== 'localhost' && $h[0] !== '/')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private function discard(Memcached $mem): void
     {
         try { $mem->quit(); } catch (\Throwable $e) {}

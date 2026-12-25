@@ -9,13 +9,24 @@ if (page_cache_start($cacheKey)) return;
 $page = param(2, 1);
 // 发布前检查修复（C-3）：深分页钳制（route/list.php 同款）
 $page = max(1, intval($page)); // 越界由 TypeService 按真实总页数 302 钳制
-$type = param(1, '');
+$type = param(1, '', FALSE);
 $fallbackCid = intval(param('cid', 0));
 $data = \App\Service\Front\TypeService::build($type, intval($page), $fallbackCid, $conf, $catelist, $areaarray, $yeararray, $langarray);
 
 
 // hook route_type_data_after.php
 // 非法 cid / 选项值 ⇒ 404（不写页缓存）；越界页 ⇒ 302 末页（search 同款）
+if (!empty($data['forbidden'])) {
+    http_response_code(403);
+    if ($json) {
+        message(-1, lang('forbidden'));
+    }
+    $header['title'] = '无权限';
+    \App\Service\Front\SeoService::apply(array('seo_title' => '无权限 - ' . $conf['sitename']));
+    $msg = $message = '您无权访问此栏目，请登录或升级会员';
+    include _file(view_load('message'));
+    return;
+}
 if (!empty($data['not_found'])) {
     http_response_code(404);
     include _include(APP_PATH . '404.html');
@@ -68,7 +79,7 @@ if ($json) {
     $api_json['pagesize'] = $pagesize; 
     $api_json['page_url'] = $page_url;
     $api_json['videolist'] = $videolist;
-    $api_json['adlist'] = $adlist = array();
+    $api_json['adlist'] = $adlist;
     $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
 } else {
     include _file(view_load('type', $cid));

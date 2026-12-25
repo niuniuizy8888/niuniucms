@@ -32,16 +32,6 @@ function http_get($url, $cookie = '', $timeout = 30, $times = 3, $context = '')
     return https_post($url, '', $cookie, $timeout, 'GET', $context);
 }
 /**
- * HTTP 请求依赖 cURL，以固定校验后的 IP；缺失扩展时失败关闭。
- * @param string $url 请求地址
- * @param string|array $post POST数据
- * @param string $cookie Cookie字符串
- * @param int $timeout 超时时间（秒）
- * @param int $times 重试次数
- * @return string|false 响应内容
- */
-
-/**
  * Shared cURL setup: initializes handle with common options.
  * Callers should set HEADER, USERAGENT, method-specific options, and execute.
  */
@@ -104,34 +94,10 @@ function https_post($url, $post = '', $cookie = '', $timeout = 30, $method = 'PO
     if ($http_code >= 400) return xn_error(-1, "HTTP Error: {$http_code}");
     return $data;
 }
-// 来源说明（收尾轮结案，原为 NOTICE.md §2 登记依据，署名现归口 .skills/开发规范.md 末节）：
-// 本文件历史上有一个**来源不明**的多线程抓取函数（旧名 http_multi_get），注释自称「收集于互联网
-// 并经实测整理」并附「会导致 CPU 100%，勿在高频路径调用」告警。**该函数已不在本仓**（全仓零定义、
-// 零调用）。现存的并发实现是本文件下方的 https_request_multi()：
-//   · 只使用本项目自研的 _curl_setup / outbound_url_safe / http_url_resolve 三个内部件；
-//   · 循环用 curl_multi_select(0.5) 阻塞等待（非忙等，与旧告警描述不符）；
+// 并发 HTTP 请求实现见本文件下方的 https_request_multi()：
+//   · 复用 _curl_setup / outbound_url_safe / http_url_resolve 三个内部辅助函数；
+//   · 循环用 curl_multi_select(0.5) 阻塞等待；
 //   · 带逐跳重定向 SSRF 复查、CURLOPT_RESOLVE 固定已校验 IP、单响应体上限。
-// repo 内可查证据：2026-10-08 变更集已把 https_request_multi 称作「项目既有」做法
-// （oldskills/security/CHANGESET-2026-10-08.md（与 web 根同级，已归档））。⚠ 本仓 .git 为 0 提交、无历史可比，
-// 故此处只做「旧来源不明代码已离树 + 现实现为本项目代码」的事实陈述，不再保留待核告警。
-
-/**
- * ==================== 出站请求 SSRF 防护 ====================
- * 统一入口：outbound_url_safe()（scheme + DNS 解析 + 内网 IP 拦截）
- * 全部出站点（实测 grep 枚举，共 11 处直接调用；新增出网必须并入本清单）：
- *   本文件 http_get / _curl_setup / https_post / https_request_multi（入口+每跳）/
- *         outbound_curl_exec / http_download_to_file；
- *   core/func/misc.php https_request（经 _curl_setup 过闸，本身不直接调）；
- *   Service 侧 ApiExecutionService、ThumbnailService、ElasticService；
- *   plugins/live/route/live.php（后台可改的播放器地址）。
- * 重定向逐跳复查（outbound_curl_exec）。
- * 说明：CloudOpsService/SetManageService/DomainReplaceService/api.php 只在注释里提及本闸、
- *   并无直接调用（它们复用上面的取数函数）——旧清单里的 http_post/save_image/http_multi_get/
- *   https_get 本仓无定义，已剔除，别按旧名去找出口。
- * 注意：内网/保留段拦截由 conf['outbound_block_private'] 控制（安全审查 M-3 起出厂默认 1=拦截；
- * 0=不拦，需管理员显式配置；存量 config.php 里显式写了 0 的站点保持原值）；低层谓词 outbound_ipv4_safe/outbound_ipv6_safe 语义不变，仍可用于
- * 需要单点判定"这是不是内网地址"的场景。
- */
 
 /**
  * IPv4 出站安全：显式网段表拒绝内网/保留/链路本地/CGNAT/文档/组播/广播
@@ -148,6 +114,7 @@ function outbound_ipv4_safe($ip)
     if ($long >= 0xAC100000 && $long <= 0xAC1FFFFF) return FALSE;   // 172.16.0.0/12
     if ($long >= 0xC0A80000 && $long <= 0xC0A8FFFF) return FALSE;   // 192.168.0.0/16
     if ($long >= 0x64400000 && $long <= 0x647FFFFF) return FALSE;   // 100.64.0.0/10 CGNAT
+    if ($long >= 0xC0000000 && $long <= 0xC00000FF) return FALSE;   // 192.0.0.0/24 IETF 协议保留（RFC 6890）
     if ($long >= 0xC0000200 && $long <= 0xC00002FF) return FALSE;   // 192.0.2.0/24 文档
     if ($long >= 0xC6120000 && $long <= 0xC613FFFF) return FALSE;   // 198.18.0.0/15 benchmark
     if ($long >= 0xC6336400 && $long <= 0xC63364FF) return FALSE;   // 198.51.100.0/24 文档
@@ -232,24 +199,40 @@ function outbound_v6_embedded4($bin)
  */
 function outbound_host_ips($host)
 {
-    $host = trim($host, '[]');
+    $host = trim((string)$host, '[]');
+    if ($host === '') return FALSE;
     if (filter_var($host, FILTER_VALIDATE_IP)) return array($host);
+    // 安全加固：拒绝八进制（0177.0.0.1）、十六进制（0x7f000001）、十进制大整数（2130706433）及两/三段简写 IPv4（127.1），
+    // 消除 PHP filter_var 与 libcurl inet_aton 归一化差异配合 resolv.conf search 域造成的 SSRF 绕过面
+    if (preg_match('/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i', $host) || false !== @ip2long($host)) {
+        return FALSE;
+    }
     $ips = array();
     if (function_exists('dns_get_record')) {
-        foreach (array('A', 'AAAA') as $type) {
-            $recs = @dns_get_record($host, constant('DNS_' . $type));
-            if (!is_array($recs)) continue;
-            foreach ($recs as $r) {
-                if ('A' === $type && !empty($r['ip'])) $ips[] = $r['ip'];
-                if ('AAAA' === $type && !empty($r['ipv6'])) $ips[] = $r['ipv6'];
+        // 对含点域名优先附加尾点（FQDN）查询，防止操作系统 search 域拼接泛解析劫持；无命中且具备标准字母顶级域时再回退原串
+        $candidates = str_contains($host, '.') ? array(rtrim($host, '.') . '.') : array($host);
+        if (str_contains($host, '.') && preg_match('/\.[a-zA-Z]{2,}$/', rtrim($host, '.'))) {
+            $candidates[] = rtrim($host, '.');
+        }
+        foreach ($candidates as $queryHost) {
+            foreach (array('A', 'AAAA') as $type) {
+                $recs = @dns_get_record($queryHost, constant('DNS_' . $type));
+                if (!is_array($recs)) continue;
+                foreach ($recs as $r) {
+                    if ('A' === $type && !empty($r['ip'])) $ips[] = $r['ip'];
+                    if ('AAAA' === $type && !empty($r['ipv6'])) $ips[] = $r['ipv6'];
+                }
             }
+            if (!empty($ips)) break;
         }
     }
     if (empty($ips)) {
         $ip = @gethostbyname($host);
-        if (is_string($ip) && $ip !== $host) $ips[] = $ip;
+        if (is_string($ip) && $ip !== $host && false !== filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            $ips[] = $ip;
+        }
     }
-    return empty($ips) ? FALSE : $ips;
+    return empty($ips) ? FALSE : array_values(array_unique($ips));
 }
 
 /**
@@ -290,17 +273,19 @@ function outbound_origin($url)
 }
 
 /**
- * Only cloud-specific call sites may request this context. Exact scheme, host and
- * port must match cloud_api. Ordinary collection/image requests pass no context.
+ * Only cloud-specific and Elasticsearch call sites may request a context. Exact scheme,
+ * host and port must match cloud_api ('cloud') or es_private_origin ('es'); both live in the
+ * config file only. Ordinary collection/image requests pass no context.
  * Callers keep the returned value across redirects: once lost, it stays lost.
  */
 function outbound_request_context($url, $context = '')
 {
-    if ('cloud' !== $context) return '';
+    $keys = array('cloud' => 'cloud_api', 'es' => 'es_private_origin');
+    if (!isset($keys[$context])) return '';
     $conf = function_exists('_SERVER') ? _SERVER('conf') : NULL;
     $origin = outbound_origin($url);
-    $cloud = is_array($conf) ? outbound_origin($conf['cloud_api'] ?? '') : '';
-    return '' !== $origin && $origin === $cloud ? 'cloud' : '';
+    $trusted = is_array($conf) ? outbound_origin($conf[$keys[$context]] ?? '') : '';
+    return '' !== $origin && $origin === $trusted ? $context : '';
 }
 
 /**
@@ -319,6 +304,9 @@ function outbound_url_safe($url, $resolve_dns = TRUE, &$resolved = NULL, $contex
     $parsed = @parse_url($url);
     if (!$parsed || empty($parsed['scheme']) || empty($parsed['host']) || isset($parsed['user']) || isset($parsed['pass'])) return FALSE;
     if (!in_array(strtolower($parsed['scheme']), array('http', 'https'), TRUE)) return FALSE;
+    // 主机名只收 ASCII 字面形态：cURL 会解码 %xx、把非 ASCII 转成 punycode，
+    // 实际连接的域名就不再是这里解析和校验过的那个，IP 固定也随之失效。中文域名须填 xn-- 形式。
+    if (!preg_match('/^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)$/D', $parsed['host'])) return FALSE;
     $port = isset($parsed['port']) ? intval($parsed['port']) : ('https' === strtolower($parsed['scheme']) ? 443 : 80);
     if ($port < 1 || $port > 65535) return FALSE;
     if (!$resolve_dns) return TRUE;
@@ -326,7 +314,7 @@ function outbound_url_safe($url, $resolve_dns = TRUE, &$resolved = NULL, $contex
     if (FALSE === $ips) return FALSE; // 解析失败 fail-closed
     $hostname = trim($parsed['host'], '[]');
     $block_private = outbound_block_private();
-    $trusted = !$block_private || 'cloud' === outbound_request_context($url, $context);
+    $trusted = !$block_private || '' !== outbound_request_context($url, $context);
     $resolved = array();
     $v4 = array();
     $v6 = array();
@@ -349,7 +337,8 @@ function outbound_url_safe($url, $resolve_dns = TRUE, &$resolved = NULL, $contex
     foreach ($pick as $ip) {
         $addrList[] = !str_contains($ip, ':') ? $ip : '[' . trim($ip, '[]') . ']';
     }
-    if (!empty($addrList)) {
+    // 已为标准 IP 字面量（尤其 [IPv6]）时 libcurl 直连字面量无 DNS 解析，无需塞入 CURLOPT_RESOLVE（且裸 IPv6 含冒号会导致 RESOLVE 语法错误）
+    if (!empty($addrList) && false === filter_var($hostname, FILTER_VALIDATE_IP)) {
         // libcurl 要求同一 host:port 的多地址合并在单条逗号分隔记录中
         $resolved[] = $hostname . ':' . $port . ':' . implode(',', array_unique($addrList));
     }
@@ -398,20 +387,23 @@ function outbound_curl_exec(&$ch, &$url, $timeout, $max_redirects = 5, $msMode =
         if (!in_array($code, array(301, 302, 303, 307, 308), TRUE) || empty($next)) return $body;
         if ($i === $max_redirects) return FALSE;
         if (!preg_match('#^https?://#i', $next)) $next = http_url_resolve($url, $next);
+        // 商店受信通道严禁 HTTPS -> HTTP 重定向降级
+        if ('cloud' === $context && 0 === stripos($url, 'https://') && 0 !== stripos($next, 'https://')) {
+            return FALSE;
+        }
         // 301/302/303 跳转转为 GET 并清空 POST 载荷，防止令牌/表单体被转发至重定向目标
         if (in_array($code, array(301, 302, 303), TRUE)) {
-            curl_setopt($ch, CURLOPT_POST, false);
-            curl_setopt($ch, CURLOPT_HTTPGET, true);
+            // 顺序不能反：设置 POSTFIELDS 会让 cURL 重新切回 POST，HTTPGET 必须最后设置
             curl_setopt($ch, CURLOPT_POSTFIELDS, '');
+            curl_setopt($ch, CURLOPT_HTTPGET, true);
         }
         // 跨源跳转剥离 Cookie / Authorization 头；跨源 307/308 同步清空 POST 载荷转为 GET，防敏感表单体跨域泄露
         if (outbound_origin($next) !== outbound_origin($url)) {
             curl_setopt($ch, CURLOPT_COOKIE, '');
             curl_setopt($ch, CURLOPT_HTTPHEADER, array('Cookie:', 'Authorization:'));
             if (in_array($code, array(307, 308), TRUE)) {
-                curl_setopt($ch, CURLOPT_POST, false);
-                curl_setopt($ch, CURLOPT_HTTPGET, true);
                 curl_setopt($ch, CURLOPT_POSTFIELDS, '');
+                curl_setopt($ch, CURLOPT_HTTPGET, true);
             }
         }
         $url = $next;
@@ -598,7 +590,7 @@ function https_request_multi(array $urls, $timeout = 10, $max_redirects = 5, $ma
  *         error 取值：ssrf / open_failed / http_error / empty / too_big / prefix_mismatch
  *                     / transfer_failed / timeout / write_failed / rename_failed / ok
  */
-function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout = 60, $maxRedirects = 5, $expectPrefix = '', $totalTimeout = 0, $context = '')
+function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout = 60, $maxRedirects = 5, $expectPrefix = '', $totalTimeout = 0, $context = '', $allowedHosts = array())
 {
     $fail = function ($error, $bytes = 0, $code = 0) {
         return array('ok' => FALSE, 'bytes' => (int)$bytes, 'sha256' => '', 'error' => $error, 'http_code' => (int)$code);
@@ -630,10 +622,30 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     $errno = 0;
     $deadline = $totalTimeout > 0 ? microtime(TRUE) + (int)$totalTimeout : 0;
 
+    $allowedHosts = is_array($allowedHosts) ? array_values(array_filter(array_map(static function ($h) {
+        return strtolower(rtrim(trim((string)$h), '.'));
+    }, $allowedHosts))) : array();
+    $hostRejected = FALSE;
+
     for ($hop = 0; $hop <= $maxRedirects; $hop++) {
         $remaining = $deadline ? (int)ceil($deadline - microtime(TRUE)) : $timeout;
         if ($remaining <= 0) { $errno = CURLE_OPERATION_TIMEDOUT; break; }
+        if (!empty($allowedHosts)) {
+            $hopHost = strtolower(rtrim((string)parse_url($current, PHP_URL_HOST), '.'));
+            $hopAllowed = FALSE;
+            foreach ($allowedHosts as $ah) {
+                if ($hopHost === $ah || ('' !== $hopHost && substr($hopHost, -strlen('.' . $ah)) === '.' . $ah)) {
+                    $hopAllowed = TRUE;
+                    break;
+                }
+            }
+            if (!$hopAllowed) {
+                $hostRejected = TRUE;
+                break;
+            }
+        }
         $storeSig = '';
+        $storeManifestSig = '';
         $storeSigExp = 0;
         $pinned = NULL;
         $context = outbound_request_context($current, $context);
@@ -666,13 +678,15 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
                 return $len;
             },
             // M-1（R4）：捕获商店随包下发的 Ed25519 签名头（覆盖包体 hex sha256），交由调用方 fail-closed 验签
-            CURLOPT_HEADERFUNCTION => function ($ch2, $line) use (&$storeSig, &$storeSigExp) {
+            CURLOPT_HEADERFUNCTION => function ($ch2, $line) use (&$storeSig, &$storeManifestSig, &$storeSigExp) {
                 $p = strpos($line, ':');
                 if (FALSE === $p) return strlen($line);
                 $name = substr($line, 0, $p);
                 $val = trim(substr($line, $p + 1));
                 if (0 === strcasecmp($name, 'X-Store-Sig')) {
                     $storeSig = $val;
+                } elseif (0 === strcasecmp($name, 'X-Store-Manifest-Sig')) {
+                    $storeManifestSig = $val;
                 } elseif (0 === strcasecmp($name, 'X-Store-Sig-Exp')) {
                     $storeSigExp = preg_replace('/[^0-9]/', '', $val);
                 }
@@ -708,6 +722,12 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
         }
         if (in_array($code, array(301, 302, 303, 307, 308), TRUE) && !empty($next)) {
             if (!preg_match('~^https?://~i', $next)) $next = http_url_resolve($current, $next);
+            // 安全加固：禁止文件下载在重定向时从 HTTPS 降级到明文 HTTP
+            if (0 === stripos($current, 'https://') && 0 !== stripos($next, 'https://')) {
+                $lastErr = 'https_downgrade_blocked';
+                $success = FALSE;
+                break;
+            }
             $current = $next;
             // A redirect body is not part of the final file or its signed digest.
             if (!@ftruncate($fp, 0) || !@rewind($fp)) { $writeFail = TRUE; break; }
@@ -725,6 +745,10 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     if (!@fclose($fp)) {
         @unlink($tmpPath);
         return $fail('write_failed', $bytes, $code);
+    }
+    if ($hostRejected) {
+        @unlink($tmpPath);
+        return $fail('host_not_allowed', $bytes, $code);
     }
     if ($tooBig) {
         @unlink($tmpPath);
@@ -758,6 +782,7 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
         'error' => 'ok',
         'http_code' => (int)$code,
         'store_sig' => $storeSig,
+        'store_manifest_sig' => $storeManifestSig,
         'store_sig_exp' => intval($storeSigExp),
     );
 }

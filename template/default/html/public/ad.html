@@ -1,0 +1,12 @@
+{if:!empty($adlist)}
+<aside class="w-full container nn-ads" aria-label="广告">
+    {loop:$adlist $ad}
+    <div class="nn-ad">
+        {if:!empty($ad['url'])}<a href="{h:$ad.url}" target="_blank" rel="nofollow sponsored noopener">{/if}
+        {if:!empty($ad['img_url'])}<img src="{h:$ad.img_url}" alt="{h:$ad.name}" loading="lazy" decoding="async">{else}<span class="nn-ad-text">{h:$ad.name}</span>{/if}
+        {if:!empty($ad['url'])}</a>{/if}
+        <span class="nn-ad-tag">广告</span>
+    </div>
+    {/loop}
+</aside>
+{/if}

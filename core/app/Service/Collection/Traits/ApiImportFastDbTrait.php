@@ -3,23 +3,24 @@ namespace App\Service\Collection\Traits;
 
 /**
  * fastDb 快速采集族（从 ApiImportService 拆出，Trait 组合，消除 898 行神类）
+ * FASTDB_* 常量定义在 ApiImportService：trait 常量需 PHP 8.2+，本项目最低支持 8.0。
  */
 trait ApiImportFastDbTrait
 {
-    private const FASTDB_MAX_BYTES = 67108864;
-    private const FASTDB_SNAPSHOT_TTL = 3600;
-
-    /** Read-only preview uses the same matching and play-update planner as normal collection. */
+    /** Read-only preview uses the same matching and play-update planner as normal collection (chunked to bound peak memory on 64MB snapshots). */
     public static function fastDbPreview(string $code, int $sample_limit = 12, string $update_scope = 'all', bool $force_refresh = false): array
     {
+        @set_time_limit(120);
         $sample_limit = max(1, $sample_limit);
         $preview = ['total'=>0,'importable'=>0,'updatable'=>0,'unchanged'=>0,'unbound'=>0,
             'samples'=>['importable'=>[],'updatable'=>[],'unchanged'=>[],'unbound'=>[]], 'unbound_types'=>[]];
         $items = self::fastDbLoadList($code, true, $force_refresh);
-        foreach (\App\Service\Collection\ApiExecutionService::previewFastVideoData($items, $code, $update_scope) as $row) {
-            $status = $row['status']; $preview['total']++; $preview[$status]++;
-            if ($status === 'unbound' && $row['type_name'] !== '') $preview['unbound_types'][$row['type_name']] = $row['type_name'];
-            if (count($preview['samples'][$status]) < $sample_limit) $preview['samples'][$status][] = $row;
+        foreach (array_chunk($items, 2000) as $chunk) {
+            foreach (\App\Service\Collection\ApiExecutionService::previewFastVideoData($chunk, $code, $update_scope) as $row) {
+                $status = $row['status']; $preview['total']++; $preview[$status]++;
+                if ($status === 'unbound' && $row['type_name'] !== '') $preview['unbound_types'][$row['type_name']] = $row['type_name'];
+                if (count($preview['samples'][$status]) < $sample_limit) $preview['samples'][$status][] = $row;
+            }
         }
         $preview['unbound_types'] = array_values($preview['unbound_types']);
         return $preview;
@@ -28,7 +29,7 @@ trait ApiImportFastDbTrait
     public static function fastDbSnapshotFile(string $code): string
     {
         if (!preg_match('#^[a-zA-Z0-9_\-]+$#', $code)) {
-            message(-1, '非法的采集源标识');
+            throw new \RuntimeException('非法的采集源标识');
         }
         return APP_PATH . 'runtime/' . $code . '.json';
     }
@@ -71,8 +72,8 @@ trait ApiImportFastDbTrait
             $slice = array_slice($items, ($page - 1) * $limit, $limit);
             $receipt = [];
             // Warm schema capability checks before entering the content transaction.
-            api_import_batch_supports_updated_num();
-            foreach (['action_type','result_status','diff_fields','diff_snapshot','update_scope'] as $field) api_import_batch_item_supports_field($field);
+            \App\Service\Collection\ApiBatchService::supportsUpdatedNum();
+            foreach (['action_type','result_status','diff_fields','diff_snapshot','update_scope'] as $field) \App\Service\Collection\ApiBatchService::itemSupportsField($field);
             \App\Service\Collection\ApiExecutionService::importVideoData(['data'=>$slice], $code,
                 ['mode'=>$state['mode'], 'scope'=>$state['scope']],
                 static function (array $rows) use (&$receipt, $batch_id, $page, $maxPage, $total, $state) {
@@ -80,19 +81,19 @@ trait ApiImportFastDbTrait
                     foreach ($rows as $row) {
                         $counts[$row['action_type']]++;
                         // Legacy item tables cannot distinguish updates/skips from inserts during rollback.
-                        if (!api_import_batch_item_supports_field('action_type') && $row['action_type'] !== 'create') continue;
+                        if (!\App\Service\Collection\ApiBatchService::itemSupportsField('action_type') && $row['action_type'] !== 'create') continue;
                         $row['batch_id'] = $batch_id; $row['create_date'] = $time; $row['update_scope'] = $state['scope'];
                         $row['diff_fields'] = json_encode($row['diff_fields'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
                         $row['diff_snapshot'] = json_encode($row['diff_snapshot'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
                         $items[] = $row;
                     }
                     foreach (array_chunk($items, 500) as $chunk) {
-                        if (api_import_batch_append_items($batch_id, $chunk) !== count($chunk)) throw new \RuntimeException('批次明细保存失败，本页已回滚，请重试');
+                        if (\App\Service\Collection\ApiBatchService::appendItems($batch_id, $chunk) !== count($chunk)) throw new \RuntimeException('批次明细保存失败，本页已回滚，请重试');
                     }
                     $update = ['processed_num+'=>count($rows),'imported_num+'=>$counts['create'],'updated_num+'=>$counts['update'],
                         'duplicate_num+'=>$counts['skip'],'last_page'=>$page,'total_num'=>$total,'status'=>$page >= $maxPage ? 1 : 0,
                         'finish_date'=>$page >= $maxPage ? $time : 0];
-                    if (!api_import_batch_update($batch_id, $update)) throw new \RuntimeException('批次进度保存失败，本页已回滚，请重试');
+                    if (!\App\Service\Collection\ApiBatchService::update($batch_id, $update)) throw new \RuntimeException('批次进度保存失败，本页已回滚，请重试');
                     $receipt = ['status'=>$page >= $maxPage ? 'done' : 'progress','total'=>$total,'page'=>$page,'max_page'=>$maxPage,
                         'processed'=>count($rows),'inserted'=>$counts['create'],'updated'=>$counts['update'],'duplicates'=>$counts['skip'],
                         'batch_id'=>$batch_id,'next_page'=>$page + 1];
@@ -130,7 +131,7 @@ trait ApiImportFastDbTrait
                 if ($hasLocal && !$forceRefresh) {
                     $needDownload = false;
                 } else {
-                    message(-1, '未配置云端地址（cloud_api），无法获取快速入库数据');
+                    throw new \RuntimeException('未配置云端地址（cloud_api），无法获取快速入库数据');
                 }
             }
         }
@@ -167,27 +168,49 @@ trait ApiImportFastDbTrait
             }
             if (!$hasLocal || $forceRefresh) {
                 $errReason = ($dl['error'] ?? '') === 'too_big' ? '快速数据包体积超过 64MB 安全上限' : "{$fast_url} 无有效 list";
-                message(-1, "该采集源未提供快速入库数据（{$errReason}）——请改用「采集」，或联系商店侧上架 fast 数据");
+                throw new \RuntimeException("该采集源未提供快速入库数据（{$errReason}）——请改用「采集」，或联系商店侧上架 fast 数据");
             }
         }
         clearstatcache(true, $conffile);
         $fsize = @filesize($conffile);
         if ($fsize === false || $fsize <= 0 || $fsize > self::FASTDB_MAX_BYTES) {
-            message(-1, "快速入库快照文件不可读或超出 64MB 限制（{$code}）");
+            throw new \RuntimeException("快速入库快照文件不可读或超出 64MB 限制（{$code}）");
         }
         $arr = xn_json_decode((string)file_get_contents($conffile));
         if (empty($arr['list']) || !is_array($arr['list'])) {
-            message(-1, "请联系客服处理无法获取 {$code} json数据");
+            throw new \RuntimeException("请联系客服处理无法获取 {$code} json数据");
         }
         return $arr['list'];
     }
 
     /**
-     * 把采集源行组装成可写入 vod 主表的完整行。
-     * 转义边界（CLAUDE.md「安全红线·转义分层」，模板裸 echo 的红线落点）：文本字段**入库前**统一
-     * htmlspecialchars(ENT_QUOTES)；pic 仅接受 http(s) 协议并 xn_url_strip；
-     * play_* 三字段经 xn_url_strip；douban_score 钳位 0~9.9；letter 取英文名首字母大写。
-     * @param array $v 采集源行（vod_* 键名；签名未声明类型，按数组偏移使用）
+     * 采集源纯文本字段取值：部分源会在备注、演员等字段里带 `<b>`、`<font color=red>` 甚至 `<script>`，
+     * 入库后虽不会执行（随后仍做 htmlspecialchars），但会把标签原样显示在页面上。这里先解码实体
+     * （源站已转义的 `&lt;b&gt;` 也一并处理），再删 script/style 整段和其余成对标签，`<br>`、`</p>` 换成空格。
+     * 只删形如 `<字母…>` 的标签，「评分<8」这类单独的 `<` 原样保留。不含 `<` 与 `&` 的文本原样返回，
+     * 已入库的普通数据比对时不会被判为「有变化」。
+     * @param mixed $s 源站字段值
+     * @return string 去标签后的纯文本（未转义，调用方负责 htmlspecialchars）
+     */
+    public static function sourcePlainText($s): string
+    {
+        $s = (string)$s;
+        if (!str_contains($s, '<') && !str_contains($s, '&')) return $s;
+        $s = html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $s = preg_replace('#<(script|style)\b[^>]*>.*?</\1\s*>#is', '', $s) ?? $s;
+        $s = preg_replace('#<br\s*/?>|</p\s*>#i', ' ', $s) ?? $s;
+        $s = preg_replace('#</?[a-zA-Z][^<>]*>#', '', $s) ?? $s;
+        $s = preg_replace('/[ \t]{2,}/', ' ', $s) ?? $s;
+        return trim($s);
+    }
+
+    /**
+     * 把采集源行组装成可写入 vod 主表的完整行（与普通视频采集 videoRowPayload 入库口径严格一致）：
+     * 文本展示字段（副标题/演员/导演/编剧/简介/备注/地区/语言）先经 sourcePlainText 去掉 HTML 标签，再统一
+     * htmlspecialchars(ENT_QUOTES, UTF-8)；演员/导演/编剧再过 bull_format_text 统一分隔符（备注不过，保留「HD/中字」原样）；
+     * content 经 xn_html_safe 富文本白名单净化；pic 仅接受 http(s) 协议并 xn_url_strip；
+     * play_* 三字段经 xn_url_strip；douban_score 钳位 0~9.9；letter 优先取合法 vod_letter，否则取未转义英文名 ASCII 首字符。
+     * @param array $v 采集源行（vod_* 键名）
      * @param int|string $cid 本地分类 id（内部 intval）
      * @param int $time create_date 时间戳（0=取当前 time()）
      * @return array 与 vod 表列对齐的完整行（views/sticky/tag 等系统列给默认值）
@@ -195,7 +218,21 @@ trait ApiImportFastDbTrait
     public static function fastDbBuildVodRow($v, $cid, $time = 0): array
     {
         $time = $time ?: time();
-        $en = htmlspecialchars($v['vod_en'] ?? '', ENT_QUOTES);
+        $rawName = preg_replace('/^[\s\p{Z}\x{200B}\x{FEFF}]+|[\s\p{Z}\x{200B}\x{FEFF}]+$/u', '', (string)($v['vod_name'] ?? '')) ?? trim((string)($v['vod_name'] ?? ''));
+        $rawEn = trim((string)($v['vod_en'] ?? ''));
+        $rawLetter = trim((string)($v['vod_letter'] ?? ''));
+        if ($rawLetter !== '' && preg_match('/^[A-Za-z0-9]$/', $rawLetter)) {
+            $letter = strtoupper($rawLetter);
+        } elseif ($rawEn !== '' && preg_match('/[A-Za-z0-9]/', $rawEn, $lm)) {
+            $letter = strtoupper($lm[0]);
+        } else {
+            $letter = '';
+        }
+        $en = htmlspecialchars($rawEn, ENT_QUOTES, 'UTF-8');
+        $fmtText = static function ($s): string {
+            $str = self::sourcePlainText($s);
+            return function_exists('bull_format_text') ? (string)bull_format_text($str, true) : $str;
+        };
         // 按 vod 列宽截断（防 Data too long；update 行复用本函数，截断后 diff 才不会每次都判「有变化」）
         return \App\Service\Content\VideoService::fitColumns(array(
             'cid'          => intval($cid),
@@ -205,31 +242,31 @@ trait ApiImportFastDbTrait
             'alias'        => '',
             'tag'          => '',
             'status'       => 0,
-            'uptime'       => $v['vod_time'] ?? '',
-            'vod_id'       => intval($v['vod_id'] ?? 0),
-            'name'         => htmlspecialchars($v['vod_name'] ?? '', ENT_QUOTES),
-            'sub'          => '',
+            'uptime'       => htmlspecialchars(trim((string)($v['vod_time'] ?? '')), ENT_QUOTES, 'UTF-8'),
+            'vod_id'       => max(0, min(4294967295, intval($v['vod_id'] ?? 0))),
+            'name'         => htmlspecialchars($rawName, ENT_QUOTES, 'UTF-8'),
+            'sub'          => htmlspecialchars(trim(self::sourcePlainText($v['vod_sub'] ?? '')), ENT_QUOTES, 'UTF-8'),
             'en'           => $en,
-            'letter'       => strtoupper(substr($en, 0, 1)),
+            'letter'       => $letter,
             'pic'          => (preg_match('#^https?://#i', (string)($v['vod_pic'] ?? '')) ? xn_url_strip($v['vod_pic']) : ''),
             'pic_slide'    => '',
-            'actor'        => htmlspecialchars($v['vod_actor'] ?? '', ENT_QUOTES),
-            'director'     => htmlspecialchars($v['vod_director'] ?? '', ENT_QUOTES),
-            'writer'       => htmlspecialchars($v['vod_writer'] ?? '', ENT_QUOTES),
+            'actor'        => htmlspecialchars($fmtText($v['vod_actor'] ?? ''), ENT_QUOTES, 'UTF-8'),
+            'director'     => htmlspecialchars($fmtText($v['vod_director'] ?? ''), ENT_QUOTES, 'UTF-8'),
+            'writer'       => htmlspecialchars($fmtText($v['vod_writer'] ?? ''), ENT_QUOTES, 'UTF-8'),
             'behind'       => '',
-            'blurb'        => htmlspecialchars($v['vod_blurb'] ?? '', ENT_QUOTES),
-            'remarks'      => htmlspecialchars($v['vod_remarks'] ?? '', ENT_QUOTES),
+            'blurb'        => htmlspecialchars(self::sourcePlainText($v['vod_blurb'] ?? ''), ENT_QUOTES, 'UTF-8'),
+            'remarks'      => htmlspecialchars(self::sourcePlainText($v['vod_remarks'] ?? ''), ENT_QUOTES, 'UTF-8'),
             'pubdate'      => '',
-            'total'        => 0,
-            'serial'       => '0',
-            'area'         => htmlspecialchars($v['vod_area'] ?? '', ENT_QUOTES),
-            'lang'         => htmlspecialchars($v['vod_lang'] ?? '', ENT_QUOTES),
-            'year'         => intval($v['vod_year'] ?? 0),
+            'total'        => max(0, min(16777215, intval($v['vod_total'] ?? 0))),
+            'serial'       => (string)max(0, min(16777215, intval($v['vod_serial'] ?? 0))),
+            'area'         => htmlspecialchars(self::sourcePlainText($v['vod_area'] ?? ''), ENT_QUOTES, 'UTF-8'),
+            'lang'         => htmlspecialchars(self::sourcePlainText($v['vod_lang'] ?? ''), ENT_QUOTES, 'UTF-8'),
+            'year'         => max(0, min(9999, intval($v['vod_year'] ?? 0))),
             'version'      => '',
             'level'        => 0,
-            'douban_id'    => intval($v['vod_douban_id'] ?? 0),
-            'douban_score' => min(9.9, max(0, floatval($v['vod_douban_score'] ?? 0))),
-            'content'      => htmlspecialchars($v['vod_content'] ?? '', ENT_QUOTES),
+            'douban_id'    => max(0, min(4294967295, intval($v['vod_douban_id'] ?? 0))),
+            'douban_score' => min(9.9, max(0.0, round(floatval($v['vod_douban_score'] ?? 0), 1))),
+            'content'      => xn_html_safe((string)($v['vod_content'] ?? '')),
             'play_from'    => $v['vod_play_from'] ?? '',
             'play_server'  => xn_url_strip($v['vod_play_server'] ?? ''),
             'play_note'    => xn_url_strip($v['vod_play_note'] ?? ''),

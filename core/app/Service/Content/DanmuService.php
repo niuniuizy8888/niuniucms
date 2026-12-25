@@ -7,18 +7,28 @@ class DanmuService
      * 取某视频已发布弹幕：status=1、按视频内时间轴升序，上限 $max 条（danmu 表，结果以记录 id 为键）。
      * @param mixed $vid 视频 ID（内部 intval）
      * @param int   $max 条数上限（内部 intval，默认 100）
+     * @param int   $ep  集号；0=不区分（旧播放页不带集号）
      * @return array 弹幕行列表；无结果为空数组
      */
-    public static function listByVideo($vid, $max = 100)
+    public static function listByVideo($vid, $max = 100, int $ep = 0)
     {
         $rows = \App\Repository\RepositoryFactory::danmu()->find(
-            array('vid' => intval($vid), 'status' => 1),
+            self::listCondition(intval($vid), $ep, $ep > 0 && \App\Service\System\ContentSchema::ready()),
             array('time' => 1),
             1,
             intval($max),
-            'id'
+            'id',
+            array('id', 'time', 'text', 'color', 'mode', 'username')
         );
         return $rows ?: array();
+    }
+
+    /** 弹幕按集查询；升级前的旧弹幕没有集号（0），归到第 1 集。$ready=集号列已建好。 */
+    public static function listCondition(int $vid, int $ep, bool $ready): array
+    {
+        $cond = array('vid' => $vid, 'status' => 1);
+        if ($ready && $ep > 0) $cond['ep'] = $ep === 1 ? array(0, 1) : $ep;
+        return $cond;
     }
 
     /**
@@ -88,7 +98,8 @@ class DanmuService
             $uid = isset($danmu['username']) && $danmu['username']
                 ? abs(crc32($danmu['username']))
                 : mt_rand(1000000, 9999999);
-            $text = htmlspecialchars($danmu['text'], ENT_QUOTES, 'UTF-8');
+            $text = (string)preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', (string)$danmu['text']);
+            $text = htmlspecialchars($text, ENT_QUOTES | ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8');
 
             $xml .= "<d p=\"" . number_format($danmu['time'], 2, '.', '') . ",$mode_bili,25,$color_dec,$timestamp,0,$uid\">$text</d>\n";
         }
@@ -113,15 +124,18 @@ class DanmuService
             $vid = intval(param('vod_id'));
         }
         $text = param('text', '', false);
+        $text = trim((string)preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', (string)$text));
         $text = mb_substr($text, 0, 100, 'UTF-8');
-        // 红线「入库必须转义」：text 转义入库，播放 JSON 输出侧 formatData() 统一 htmlspecialchars_decode 还原
-        $text = htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+        // 红线「入库必须转义」：text 转义入库，播放 JSON 输出侧 formatData() 统一 htmlspecialchars_decode 还原；并按 varchar(255) 安全截断防实体膨胀触发 MySQL 8 1406
+        $text = VideoService::fitText(htmlspecialchars($text, ENT_QUOTES, 'UTF-8'), 255);
         $color = param('color');
         if (!preg_match('/^#?[0-9a-fA-F]{6}$/', $color)) {
             $color = '#FFFFFF';
         }
 
-        $username = isset($user['username']) && $user['username'] ? htmlspecialchars($user['username'], ENT_QUOTES, 'UTF-8') : '游客';
+        $username = isset($user['username']) && $user['username']
+            ? VideoService::fitText(htmlspecialchars($user['username'], ENT_QUOTES, 'UTF-8'), 30)
+            : '游客';
         $time = min(86400, max(0, floatval(param('time', '0')))); // 0-24h 钳制（审计修复）
         $mode = min(2, max(0, intval(param('mode', 0)))); // 0滚动/1顶部/2底部
         $client_ip = ip();
@@ -129,6 +143,7 @@ class DanmuService
 
         return array(
             'vid' => $vid,
+        ) + (\App\Service\System\ContentSchema::ready() ? array('ep' => min(65535, max(0, intval(param('ep', 0))))) : array()) + array(
             'uid' => intval($uid),
             'username' => $username,
             'text' => $text,
@@ -184,7 +199,9 @@ class DanmuService
             if ($allow === '' || str_contains($allow, '://')) {
                 continue;
             }
-            if (self::normalizeAuthority($allow) === $origin_authority) {
+            // TLS 由前置代理终止时 PHP 只看到 http：同主机、默认端口的 https 来源同样算本站（反向的 http 来源不放行）
+            if (self::normalizeAuthority($allow) === $origin_authority
+                || ('https' === $origin_scheme && self::normalizeAuthority($allow, 'https') === $origin_authority)) {
                 $matched = TRUE;
                 break;
             }
@@ -197,9 +214,9 @@ class DanmuService
     }
 
     /**
-     * "host" / "host:port" → "host:port"（缺省端口按请求协议补齐）
+     * "host" / "host:port" → "host:port"（缺省端口按请求协议补齐，可用 $scheme 指定）
      */
-    private static function normalizeAuthority($authority)
+    private static function normalizeAuthority($authority, string $scheme = '')
     {
         $authority = strtolower(trim((string) $authority));
         $host = $authority;
@@ -214,7 +231,7 @@ class DanmuService
             $host = $authority;
             $port = '';
         }
-        $scheme = (function_exists('http_is_https') && http_is_https()) ? 'https' : 'http';
+        '' === $scheme and $scheme = http_is_https() ? 'https' : 'http';
         if ($port === '') {
             $port = ('https' === $scheme) ? '443' : '80';
         }

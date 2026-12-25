@@ -582,8 +582,8 @@ return array(
                 <br>
                 The NiuNiuCMS main program is provided free of charge, without any form of free support. Users must not use this system for any illegal purpose; all legal risks arising from such use are borne solely by the user, and are unrelated to this program and its developers.<br>By downloading, installing or using NiuNiuCMS, you acknowledge that you have read, understood and agreed to be bound by these terms, and will comply with all applicable laws and regulations. If you do not agree to these terms, please do not use this program.
                 ',
-    'already_installed' => 'Please delete install.lock in the core/config directory (older versions may also have one in the core directory; delete both) to continue the installation',
-    'installed_tips' => 'The system is already installed. To reinstall, delete config/config.php and run the installer again',
+    'already_installed' => 'The system is already installed. To reinstall, first delete data/install.lock (older versions may keep it at core/config/install.lock or core/install.lock; delete any that exist)',
+    'installed_tips' => 'The system is already installed. To reinstall, first delete data/config.php (older versions keep it at core/config/config.php; delete any that exist) and run the installer again',
     'evn_not_support_php_mysql' => 'The current PHP environment does not support mysql or pdo_mysql. Installation cannot continue.',
     'dbhost_is_empty' => 'Database host cannot be empty',
     'dbname_is_empty' => 'Database name cannot be empty',

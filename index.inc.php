@@ -1,6 +1,6 @@
 <?php
 /**
- * 前台引导主体（自 index.php 拆出：入口桩 + 引导主体两段式，见 CLAUDE.md 安全红线 §二.1）
+ * 前台引导主体（自 index.php 拆出：入口桩 + 引导主体两段式）
  * 本文件经 _include() 编译管线加载：文件内的 // hook index_inc_*.php 埋点在编译期内联插件 hook 内容，
  * 插件因此可以干预引导生命周期（这正是入口埋点生效的前提——入口文件自身直接执行时 hook 注释是死点）。
  * 上游（index.php 入口桩）已完成：常量/致命捕获/静态文件直服/配置装载/站群域名/容器与函数层/PSR-4 autoloader；
@@ -68,6 +68,12 @@ if (!DEBUG) {
     $model_min_file = $conf['cache_path'] . 'model.min.php';
     $model_min_mtime = is_file($model_min_file) ? filemtime($model_min_file) : 0;
     $need_build = empty($model_min_mtime);
+    // 覆盖升级可能保留旧的文件时间，只比 mtime 先后会继续用旧产物；源文件的时间与大小一并入签名
+    $model_src_sig = '';
+    foreach ($include_model_files as $model_files) {
+        $model_src_sig .= basename($model_files) . ':' . (int)@filemtime($model_files) . ':' . (int)@filesize($model_files) . '|';
+    }
+    $model_src_sig = md5($model_src_sig);
     if (!$need_build && $model_min_mtime > 0) {
         foreach ($include_model_files as $model_files) {
             if (is_file($model_files) && filemtime($model_files) > $model_min_mtime) {
@@ -77,9 +83,10 @@ if (!DEBUG) {
     }
     // P1-14（上线审核轮）：min 内容是含 hook 内联的编译产物，模型源码 mtime 感知不到 hook 改动
     // ——必须并入签名失效门，否则 hook 变更后模型域永不刷新（DEBUG=0 下单文件产物无消费方）。
-    if (!$need_build && $model_min_mtime > 0 && \App\Service\System\AddonService::hookSigStaleFor($model_min_file)) {
+    if (!$need_build && $model_min_mtime > 0 && \App\Service\System\AddonService::hookSigStaleFor($model_min_file, $model_src_sig)) {
         $need_build = true;
     }
+    $built_model_min = false;
     if ($need_build) {
         $lockname = 'build_model_min';
         if (xn_lock_start($lockname, 30)) {
@@ -100,18 +107,12 @@ if (!DEBUG) {
                 $t = preg_replace('/\?\>\s*$/', '', $t, 1);
                 $s .= "<?php\r\n" . $t . "\r\n?>";
             }
-            // 项目审查补闸：单文件产物各自过了 AddonService::artifactParseError()，但 19 合 1 的**拼接结果**
-            // 此前**没有**任何语法闸，且写入返回值被忽略、写完立刻 hookSigSave() 登记签名再 include ——
-            // 任一插件在 overwrite/core/model/（白名单前缀）留下未闭合结构，或某次 file_get_contents 读短，
-            // 就会写出坏 model.min.php、签名还被"祝福"成当前版本（此后永不再重建）⇒ DEBUG=0 下全站白屏 500。
-            // 现按「坏产物拒写 + 不登记签名」处理：跳过本次构建，直接走下面的单文件 include 兜底（站仍可用）。
             $parseErr = $build_bad ? ('incomplete parts: ' . implode(' | ', $build_bad)) : \App\Service\System\AddonService::artifactParseError($s);
             if (NULL !== $parseErr) {
                 // 拒建时连同旧 min 一起删除（旧 min 可能正是缺段的坏产物），下面走单文件 include
                 is_file($model_min_file) && @unlink($model_min_file);
                 function_exists('opcache_invalidate') && @opcache_invalidate($model_min_file, TRUE);
                 xn_log('index.inc.php: model.min.php build rejected :: ' . $parseErr, 'addon_compile_error');
-                $need_build = false;
             } else {
                 $written = file_put_contents_try($model_min_file, $s);
                 // 同路径重写后让 opcache 立即丢弃旧编译结果（否则 revalidate_freq 窗口内仍执行旧的缺段 min）
@@ -119,24 +120,30 @@ if (!DEBUG) {
                 if (FALSE === $written || !is_file($model_min_file) || filesize($model_min_file) <= 0) {
                     // 写盘失败绝不登记签名：否则 is_file+filesize 判定落空，下次仍会重建（保持原语义）
                     xn_log('index.inc.php: model.min.php write failed', 'build_error');
-                    $need_build = false;
                 } elseif (\App\Service\System\AddonService::$degraded > 0) {
                     // 有段落降级为直接 include 源（未内联 hook）：产物可用，但不登记签名，有插件时下次请求重试编译
                     xn_log('index.inc.php: model.min.php built with degraded parts, signature not saved', 'addon_compile_error');
-                    $need_build = false;
+                } else {
+                    $built_model_min = true;
                 }
             }
             xn_lock_end($lockname);
         } else {
+            // 等待持锁进程构建完成（判断锁文件释放或文件 mtime 推进，绝不代持锁方盖章签名）
+            $lockfile = $conf['cache_path'] . 'lock_' . $lockname . '.lock';
             $wait = 20;
             while ($wait-- > 0) {
-                if (is_file($model_min_file) && filesize($model_min_file) > 0) break;
+                clearstatcache(true, $model_min_file);
+                clearstatcache(true, $lockfile);
+                if (!is_file($lockfile)) break;
+                if ($model_min_mtime === 0 && is_file($model_min_file) && filesize($model_min_file) > 0) break;
                 usleep(200000);
             }
         }
     }
+    clearstatcache(true, $model_min_file);
     if (is_file($model_min_file) && filesize($model_min_file) > 0) {
-        if ($need_build) { \App\Service\System\AddonService::hookSigSave($model_min_file); }   // P1-14：构建成功后登记签名
+        if ($built_model_min) { \App\Service\System\AddonService::hookSigSave($model_min_file, $model_src_sig); }   // 仅由实际完成构建的进程登记签名
         include $model_min_file;
         // 运行期自检：旧版本可能已留下缺段的 min（如 view 段为空），此处发现即删 min + 清 0 字节单文件产物，
         // 并只补载缺哨兵的模型文件（其余已定义，重复 include 会 redeclare）
@@ -190,7 +197,8 @@ if (is_array($kv_vodplayer)) $conf['vodplayer'] = $kv_vodplayer;
 
 // 站群修复：后台「网站设置」保存的 sitename 存在 KV 运行时配置里，上面 config_runtime_apply 会把
 // index.php 按访问域名注入的站点名覆盖回主站名称（站群各站显示的都是主站名）。这里按域名重新套用一次。
-if (!empty($siteconf) && is_array($siteconf) && isset($siteconf['site_name']) && '' !== (string)$siteconf['site_name']) {
+// 后台例外：后台编辑的是主站设置，套用站群值会在保存时把主站名称/主题改成站群的。
+if (!(defined('IN_ADMIN') && IN_ADMIN) && !empty($siteconf) && is_array($siteconf) && isset($siteconf['site_name']) && '' !== (string)$siteconf['site_name']) {
     $conf['site_name'] = $conf['sitename'] = $siteconf['site_name'];
 }
 // 容器方案 P1：kv 合并后的 conf 终值统一经容器写入口（写透镜像同步 $_SERVER）
@@ -217,7 +225,7 @@ $grouplist = group_list_cache();
 $user = user_rest();
 $uid = array_value($user, 'uid', 0);
 $gid = array_value($user, 'gid', 0);
-if (is_array($user)) {
+if (is_array($user) && !empty($user['uid'])) {
     $rawUsername = isset($user['username']) ? html_entity_decode((string)$user['username'], ENT_QUOTES | ENT_HTML5, 'UTF-8') : '';
     $firstChar = $rawUsername !== ''
         ? (function_exists('mb_substr') ? mb_substr($rawUsername, 0, 1, 'UTF-8') : substr($rawUsername, 0, 1))
@@ -240,10 +248,12 @@ $group = isset($grouplist[$gid]) ? $grouplist[$gid] : $grouplist[0];
 $config = setting_get('conf');
 $cid = 0;
 $catelist = cate_list_cache();
-$cid_count = is_array($catelist) ? count($catelist) : 0;
+if (!is_array($catelist)) $catelist = array();
+$cid_count = count($catelist);
 $catearr = arrlist_key_values($catelist, 'cid', 'name');
 $catelist_show = $catelist;
-$cate_nav = category_tree($catelist);
+$cate_nav = (defined('IN_ADMIN') && IN_ADMIN) ? category_tree($catelist) : \App\Service\Content\CateService::navTree($catelist);
+if (!is_array($cate_nav)) $cate_nav = array();
 $nav_active = 0; $nav_route = ''; $nav_home = 0; $nav_pku = 0;
 $api_json['catelist'] = $cate_nav;
 $runtime = runtime_init();
@@ -266,10 +276,24 @@ if ($sitemapTxtPath !== '') {
     }
     $_REQUEST[0] = 'sitemap';
 }
-// /sitemap.xml → sitemap 路由的 xml 分支（index.php 已放行该路径，不走静态文件通道）
-if ('/sitemap.xml' === strtolower((string)parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH))) {
-    $_REQUEST[0] = 'sitemap';
-    $_REQUEST[1] = 'xml';
+// /sitemap.xml 与 XML 分片（/sitemap-xml-0.xml / ?sitemap-xml-0.xml / /sitemap/xml/art/0.xml）→ sitemap 路由 xml 分支
+$sitemapXmlPath = '';
+if (preg_match('#^/(sitemap(?:[-/][A-Za-z0-9_-]+)*)\.xml$#i', $reqPathOnly, $_smx)) {
+    $sitemapXmlPath = $_smx[1];
+} elseif (preg_match('#^\?(sitemap(?:-[A-Za-z0-9_-]+)*)\.xml(?:&|$)#i', (string)strstr($reqRawUri, '?'), $_smx)) {
+    $sitemapXmlPath = $_smx[1];
+}
+if ($sitemapXmlPath !== '') {
+    $xmlParts = explode('-', str_replace('/', '-', strtolower($sitemapXmlPath)));
+    if (count($xmlParts) === 1) {
+        $_REQUEST[0] = 'sitemap';
+        $_REQUEST[1] = 'xml';
+    } else {
+        foreach ($xmlParts as $k => $v) {
+            $_REQUEST[$k] = $v;
+        }
+        $_REQUEST[0] = 'sitemap';
+    }
 }
 $areaarray = explode(',', $conf['area']);
 $yeararray = explode(',', $conf['year']);
@@ -354,7 +378,8 @@ $user_favorite = url('member-favorite');
 $user_login = url('user-login');
 $user_create = url('user-create');
 $user_index = url('member-index');
-$user_logout = $uid > 0 ? url('user-logout', array('safe_token' => bull_token_set($uid, 'user_logout'))) : '';
+$user_logout = url('user-logout');
+$user_logout_token = $uid > 0 ? (string)bull_token_set($uid, 'user_logout') : '';
 $sitemap_url = url('sitemap-list');
 $danmu_list = url('danmu-list');
 $danmu_send = url('danmu-send');
@@ -365,7 +390,7 @@ $danmu_token_api = url('danmu-token');
 $pku_url = url($conf['route']['type'] . '-' . intval(\App\Service\Front\TypeService::defaultCid($catelist)) . '___', '', FALSE);
 // 后台入口模板变量：仅向具备后台权限的用户暴露真实入口名，防第三方模板意外泄露改名后的后台路径
 $admin_entry = group_access($gid, 'intoadmin') ? (!empty($conf['admin_entry']) ? $conf['admin_entry'] : 'admin.php') : '';
-if (isset($domain['site'][$hosts]) && is_array($domain['site'][$hosts])) {
+if (!(defined('IN_ADMIN') && IN_ADMIN) && isset($domain['site'][$hosts]) && is_array($domain['site'][$hosts])) {
     if (!empty($siteconf['path'])) {
         $config['theme'] = $siteconf['path'];
         $nncms['path_tpl'] = $maccms['path_tpl'] = $path_tpl = \App\Service\System\TemplateService::themePublicPath($siteconf['path']);

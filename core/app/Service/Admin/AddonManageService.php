@@ -36,8 +36,10 @@ class AddonManageService
             $addon['brief'] = (string)($addon['brief'] ?? '');
             // 修复「后台所有插件看不到/进不了设置页」：listing() 返回 conf.json 原始行，
             // 从不携带 setting_url（该字段仅 readByDir() 计算）→ 此前 ?? '' 恒空、设置按钮整体消失。
-            // 与 readByDir 同口径：已安装且 setting.php 在位才给入口。
-            $addon['setting_url'] = ($addon['installed'] === 1 && is_file(\APP_PATH . 'plugins/' . $addon['dir'] . '/setting.php'))
+            // 与 addon.php 门禁一致：已安装 + 已启用 + 未触发全局紧急禁用且 setting.php 在位才提供入口。
+            $gConf = _SERVER('conf');
+            $addonsDisabled = is_array($gConf) && !empty($gConf['disabled_addons']);
+            $addon['setting_url'] = (!$addonsDisabled && $addon['installed'] === 1 && $addon['enabled'] === 1 && is_file(\APP_PATH . 'plugins/' . $addon['dir'] . '/setting.php'))
                 ? (string)url('addon-setting', array('dir' => $addon['dir']), TRUE) : '';
             $addon['have_upgrade'] = FALSE;
             $addon['store_version'] = '';
@@ -75,11 +77,10 @@ class AddonManageService
             }
         }
         unset($addon);
-        bull_token_set($uid, 'admin_addon');
         return array(
             'input' => array(),
             'arrlist' => $arrlist ?: array(),
-            'safe_token' => bull_token_get($uid, 'admin_addon'),
+            'safe_token' => bull_token_set($uid, 'admin_addon'),
             'store_on' => $storeOn,
             // 商店可达性：拉取失败时视图**不能**把「没查到」当「商店未收录」（旧实现两者不可分辨）
             'store_ok' => $storeOn && !\App\Service\System\AddonService::storeFetchFailed(),
@@ -138,7 +139,7 @@ class AddonManageService
         $safe_token = admin_param_text('safe_token', '');
         admin_bull_token_guard($uid, 'admin_addon', $safe_token);
         $replace = ('1' === admin_param_text('replace', ''));
-        if (!isset($_FILES['file']) || !is_array($_FILES['file']) || (int)($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($_FILES['file']['tmp_name']) || !is_file((string)$_FILES['file']['tmp_name'])) {
+        if (!isset($_FILES['file']) || !is_array($_FILES['file']) || (int)($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($_FILES['file']['tmp_name']) || !is_uploaded_file((string)$_FILES['file']['tmp_name']) || !is_file((string)$_FILES['file']['tmp_name'])) {
             admin_audit_log('addon_upload', array('result' => FALSE, 'error' => 'upload_error'));
             message(-1, '文件上传失败');
         }
@@ -157,7 +158,7 @@ class AddonManageService
             'error' => $err,
         ));
         message(FALSE !== $dir ? 0 : -1, FALSE !== $dir
-            ? jump('插件包已安装到 plugins/' . $dir . '（未启用；请在列表中“安装”后再“启用”）', url('addon-list', array(), TRUE), 2)
+            ? jump('插件包已安装到 plugins/' . $dir . '（尚未生效；在列表中点“安装”后会执行其 install.php 并立即启用）', url('addon-list', array(), TRUE), 2)
             : ('上传安装失败' . ('' !== $err ? '：' . $err : '')));
     }
 }

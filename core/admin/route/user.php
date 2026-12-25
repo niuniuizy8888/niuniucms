@@ -30,7 +30,11 @@ switch ($action) {
             extract(\App\Service\Admin\UserManageService::updatePage($_uid, $grouplist, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/user_update.html');
         } elseif ('POST' == $method) {
-            \App\Service\Admin\UserManageService::update($_uid, $uid, $gid);
+            try {
+                \App\Service\Admin\UserManageService::update($_uid, $uid, $gid);
+            } catch (\DomainException $e) {
+                message(1, $e->getMessage());
+            }
             message(0, lang('update_successfully'));
         }
         break;
@@ -42,10 +46,15 @@ switch ($action) {
         break;
      case 'group_list': 
         if ('GET' == $method) { 
-            extract(\App\Service\Admin\UserManageService::groupListPage($grouplist, $system_group, $uid), EXTR_SKIP);
+            extract(\App\Service\Admin\UserManageService::groupListPage($grouplist, $system_group, $uid, intval($gid)), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/user_group_list.html');
         } elseif ('POST' == $method) {
-            \App\Service\Admin\UserManageService::saveGroups($grouplist, $system_group, $uid, $gid);
+            try {
+                $saved = \App\Service\Admin\UserManageService::saveGroups($grouplist, $system_group, $uid, $gid);
+            } catch (\DomainException $e) {
+                message(1, $e->getMessage());
+            }
+            FALSE === $saved and message(-1, lang('save_failed'));
             message(0, lang('save_successfully'));
         }
         break;
@@ -55,7 +64,7 @@ switch ($action) {
             extract(\App\Service\Admin\UserManageService::groupUpdatePage($_gid, $uid, $gid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/user_group_update.html');
         } elseif ('POST' == $method) {
-            \App\Service\Admin\UserManageService::updateGroup($_gid, $uid, $gid);
+            FALSE === \App\Service\Admin\UserManageService::updateGroup($_gid, $uid, $gid) and message(-1, lang('update_failed'));
             message(0, lang('edit_successfully'));
         }
         break; 

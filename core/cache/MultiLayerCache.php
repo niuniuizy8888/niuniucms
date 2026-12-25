@@ -16,12 +16,6 @@ class MultiLayerCache
     /** @var string[] 驱动的层级名称 */
     private $layerNames = [];
 
-    /** @var callable|null 最终数据源回调（缓存穿透时调用） */
-    private $dataSource = null;
-
-    /** @var string 数据源名称（用于日志/统计） */
-    private $sourceName = 'db';
-
     /** @var int 防击穿最大重试次数 */
     private $maxAttempts;
 
@@ -65,6 +59,12 @@ class MultiLayerCache
     private $breakerCooldown = 30;
     /** @var string|null 熔断器锁文件路径 */
     private $breakerLockFile = null;
+    /** @var bool 本进程是命令行、而站点配置了 apcu/yac：够不到网页进程的本机缓存，删除后须推进 local_epoch */
+    private $localLayerMissing = false;
+    /** @var bool 本请求是否已核对过 local_epoch */
+    private $localEpochChecked = false;
+    /** 共享层里的「本机缓存世代」键；命令行删除缓存后改写，网页进程发现变化即清空自己的 apcu/yac */
+    private const LOCAL_EPOCH_KEY = 'local_epoch';
     /** @var string 站点私有文件锁目录 */
     private $fileLockDir = '';
 
@@ -85,16 +85,16 @@ class MultiLayerCache
         $this->loadBreakerState();
 
         if (empty($layerConfig)) {
-            // 默认配置：Static → YAC → Redis → Memcached
+            // 默认配置：Static → Redis → Memcached（移除死层 yac，与 config.default.php 保持一致）
             $layerConfig = [
                 ['driver' => 'static',    'config' => []],
-                ['driver' => 'yac',       'config' => ['cachepre' => 'mlc_']],
                 ['driver' => 'redis',     'config' => ['host' => '127.0.0.1', 'port' => 6379, 'cachepre' => 'mlc_']],
                 ['driver' => 'memcached', 'config' => ['servers' => [['host' => '127.0.0.1', 'port' => 11211]]]],
             ];
         }
 
         foreach ($layerConfig as $cfg) {
+            if (PHP_SAPI === 'cli' && in_array($cfg['driver'] ?? '', ['apcu', 'yac'], true)) $this->localLayerMissing = true;
             $driver = $this->createDriver($cfg['driver'], $cfg['config'] ?? []);
             if ($driver) {
                 $this->layers[]     = $driver;
@@ -109,12 +109,6 @@ class MultiLayerCache
             array_unshift($this->layerNames, 'static');
         }
     }
-
-    /**
-     * 数据源回源骨架（dataSource/sourceName/fetchWithAntiBreakdown）
-     * 说明：原 setDataSource() 注入入口全项目 0 调用，已移除；
-     * 内部回源逻辑保留，未来启用“缓存穿透回源”能力时需先恢复注入入口。
-     */
 
     // ==================== 熔断器（Circuit Breaker） ====================
 
@@ -155,31 +149,35 @@ class MultiLayerCache
             @flock($lockFp, LOCK_EX);
         }
         try {
+            // 锁内以磁盘文件为权威基线重建内存状态，防止并发 Worker 把磁盘已清理的旧熔断/待删键写回复活
             if (is_file($this->breakerLockFile)) {
                 $raw = @file_get_contents($this->breakerLockFile);
                 $disk = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
                 if (is_array($disk)) {
+                    $diskTripped = array();
                     if (isset($disk['tripped']) && is_array($disk['tripped'])) {
                         foreach ($disk['tripped'] as $drv => $ts) {
-                            $cur = self::$breakerOpen[$drv] ?? 0;
-                            if ((int)$ts > (int)$cur) self::$breakerOpen[$drv] = (int)$ts;
+                            $diskTripped[(string)$drv] = (int)$ts;
                         }
                     }
+                    $diskPending = array();
                     if (isset($disk['pending']) && is_array($disk['pending'])) {
                         foreach ($disk['pending'] as $drv => $map) {
                             if (!is_array($map)) continue;
                             foreach ($map as $k => $ts) {
-                                $cur = self::$breakerPending[$drv][(string)$k] ?? 0;
-                                if ((int)$ts > (int)$cur) self::$breakerPending[$drv][(string)$k] = (int)$ts;
+                                $diskPending[(string)$drv][(string)$k] = (int)$ts;
                             }
                         }
                     }
+                    $diskClear = array();
                     if (isset($disk['pending_clear']) && is_array($disk['pending_clear'])) {
                         foreach ($disk['pending_clear'] as $drv => $ts) {
-                            $cur = self::$breakerClearPending[$drv] ?? 0;
-                            if ((int)$ts > (int)$cur) self::$breakerClearPending[$drv] = (int)$ts;
+                            $diskClear[(string)$drv] = (int)$ts;
                         }
                     }
+                    self::$breakerOpen = $diskTripped;
+                    self::$breakerPending = $diskPending;
+                    self::$breakerClearPending = $diskClear;
                 }
             }
             if ($mutator !== null) {
@@ -214,22 +212,50 @@ class MultiLayerCache
     }
 
     /**
-     * 判断驱动是否应被熔断跳过
+     * 判断驱动是否应被熔断跳过（冷却期满后采用单飞租约半开探测，待探活与补偿删除全部成功后才正式闭合熔断器）
      */
     private function isBreakerOpen(string $driverName): bool
     {
         if (!isset(self::$breakerOpen[$driverName])) return false;
-        $trippedAt = self::$breakerOpen[$driverName];
-        if (time() - $trippedAt > $this->breakerCooldown) {
-            // 冷却期已过，允许重试
+        $trippedAt = (int)self::$breakerOpen[$driverName];
+        $now = time();
+        if ($now - $trippedAt > $this->breakerCooldown) {
+            $wonProbe = false;
+            $alreadyClosed = false;
+            $cooldown = $this->breakerCooldown;
+            $this->mutateBreakerState(static function () use ($driverName, $now, $cooldown, &$wonProbe, &$alreadyClosed) {
+                if (!isset(self::$breakerOpen[$driverName])) {
+                    $alreadyClosed = true;
+                    return;
+                }
+                if ($now - (int)self::$breakerOpen[$driverName] > $cooldown) {
+                    self::$breakerOpen[$driverName] = $now;
+                    $wonProbe = true;
+                }
+            });
+            if ($alreadyClosed) return false;
+            if (!$wonProbe) return true;
+
+            $layer = $this->layerByName($driverName);
+            if ($layer && method_exists($layer, 'ping')) {
+                try {
+                    if (!$layer->ping() || self::driverOpFailed($layer)) {
+                        return true;
+                    }
+                } catch (\Throwable $e) {
+                    return true;
+                }
+            }
+            if (!$this->flushPendingClear($driverName)) {
+                return true;
+            }
+            if (!$this->flushPendingDeletes($driverName)) {
+                return true;
+            }
             $this->mutateBreakerState(static function () use ($driverName) {
                 unset(self::$breakerOpen[$driverName]);
             });
-            $this->flushPendingClear($driverName);
-            if (!isset(self::$breakerOpen[$driverName])) {
-                $this->flushPendingDeletes($driverName);
-            }
-            return isset(self::$breakerOpen[$driverName]);
+            return false;
         }
         return true;
     }
@@ -256,32 +282,63 @@ class MultiLayerCache
         });
     }
 
-    private function flushPendingClear(string $driverName): void
+    private function flushPendingClear(string $driverName): bool
     {
-        if (empty(self::$breakerClearPending[$driverName])) return;
+        if (empty(self::$breakerClearPending[$driverName])) return true;
+        $clearTs = (int)self::$breakerClearPending[$driverName];
         $layer = $this->layerByName($driverName);
         if (!$layer) {
             $this->mutateBreakerState(static function () use ($driverName) {
                 unset(self::$breakerClearPending[$driverName]);
             });
-            return;
+            return true;
         }
-        $this->mutateBreakerState(static function () use ($driverName) {
-            unset(self::$breakerClearPending[$driverName], self::$breakerPending[$driverName]);
-        });
         try {
             $ok = $layer->clear() && !self::driverOpFailed($layer);
-            if (!$ok && in_array($driverName, ['redis', 'memcached'], true)) {
-                $this->tripBreaker($driverName);
-                $this->markPendingClear($driverName);
+            if (!$ok) {
+                if (in_array($driverName, ['redis', 'memcached'], true)) {
+                    $now = time();
+                    $this->mutateBreakerState(static function () use ($driverName, $now) {
+                        self::$breakerOpen[$driverName] = $now;
+                        if (empty(self::$breakerClearPending[$driverName])) {
+                            self::$breakerClearPending[$driverName] = $now;
+                        }
+                    });
+                }
+                return false;
             }
         } catch (\Throwable $e) {
             if (in_array($driverName, ['redis', 'memcached'], true)) {
-                $this->tripBreaker($driverName);
-                $this->markPendingClear($driverName);
+                $now = time();
+                $this->mutateBreakerState(static function () use ($driverName, $now) {
+                    self::$breakerOpen[$driverName] = $now;
+                    if (empty(self::$breakerClearPending[$driverName])) {
+                        self::$breakerClearPending[$driverName] = $now;
+                    }
+                });
             }
             $this->log('error', 'pending_clear', $driverName, 0, $e->getMessage());
+            return false;
         }
+        $left = false;
+        $this->mutateBreakerState(static function () use ($driverName, $clearTs, &$left) {
+            if (isset(self::$breakerClearPending[$driverName]) && (int)self::$breakerClearPending[$driverName] <= $clearTs) {
+                unset(self::$breakerClearPending[$driverName]);
+            }
+            // 清空期间别的进程又登记了一次（时间更晚）：这一轮不算完成，熔断器保持打开，下次探测再清
+            $left = !empty(self::$breakerClearPending[$driverName]);
+            if (isset(self::$breakerPending[$driverName]) && is_array(self::$breakerPending[$driverName])) {
+                foreach (self::$breakerPending[$driverName] as $k => $ts) {
+                    if ((int)$ts <= $clearTs) {
+                        unset(self::$breakerPending[$driverName][$k]);
+                    }
+                }
+                if (empty(self::$breakerPending[$driverName])) {
+                    unset(self::$breakerPending[$driverName]);
+                }
+            }
+        });
+        return !$left;
     }
 
     /**
@@ -297,47 +354,121 @@ class MultiLayerCache
 
     private function addPendingDeletes(string $driverName, array $keys): void
     {
+        // 整页缓存键自带内容版本号，旧键不会再被读到，不占补删名额
+        $keys = array_filter($keys, static function ($k) {
+            return strncmp((string)$k, 'page_', 5) !== 0 || strncmp((string)$k, 'page_content_', 13) === 0;
+        });
+        if (empty($keys)) return;
         $now = time();
         $this->mutateBreakerState(static function () use ($driverName, $keys, $now) {
+            // 已登记恢复后整层清空：逐键记录不再需要，但要把清空时间推后，覆盖清空期间的新写入
+            if (!empty(self::$breakerClearPending[$driverName])) {
+                self::$breakerClearPending[$driverName] = $now;
+                unset(self::$breakerPending[$driverName]);
+                return;
+            }
             foreach ($keys as $k) {
                 self::$breakerPending[$driverName][(string)$k] = $now;
             }
-            if (isset(self::$breakerPending[$driverName]) && count(self::$breakerPending[$driverName]) > self::PENDING_DELETE_CAP) {
-                asort(self::$breakerPending[$driverName]); // 按入队时间升序
-                self::$breakerPending[$driverName] = array_slice(self::$breakerPending[$driverName], -self::PENDING_DELETE_CAP, null, true);
+            // 键太多记不下时不能丢弃最早的键（恢复后旧值会复活），改为恢复后整层清空
+            if (count(self::$breakerPending[$driverName]) > self::PENDING_DELETE_CAP) {
+                self::$breakerClearPending[$driverName] = $now;
+                unset(self::$breakerPending[$driverName]);
             }
         });
     }
 
-    private function flushPendingDeletes(string $driverName): void
+    /** 命令行进程删除缓存后改写共享世代，让网页进程清掉自己的本机缓存（两者的 APCu 互不可见）。 */
+    private function bumpLocalEpoch(): void
     {
-        if (empty(self::$breakerPending[$driverName])) return;
+        if (!$this->localLayerMissing) return;
+        $this->set(self::LOCAL_EPOCH_KEY, sprintf('%.6F-%d', microtime(true), mt_rand(1, 999999)), 604800);
+    }
+
+    /**
+     * 请求首次读缓存前核对共享世代；与本机缓存里记下的不同就清空 apcu/yac。
+     * 每台机器最多每 3 秒核对一次：命令行连续删除时不会每个请求都清空本机缓存，
+     * 共享层是数据库时也不会每个请求多查一次库。代价是命令行的删除最多晚 3 秒在网页进程生效。
+     */
+    private function syncLocalEpoch(): void
+    {
+        if ($this->localEpochChecked) return;
+        $this->localEpochChecked = true;
+        if ($this->localLayerMissing) return;
+        $shared = null;
+        foreach ($this->layers as $layer) {
+            if (!in_array($layer->getName(), ['apcu', 'yac'], true)) continue;
+            try {
+                if ($layer->get(self::LOCAL_EPOCH_KEY . '_chk') !== null) continue;
+                $layer->set(self::LOCAL_EPOCH_KEY . '_chk', 1, 3);
+            } catch (\Throwable $e) {
+                // 本机层读写出错时照常核对
+            }
+            if ($shared === null) {
+                $shared = $this->sharedGet(self::LOCAL_EPOCH_KEY);
+                if ($shared === null) return;
+            }
+            try {
+                if ($layer->get(self::LOCAL_EPOCH_KEY . '_seen') === $shared) continue;
+                if ($layer->clear()) {
+                    $layer->set(self::LOCAL_EPOCH_KEY . '_seen', $shared, 0);
+                    $layer->set(self::LOCAL_EPOCH_KEY . '_chk', 1, 3);
+                }
+            } catch (\Throwable $e) {
+                $this->log('error', self::LOCAL_EPOCH_KEY, $layer->getName(), 0, $e->getMessage());
+            }
+        }
+    }
+
+    private function flushPendingDeletes(string $driverName): bool
+    {
+        if (empty(self::$breakerPending[$driverName]) || !is_array(self::$breakerPending[$driverName])) return true;
         $layer = $this->layerByName($driverName);
         if (!$layer) {
             $this->mutateBreakerState(static function () use ($driverName) {
                 unset(self::$breakerPending[$driverName]);
             });
-            return;
+            return true;
         }
-        $keys = [];
-        $this->mutateBreakerState(static function () use ($driverName, &$keys) {
-            $keys = array_keys(self::$breakerPending[$driverName] ?? []);
-            unset(self::$breakerPending[$driverName]);
-        });
-        if (empty($keys)) return;
+        $snapshot = self::$breakerPending[$driverName];
+        $keys = array_keys($snapshot);
+        if (empty($keys)) return true;
         try {
             $r = $layer->deleteMultiple($keys) && !self::driverOpFailed($layer);
-            if (!$r && in_array($driverName, ['redis', 'memcached'], true)) {
-                $this->tripBreaker($driverName);
-                $this->addPendingDeletes($driverName, $keys);
+            if (!$r) {
+                if (in_array($driverName, ['redis', 'memcached'], true)) {
+                    $now = time();
+                    $this->mutateBreakerState(static function () use ($driverName, $now) {
+                        self::$breakerOpen[$driverName] = $now;
+                    });
+                }
+                return false;
             }
         } catch (\Throwable $e) {
             if (in_array($driverName, ['redis', 'memcached'], true)) {
-                $this->tripBreaker($driverName);
-                $this->addPendingDeletes($driverName, $keys);
+                $now = time();
+                $this->mutateBreakerState(static function () use ($driverName, $now) {
+                    self::$breakerOpen[$driverName] = $now;
+                });
             }
             $this->log('error', 'pending_flush', $driverName, 0, $e->getMessage());
+            return false;
         }
+        $this->mutateBreakerState(static function () use ($driverName, $snapshot) {
+            if (!isset(self::$breakerPending[$driverName]) || !is_array(self::$breakerPending[$driverName])) {
+                return;
+            }
+            foreach ($snapshot as $k => $snapTs) {
+                $ck = (string)$k;
+                if (isset(self::$breakerPending[$driverName][$ck]) && (int)self::$breakerPending[$driverName][$ck] <= (int)$snapTs) {
+                    unset(self::$breakerPending[$driverName][$ck]);
+                }
+            }
+            if (empty(self::$breakerPending[$driverName])) {
+                unset(self::$breakerPending[$driverName]);
+            }
+        });
+        return true;
     }
 
     // ==================== 核心查询 ====================
@@ -378,20 +509,17 @@ class MultiLayerCache
     }
 
     /**
-     * 多层查询：从高到低逐层查询，命中仅回填请求内层
+     * 单次逐层探测并返回命中元数据（区分合法 falsy 值、NULL_MARKER 空值占位与真正未命中）。
+     * 避免 getWithSource/remember 为分辨 NULL_MARKER 而重复遍历所有驱动层。
+     *
+     * @return array{hit:bool,value:mixed,is_null:bool,layer:int,layer_name:string}
      */
-    /** @return mixed */
-    public function get(string $key)
+    private function readRawLayerHit(string $key, bool $allowBackfill = false): array
     {
-        $start = microtime(true);
-        $found = null;
-        $hitLayer = -1;
-
-        // 1. 逐层查询
+        $this->localEpochChecked or $this->syncLocalEpoch();
         foreach ($this->layers as $i => $layer) {
             $name = $layer->getName();
             if (self::skipLayerForKey($name, $key)) continue;
-            // 熔断器：跳过已知不可用的驱动（Redis/Memcached 等网络层）
             if ($this->isBreakerOpen($name)) {
                 $this->log('breaker_skip', $key, $name, 0);
                 continue;
@@ -406,49 +534,37 @@ class MultiLayerCache
                 }
                 $elapsed = (microtime(true) - $lStart) * 1000;
                 if ($val !== null) {
-                    // 命中（含 false 等合法 falsy 值）
-                    $found = $val;
-                    $hitLayer = $i;
                     self::$lastHitLayer = $name;
                     self::$lastHitMs = $elapsed;
+                    if ($val === self::NULL_MARKER) {
+                        $this->log('null_hit', $key, $name, $elapsed);
+                        return ['hit' => true, 'value' => null, 'is_null' => true, 'layer' => $i, 'layer_name' => $name];
+                    }
                     $this->log('hit', $key, $name, $elapsed);
-                    break;
+                    if ($allowBackfill && $i > 0) {
+                        $this->backfill($key, $val, $i);
+                    }
+                    return ['hit' => true, 'value' => $val, 'is_null' => false, 'layer' => $i, 'layer_name' => $name];
                 }
                 $this->log('miss', $key, $name, $elapsed);
             } catch (\Throwable $e) {
-                // 网络驱动异常 → 触发熔断
                 if (in_array($name, ['redis', 'memcached'], true)) {
                     $this->tripBreaker($name);
                 }
                 $this->log('error', $key, $name, 0, $e->getMessage());
             }
         }
+        return ['hit' => false, 'value' => null, 'is_null' => false, 'layer' => -1, 'layer_name' => ''];
+    }
 
-        // 2. 空值标记命中 → 直接返回 null（不限层级），不回填
-        if ($found === self::NULL_MARKER) {
-            $total = (microtime(true) - $start) * 1000;
-            $this->recordStat(true, $total);
-            $this->log('null_hit', $key, self::$lastHitLayer);
-            return null;
-        }
-
-        // 3. 命中 → 回填请求内层，不猜测下层值的剩余有效期
-        if ($found !== null && $hitLayer > 0) {
-            $this->backfill($key, $found, $hitLayer);
-        }
-
-        // 4. 未命中 → 防击穿查询数据源（降级：查询失败返回 null，不抛出异常）
-        if ($found === null && $this->dataSource !== null) {
-            try {
-                $found = $this->fetchWithAntiBreakdown($key);
-            } catch (\Throwable $e) {
-                $this->log('error', $key, 'datasource', 0, $e->getMessage());
-            }
-        }
-
+    /** @return mixed */
+    public function get(string $key)
+    {
+        $start = microtime(true);
+        $res = $this->readRawLayerHit($key, true);
         $total = (microtime(true) - $start) * 1000;
-        $this->recordStat($found !== null, $total);
-        return $found;
+        $this->recordStat($res['hit'], $total);
+        return $res['value'];
     }
 
     /**
@@ -463,6 +579,7 @@ class MultiLayerCache
         $keys = array_values(array_unique(array_map('strval', $keys)));
         $result = array_fill_keys($keys, null);
         if (empty($keys)) return $result;
+        $this->localEpochChecked or $this->syncLocalEpoch();
         $remaining = array_fill_keys($keys, true);
         foreach ($this->layers as $i => $layer) {
             if (empty($remaining)) break;
@@ -616,6 +733,7 @@ class MultiLayerCache
                 $ok = false;
             }
         }
+        $this->bumpLocalEpoch();
         return $ok;
     }
 
@@ -648,51 +766,156 @@ class MultiLayerCache
     }
 
     /**
-     * 带防击穿的按调用回源：未命中时经 fetchWithAntiBreakdown（分布式锁 + 双查 + 退避）回源
-     * 并回填；数据源返回 null 时缓存空值标记（nullTtl 窗口内不再重复回源）。
+     * 通用防击穿读取（Singleflight）：命中即零锁返回；未命中时争抢单键互斥锁（Redis SET NX EX 优先，
+     * 无 Redis 或已熔断则降级本机非阻塞 flock）+ 锁内双查 + 等待者指数退避并中途复查缓存。
+     *
+     * 可选参数 $options：
+     *  - lock_ttl (int): 互斥锁超时秒数，默认 $this->lockTtl
+     *  - max_attempts (int): 争锁/等待最大轮次，默认 $this->maxAttempts
+     *  - backoff_ms (int): 退避基数毫秒（默认 30，上限 150 + 抖动；测试可设更小值加速）
+     *  - cache_null (bool): loader 返回 null 时是否写入 NULL_MARKER 防穿透，默认 false
+     *  - null_ttl (int): NULL_MARKER TTL 秒数，默认 $this->nullCacheTtl (30)
+     *  - skip_empty (bool): loader 返回 empty($val) 时是否跳过写缓存，默认 false
+     *  - empty_ttl (?int): loader 返回非 null 但 empty($val) 时使用的替代 TTL（如 30s）
+     *  - suppress_exceptions (bool): loader 抛异常时是否记录日志并降级返回 null，默认 false
+     *
+     * @return mixed
      */
-    public function getWithSource(string $key, callable $source, int $ttl = 0, int $nullTtl = 30)
+    public function remember(string $key, int $ttl, callable $loader, array $options = [])
     {
-        $found = $this->get($key);
-        if ($found !== null) return $found;
+        $start = microtime(true);
+        $cacheNull = !empty($options['cache_null']);
+        $nullTtl = isset($options['null_ttl']) ? max(1, (int)$options['null_ttl']) : $this->nullCacheTtl;
+        $skipEmpty = !empty($options['skip_empty']);
+        $emptyTtl = (array_key_exists('empty_ttl', $options) && $options['empty_ttl'] !== null) ? max(0, (int)$options['empty_ttl']) : null;
+        $lockTtl = isset($options['lock_ttl']) && (int)$options['lock_ttl'] > 0 ? (int)$options['lock_ttl'] : $this->lockTtl;
+        $maxAttempts = isset($options['max_attempts']) && (int)$options['max_attempts'] > 0 ? (int)$options['max_attempts'] : $this->maxAttempts;
+        $backoffMs = isset($options['backoff_ms']) && (int)$options['backoff_ms'] > 0 ? (int)$options['backoff_ms'] : 30;
+        $suppressExceptions = !empty($options['suppress_exceptions']);
 
-        // 空值标记窗口内直接返回 null，不重复回源（get() 已将标记归一为 null，这里回查原始层）
-        foreach ($this->layers as $layer) {
-            $name = $layer->getName();
-            if (self::skipLayerForKey($name, $key)) continue;
-            if ($this->isBreakerOpen($name)) continue; // 熔断层不再探测（避免每次回源都去连故障 Redis）
-            try {
-                $v = $layer->get($key);
-                if (in_array($name, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
-                    $this->tripBreaker($name);
-                    continue;
-                }
-                if ($v === self::NULL_MARKER) return null;
-            } catch (\Throwable $e) {
-                if (in_array($name, ['redis', 'memcached'], true)) $this->tripBreaker($name);
-            }
+        // 1. 快路径：零锁查缓存（保留 false / 0 / '' / [] 等合法 falsy 值）
+        $fast = $this->readRawLayerHit($key, true);
+        if ($fast['hit'] && (!$fast['is_null'] || $cacheNull)) {
+            $this->recordStat(true, (microtime(true) - $start) * 1000);
+            return $fast['value'];
         }
 
-        $prevSource   = $this->dataSource;
-        $prevNullTtl  = $this->nullCacheTtl;
-        $this->expiryCache[$key] = $ttl > 0 ? time() + $ttl : 0; // 登记 TTL，backfill 按此回填正常数据
-        $this->dataSource   = $source;
-        $this->nullCacheTtl = $nullTtl;
-        try {
-            return $this->fetchWithAntiBreakdown($key);
-        } catch (\Throwable $e) {
-            $this->log('error', $key, 'datasource', 0, $e->getMessage());
+        // 2. 同键重入保护：防止 loader 递归触发同一键 remember 造成死锁或无限递归
+        static $inFlight = [];
+        $flightKey = spl_object_id($this) . ':' . $key;
+        if (isset($inFlight[$flightKey])) {
+            $this->log('reentry_skip', $key, 'remember');
             return null;
+        }
+        $inFlight[$flightKey] = true;
+
+        $lockKey = '_sf:' . $key;
+        try {
+            for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+                $this->log('attempt', $key, 'lock', 0, "attempt #{$attempt}");
+
+                if ($this->acquireLock($lockKey, $lockTtl)) {
+                    try {
+                        // 锁内双查：若前序持有者刚写入缓存，直接命中返回，绝不重复回源
+                        $doubleCheck = $this->readRawLayerHit($key, true);
+                        if ($doubleCheck['hit'] && (!$doubleCheck['is_null'] || $cacheNull)) {
+                            $this->log('double_check_hit', $key, $doubleCheck['layer_name']);
+                            $this->recordStat(true, (microtime(true) - $start) * 1000);
+                            return $doubleCheck['value'];
+                        }
+                        $val = $this->invokeRememberLoader($key, $ttl, $loader, $cacheNull, $nullTtl, $skipEmpty, $emptyTtl, $suppressExceptions);
+                        $this->recordStat(false, (microtime(true) - $start) * 1000);
+                        return $val;
+                    } finally {
+                        $this->releaseLock($lockKey);
+                    }
+                }
+
+                // 锁被并发请求占用：指数退避 + 抖动，醒来先复查缓存（一旦 leader 写完立即返回，免再争锁）
+                $capMs = max($backoffMs, 150);
+                $baseSleep = min($backoffMs * (1 << min($attempt - 1, 4)), $capMs);
+                $jitter = mt_rand(1, max(1, min(35, $backoffMs)));
+                usleep(($baseSleep + $jitter) * 1000);
+
+                $waited = $this->readRawLayerHit($key, true);
+                if ($waited['hit'] && (!$waited['is_null'] || $cacheNull)) {
+                    $this->log('wait_hit', $key, $waited['layer_name']);
+                    $this->recordStat(true, (microtime(true) - $start) * 1000);
+                    return $waited['value'];
+                }
+            }
+
+            // 等待次数耗尽：再查一次缓存；仍未命中则降级直连回源（避免高并发下无故返回 null）
+            $finalHit = $this->readRawLayerHit($key, true);
+            if ($finalHit['hit'] && (!$finalHit['is_null'] || $cacheNull)) {
+                $this->log('wait_hit', $key, $finalHit['layer_name']);
+                $this->recordStat(true, (microtime(true) - $start) * 1000);
+                return $finalHit['value'];
+            }
+            $this->log('giveup', $key, 'lock', 0, "max attempts {$maxAttempts} exhausted");
+            $val = $this->invokeRememberLoader($key, $ttl, $loader, $cacheNull, $nullTtl, $skipEmpty, $emptyTtl, $suppressExceptions);
+            $this->recordStat(false, (microtime(true) - $start) * 1000);
+            return $val;
         } finally {
-            $this->dataSource   = $prevSource;
-            $this->nullCacheTtl = $prevNullTtl;
+            unset($inFlight[$flightKey]);
         }
     }
 
     /**
-     * 设置缓存（写入所有层级）
+     * 执行 remember 回源回调并按策略回填各缓存层。
+     * @return mixed
      */
-    /** @return bool */
+    private function invokeRememberLoader(
+        string $key,
+        int $ttl,
+        callable $loader,
+        bool $cacheNull,
+        int $nullTtl,
+        bool $skipEmpty,
+        ?int $emptyTtl,
+        bool $suppressExceptions
+    ) {
+        $this->log('fetch', $key, 'loader');
+        try {
+            $data = $loader();
+        } catch (\Throwable $e) {
+            $this->log('error', $key, 'loader', 0, $e->getMessage());
+            if ($suppressExceptions) {
+                return null;
+            }
+            throw $e;
+        }
+
+        if ($data === null) {
+            if ($cacheNull) {
+                $this->log('null_cache', $key, 'loader');
+                $this->set($key, self::NULL_MARKER, $nullTtl);
+            }
+            return null;
+        }
+
+        if ($skipEmpty && empty($data)) {
+            return $data;
+        }
+        $writeTtl = ($emptyTtl !== null && empty($data)) ? $emptyTtl : $ttl;
+        $this->set($key, $data, $writeTtl);
+        return $data;
+    }
+
+    /**
+     * 兼容接口：带防击穿的按调用回源（缓存空值标记、loader 异常 fail-soft 返回 null）。
+     * 内部委托给 remember()，不再依赖可变实例字段。
+     */
+    public function getWithSource(string $key, callable $source, int $ttl = 0, int $nullTtl = 30)
+    {
+        return $this->remember($key, $ttl, $source, [
+            'cache_null' => true,
+            'null_ttl' => $nullTtl,
+            'suppress_exceptions' => true,
+        ]);
+    }
+
+/** @return bool */
     public function set(string $key, $value, int $ttl = 0)
     {
         $this->expiryCache[$key] = $ttl > 0 ? time() + $ttl : 0;
@@ -763,6 +986,7 @@ class MultiLayerCache
                 $ok = false;
             }
         }
+        $this->bumpLocalEpoch();
         return $ok;
     }
 
@@ -796,96 +1020,8 @@ class MultiLayerCache
                 $ok = false;
             }
         }
+        $this->bumpLocalEpoch();
         return $ok;
-    }
-
-    // ==================== 防缓存击穿 ====================
-
-    /** @return mixed */
-    private function fetchWithAntiBreakdown(string $key)
-    {
-        static $inFlight = array();
-        if (isset($inFlight[$key])) {
-            $this->log('reentry_skip', $key, 'datasource');
-            return null;
-        }
-        $inFlight[$key] = true;
-        try {
-            return $this->fetchWithAntiBreakdownInner($key);
-        } finally {
-            unset($inFlight[$key]);
-        }
-    }
-
-    /** @return mixed */
-    private function fetchWithAntiBreakdownInner(string $key)
-    {
-        $lockKey = '_lock:' . $key;
-
-        for ($attempt = 1; $attempt <= $this->maxAttempts; $attempt++) {
-            $this->log('attempt', $key, 'lock', 0, "attempt #{$attempt}");
-
-            // 获取 Redis 锁（优先用 RedisDriver）
-            if ($this->acquireLock($lockKey)) {
-                try {
-                    // 双查：获取锁后再查一次（跳过空值标记）
-                    foreach ($this->layers as $layer) {
-                        $lname = $layer->getName();
-                        if (self::skipLayerForKey($lname, $key)) continue;
-                        if ($this->isBreakerOpen($lname)) continue;
-                        try {
-                            $val = $layer->get($key);
-                            if (in_array($lname, ['redis', 'memcached'], true) && self::driverOpFailed($layer)) {
-                                $this->tripBreaker($lname);
-                                continue;
-                            }
-                            if ($val !== null && $val !== self::NULL_MARKER) {
-                                $this->log('double_check_hit', $key, $lname);
-                                return $val;
-                            }
-                        } catch (\Throwable $e) {
-                            if (in_array($lname, ['redis', 'memcached'], true)) $this->tripBreaker($lname);
-                        }
-                    }
-
-                    // 查数据源
-                    if ($this->dataSource === null) return null;
-
-                    $this->log('fetch', $key, $this->sourceName);
-                    $data = ($this->dataSource)();
-
-                    if ($data !== null) {
-                        // 回填所有层级
-                        $this->backfill($key, $data, -1);
-                        return $data;
-                    }
-
-                    // 数据源返回 null → 缓存空值标记（30s TTL）防止重复查询
-                    $this->log('null_cache', $key, $this->sourceName);
-                    $this->backfill($key, self::NULL_MARKER, -1, $this->nullCacheTtl);
-                    return null;
-                } finally {
-                    $this->releaseLock($lockKey);
-                }
-            }
-
-            // 锁被占用 → 指数退避 + 随机抖动
-            $baseSleep = min(50 * (1 << ($attempt - 1)), 200); // 50ms → 100ms → 200ms cap
-            $jitter    = mt_rand(5, 50);                       // 5~50ms 随机
-            usleep(($baseSleep + $jitter) * 1000);
-        }
-
-        $this->log('giveup', $key, 'lock', 0, "max attempts {$this->maxAttempts} exhausted");
-        if ($this->dataSource !== null) {
-            try {
-                $data = ($this->dataSource)();
-                if ($data !== null) { $this->backfill($key, $data, -1); return $data; }
-                $this->backfill($key, self::NULL_MARKER, -1, $this->nullCacheTtl);
-            } catch (\Throwable $e) {
-                $this->log('error', $key, 'datasource', 0, $e->getMessage());
-            }
-        }
-        return null;
     }
 
     // ==================== Lock 管理 ====================
@@ -1177,7 +1313,12 @@ class MultiLayerCache
             'hit_ratio'   => $totalCount > 0 ? round($totalHit / $totalCount * 100, 2) : 0,
             'avg_ms'      => $totalCount > 0 ? round($totalMs / $totalCount, 2) : 0,
             'events'      => array_slice(self::$events, -100),
-            'data_source' => $this->sourceName,
+            'data_source' => 'callable',
         ];
+    }
+
+    public function getLayerNames(): array
+    {
+        return $this->layerNames;
     }
 }

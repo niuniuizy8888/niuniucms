@@ -52,7 +52,7 @@ class ApiBatchService
      */
     public static function list(array $params, int $uid): array
     {
-        api_import_batch_require_tables();
+        self::requireTables();
         
         $batch_id = intval($params['batch_id'] ?? 0);
         $page = intval($params['page'] ?? 1);
@@ -65,14 +65,14 @@ class ApiBatchService
         $batch_risk_level = $params['risk_level'] ?? 'all';
         $batch_sort = $params['batch_sort'] ?? 'latest';
         
-        $batch_action_options = api_import_batch_item_action_options();
-        $batch_risk_options = api_import_batch_risk_level_options();
-        $batch_sort_options = api_import_batch_list_sort_options();
+        $batch_action_options = \App\Service\Collection\ApiBatchItemService::actionOptions();
+        $batch_risk_options = \App\Service\Collection\ApiBatchRiskService::riskLevelOptions();
+        $batch_sort_options = \App\Service\Collection\ApiBatchRiskService::listSortOptions();
         
         if (!array_key_exists($batch_filter_action_type, $batch_action_options)) {
             $batch_filter_action_type = 'all';
         }
-        if (!array_key_exists($batch_filter_field_group, api_import_batch_item_field_group_options())) {
+        if (!array_key_exists($batch_filter_field_group, \App\Service\Collection\ApiBatchItemService::fieldGroupOptions())) {
             $batch_filter_field_group = 'all';
         }
         if (!array_key_exists($batch_risk_level, $batch_risk_options)) {
@@ -82,11 +82,9 @@ class ApiBatchService
             $batch_sort = 'latest';
         }
         
-        $batch = $batch_id ? api_import_batch_read($batch_id) : array();
-        $batch_total_raw = api_import_batch_count(array());
-        
-        $batch_source = api_import_batch_find(array(), 1, max(20, $batch_total_raw));
-        $batch_list_result = api_import_batch_list_prepare($batch_source, array(
+        $batch = $batch_id ? self::read($batch_id) : array();
+        $batch_source = self::find(array(), 1, 200);
+        $batch_list_result = self::listPrepare($batch_source, array(
             'risk_level' => $batch_risk_level,
         ), $batch_sort, $page, 20);
         
@@ -95,9 +93,9 @@ class ApiBatchService
         $page = intval($batch_list_result['page']);
         
         $batch_overview_source = array_slice($batch_list_result['all_items'], 0, min(200, $batch_count));
-        $batch_overview = api_import_batch_list_analyze($batch_overview_source);
+        $batch_overview = self::listAnalyze($batch_overview_source);
         
-        $batch_item_supports_result_status = api_import_batch_item_supports_field('result_status');
+        $batch_item_supports_result_status = self::itemSupportsField('result_status');
         if (!empty($batch_item_supports_result_status) && !empty($batchlist)) {
             $skipBatchIds = array();
             foreach ($batchlist as $row) {
@@ -120,10 +118,10 @@ class ApiBatchService
             'keyword' => $batch_filter_keyword,
         );
         
-        $batch_item_result = !empty($batch) ? api_import_batch_item_paginate_filtered($batch_id, $batch_filters, $item_page, $item_pagesize, 5000) : array('items' => array(), 'total' => 0, 'page' => 1, 'pagesize' => $item_pagesize, 'totalpage' => 1);
+        $batch_item_result = !empty($batch) ? \App\Service\Collection\ApiBatchItemService::paginateFiltered($batch_id, $batch_filters, $item_page, $item_pagesize, 5000) : array('items' => array(), 'total' => 0, 'page' => 1, 'pagesize' => $item_pagesize, 'totalpage' => 1);
         
-        $batch_analysis_items = !empty($batch) ? api_import_batch_item_filter_result($batch_id, $batch_filters, 5000) : array();
-        $batch_analysis = api_import_batch_item_analyze($batch_analysis_items);
+        $batch_analysis_items = !empty($batch) ? \App\Service\Collection\ApiBatchItemService::filterResult($batch_id, $batch_filters, 1000) : array();
+        $batch_analysis = \App\Service\Collection\ApiBatchItemService::analyze($batch_analysis_items);
         
         return array(
             'batch_id' => $batch_id,
@@ -139,16 +137,17 @@ class ApiBatchService
             'batch_risk_options' => $batch_risk_options,
             'batch_sort_options' => $batch_sort_options,
             'batch' => $batch,
-            'batch_supports_updated_num' => api_import_batch_supports_updated_num(),
-            'batch_item_supports_action_type' => api_import_batch_item_supports_field('action_type'),
+            'batch_resume' => !empty($batch) && 0 === intval($batch['status'] ?? 0) ? self::resumeParams($batch, $uid) : array(),
+            'batch_supports_updated_num' => self::supportsUpdatedNum(),
+            'batch_item_supports_action_type' => self::itemSupportsField('action_type'),
             'batch_item_supports_result_status' => $batch_item_supports_result_status,
-            'batch_item_supports_diff_fields' => api_import_batch_item_supports_field('diff_fields'),
-            'batch_item_supports_update_scope' => api_import_batch_item_supports_field('update_scope'),
-            'batch_item_supports_diff_snapshot' => api_import_batch_item_supports_field('diff_snapshot'),
+            'batch_item_supports_diff_fields' => self::itemSupportsField('diff_fields'),
+            'batch_item_supports_update_scope' => self::itemSupportsField('update_scope'),
+            'batch_item_supports_diff_snapshot' => self::itemSupportsField('diff_snapshot'),
             'batchlist' => $batchlist,
             'batch_count' => $batch_count,
             'batch_overview' => $batch_overview,
-            'batch_field_group_options' => api_import_batch_item_field_group_options(),
+            'batch_field_group_options' => \App\Service\Collection\ApiBatchItemService::fieldGroupOptions(),
             'safe_token' => bull_token_set($uid, 'admin_api_batch_rollback'),
             'batch_filters' => $batch_filters,
             'batch_items' => $batch_item_result['items'],
@@ -161,6 +160,30 @@ class ApiBatchService
     }
 
     /**
+     * 中途断开的批次从已保存的下一页继续；策略以批次状态里保存的为准。
+     * 旧批次没有可靠的策略记录时返回空数组（只能回滚或重新创建）。
+     */
+    private static function resumeParams(array $batch, int $uid): array
+    {
+        $state = CollectionBatchStateService::read(intval($batch['id']));
+        if (($state['v'] ?? 0) !== 1 || ($state['items_version'] ?? 0) !== 1) return array();
+        // 状态不完整（缺来源或策略）就不给「继续」入口
+        foreach (array('code', 'limit', 'mode', 'scope') as $need) {
+            if (!isset($state[$need]) || !is_scalar($state[$need]) || '' === (string)$state[$need]) return array();
+        }
+        return array(
+            'safe_token' => bull_token_set($uid, 'admin_api_fastdb'),
+            'stage' => 'import',
+            'batch_id' => intval($batch['id']),
+            'code' => (string)$state['code'],
+            'limit' => intval($state['limit']),
+            'update_mode' => (string)$state['mode'],
+            'update_scope' => (string)$state['scope'],
+            'p' => intval($batch['last_page'] ?? 0) + 1,
+        );
+    }
+
+    /**
      * 导出批次明细为CSV
      * 
      * @param int $batchId 批次ID
@@ -168,9 +191,9 @@ class ApiBatchService
      */
     public static function exportCsv(int $batchId, array $filters): void
     {
-        api_import_batch_require_tables();
-        $export_items = api_import_batch_item_filter_result($batchId, $filters, 5000);
-        $export_rows = api_import_batch_item_export_rows($export_items);
+        self::requireTables();
+        $export_items = \App\Service\Collection\ApiBatchItemService::filterResult($batchId, $filters, 5000);
+        $export_rows = \App\Service\Collection\ApiBatchItemService::exportRows($export_items);
         
         if (ob_get_level()) ob_end_clean();
         header('Content-Type: text/csv; charset=UTF-8');
@@ -178,15 +201,7 @@ class ApiBatchService
         echo "\xEF\xBB\xBF";
         $fp = fopen('php://output', 'w');
 
-        // 发布前检查修复（A-8）：CSV 公式注入中和——单元格以 = + - @ \t \r 开头时前置单引号
-        // （导出内容含采集远端字段，防 Excel/WPS 打开即执行公式）
-        $csvSafe = function ($v) {
-            $v = is_scalar($v) ? (string)$v : '';
-            if ('' !== $v && false !== strpos("=+-@\t\r", $v[0])) {
-                $v = "'" . $v;
-            }
-            return $v;
-        };
+        $csvSafe = array(__CLASS__, 'sanitizeCsvCell');
         if (!empty($export_rows)) {
             fputcsv($fp, array_map($csvSafe, array_keys($export_rows[0])));
             foreach ($export_rows as $row) {
@@ -199,6 +214,18 @@ class ApiBatchService
         exit;
     }
 
+    /** CSV 公式注入中和：同时校验原始首字符（含 \t/\r/\n/|）与去前导空白后的首字符，防 " =..." / "\n=..." 绕过 */
+    public static function sanitizeCsvCell($v): string
+    {
+        $v = is_scalar($v) ? (string)$v : '';
+        if ('' === $v) return '';
+        $trimmed = ltrim($v, " \t\r\n\0\x0B");
+        if (false !== strpos("=+-@|\t\r\n", $v[0]) || ('' !== $trimmed && false !== strpos("=+-@|", $trimmed[0]))) {
+            return "'" . $v;
+        }
+        return $v;
+    }
+
     /**
      * 回滚批次
      * 
@@ -207,8 +234,8 @@ class ApiBatchService
      */
     public static function rollback(int $batchId): array
     {
-        api_import_batch_require_tables();
-        $result = api_import_batch_rollback($batchId);
+        self::requireTables();
+        $result = self::rollbackRaw($batchId);
         
         if (intval($result['code']) === 0) {
             admin_audit_log('api_fastdb_rollback', array(
@@ -224,7 +251,7 @@ class ApiBatchService
      *
      * @return string 如 nncms_api_import_batch
      */
-    public static function table()
+    public static function table(): string
     {
         $db = _SERVER('db') ?? null;
         return $db ? $db->tablepre . 'api_import_batch' : 'nncms_api_import_batch';
@@ -235,7 +262,7 @@ class ApiBatchService
      *
      * @return string 如 nncms_api_import_batch_item
      */
-    public static function itemTable()
+    public static function itemTable(): string
     {
         $db = _SERVER('db') ?? null;
         return $db ? $db->tablepre . 'api_import_batch_item' : 'nncms_api_import_batch_item';
@@ -248,26 +275,44 @@ class ApiBatchService
      * @param string $field 列名（db_find_field 内部有白名单正则防反引号逃逸）
      * @return bool
      */
-    public static function itemSupportsField($field)
+    public static function itemSupportsField($field): bool
     {
-        static $cache = array();
-        if (isset($cache[$field])) return $cache[$field];
-        if (!api_import_batch_tables_ready()) {
-            $cache[$field] = FALSE;
-            return $cache[$field];
+        static $cols = NULL;
+        $field = (string)$field;
+        if ($cols === NULL) {
+            if (!self::tablesReady()) return FALSE;
+            $db = _SERVER('db');
+            $tbl = self::itemTable();
+            if ($db && method_exists($db, 'prepare_execute')) {
+                $st = $db->prepare_execute('SHOW COLUMNS FROM ' . $db->qi($tbl));
+                if ($st) {
+                    $cols = array();
+                    foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $c) {
+                        $cols[(string)$c] = TRUE;
+                    }
+                }
+            }
+            if ($cols === NULL) {
+                return db_find_field($tbl, $field);
+            }
         }
-        $cache[$field] = db_find_field(api_import_batch_item_table(), $field);
-        return $cache[$field];
+        return !empty($cols[$field]);
     }
 
     /**
-     * 批次主表与明细表是否都已建表。
+     * 批次主表与明细表是否都已建表（仅在就绪为 TRUE 时做进程内缓存，避免重复 SHOW TABLES）。
      *
      * @return bool 两张表都存在为 TRUE
      */
-    public static function tablesReady()
+    public static function tablesReady(): bool
     {
-        return db_find_table(api_import_batch_table()) && db_find_table(api_import_batch_item_table());
+        static $ready = FALSE;
+        if ($ready) return TRUE;
+        if (db_find_table(self::table()) && db_find_table(self::itemTable())) {
+            $ready = TRUE;
+            return TRUE;
+        }
+        return FALSE;
     }
 
     /**
@@ -275,7 +320,7 @@ class ApiBatchService
      *
      * @return string
      */
-    public static function tablesHint()
+    public static function tablesHint(): string
     {
         return '采集批次表不存在，请确认新装使用 install/install.sql（已集成 api_import_batch 表）或手动建表。';
     }
@@ -285,15 +330,15 @@ class ApiBatchService
      *
      * @return bool 存在为 TRUE；表未就绪或旧库缺列为 FALSE
      */
-    public static function supportsUpdatedNum()
+    public static function supportsUpdatedNum(): bool
     {
         static $supported = NULL;
         if ($supported !== NULL) return $supported;
-        if (!api_import_batch_tables_ready()) {
+        if (!self::tablesReady()) {
             $supported = FALSE;
             return $supported;
         }
-        $supported = db_find_field(api_import_batch_table(), 'updated_num');
+        $supported = db_find_field(self::table(), 'updated_num');
         return $supported;
     }
 
@@ -304,10 +349,10 @@ class ApiBatchService
      * @param mixed $update 待写入的更新数组
      * @return array 过滤后的数组；非数组入参返回空数组
      */
-    public static function filterUpdate($update)
+    public static function filterUpdate($update): array
     {
         if (!is_array($update)) return array();
-        if (!api_import_batch_supports_updated_num()) {
+        if (!self::supportsUpdatedNum()) {
             unset($update['updated_num'], $update['updated_num+'], $update['updated_num-']);
         }
         return $update;
@@ -320,37 +365,32 @@ class ApiBatchService
      * @param mixed $row 待插入的明细行数组
      * @return array 过滤后的行；入参非数组时返回空数组
      */
-    public static function itemFilterRow($row)
+    public static function itemFilterRow($row): array
     {
         if (!is_array($row)) return array();
-        if (!api_import_batch_item_supports_field('action_type')) {
+        if (!self::itemSupportsField('action_type')) {
             unset($row['action_type']);
         }
-        if (!api_import_batch_item_supports_field('result_status')) {
+        if (!self::itemSupportsField('result_status')) {
             unset($row['result_status']);
         }
-        if (!api_import_batch_item_supports_field('diff_fields')) {
+        if (!self::itemSupportsField('diff_fields')) {
             unset($row['diff_fields']);
         }
-        if (!api_import_batch_item_supports_field('update_scope')) {
+        if (!self::itemSupportsField('update_scope')) {
             unset($row['update_scope']);
         }
-        if (!api_import_batch_item_supports_field('diff_snapshot')) {
+        if (!self::itemSupportsField('diff_snapshot')) {
             unset($row['diff_snapshot']);
         }
         return $row;
     }
 
-    /**
-     * 表存在性守卫：主表/明细表未建齐时以 message(-1, tablesHint()) 终止请求（fail-closed），
-     * 防止后续裸 SQL 打到不存在的表上抛 PDO 异常。
-     *
-     * @return void 表就绪则静默返回
-     */
-    public static function requireTables()
+    /** 表缺失时抛 RuntimeException（由路由边界转为提示，避免绕过锁释放与事务回滚） */
+    public static function requireTables(): void
     {
-        if (!api_import_batch_tables_ready()) {
-            message(-1, api_import_batch_tables_hint());
+        if (!self::tablesReady()) {
+            throw new \RuntimeException(self::tablesHint());
         }
     }
 
@@ -361,9 +401,9 @@ class ApiBatchService
      * @param object|null $d  连接/从库选择器（PdoDriver 实例；NULL 用默认主库）
      * @return int|false 新行自增 ID；空数组入参返回 FALSE
      */
-    public static function rawCreate($arr, $d = NULL)
+    public static function rawCreate($arr, $d = NULL): int|false
     {
-        $arr = api_import_batch_filter_update($arr);
+        $arr = self::filterUpdate($arr);
         return \App\Repository\RepositoryFactory::table('api_import_batch', 'id')->insert($arr, $d);
     }
 
@@ -375,9 +415,9 @@ class ApiBatchService
      * @param object|null $d      连接/从库选择器
      * @return int|false 影响行数；空条件或空更新返回 FALSE
      */
-    public static function rawUpdate($id, $update, $d = NULL)
+    public static function rawUpdate($id, $update, $d = NULL): int|false
     {
-        $update = api_import_batch_filter_update($update);
+        $update = self::filterUpdate($update);
         return \App\Repository\RepositoryFactory::table('api_import_batch', 'id')->update(array('id' => $id), $update, $d);
     }
 
@@ -388,7 +428,7 @@ class ApiBatchService
      * @param object|null $d  连接/从库选择器
      * @return array|null 命中行关联数组；不存在返回 NULL
      */
-    public static function rawRead($id, $d = NULL)
+    public static function rawRead($id, $d = NULL): ?array
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch', 'id')->read($id, 'id', $d);
     }
@@ -405,7 +445,7 @@ class ApiBatchService
      * @param object|null $d        连接/从库选择器
      * @return array 行数组（$key 非空时按该键索引）；无结果返回空数组
      */
-    public static function rawFind($cond = array(), $orderby = array('id' => -1), $page = 1, $pagesize = 20, $key = 'id', $col = array(), $d = NULL)
+    public static function rawFind($cond = array(), $orderby = array('id' => -1), $page = 1, $pagesize = 20, $key = 'id', $col = array(), $d = NULL): array
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch', 'id')->find($cond, $orderby, $page, $pagesize, $key, $col, $d);
     }
@@ -417,26 +457,12 @@ class ApiBatchService
      * @param object|null $d    连接/从库选择器
      * @return int 匹配行数
      */
-    public static function rawCount($cond = array(), $d = NULL)
+    public static function rawCount($cond = array(), $d = NULL): int
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch', 'id')->count($cond, $d);
     }
 
-    /**
-     * 批次主表条件删除。QueryBuilder 无 where 会抛异常，故空条件时仓库层直接返回 FALSE 防全表删。
-     *
-     * @param array       $cond 删除条件（非空才生效）
-     * @param object|null $d    连接/从库选择器
-     * @return int|false 影响行数；空条件返回 FALSE
-     */
-    /**
-     * 明细表单行插入（不剥列——调用方需自行保证列兼容）。
-     *
-     * @param array      $arr 列名=>值
-     * @param object|null $d  连接/从库选择器
-     * @return int|false 新行 ID；空数组返回 FALSE
-     */
-    /**
+/**
      * 明细表条件分页查询（$key 默认空串 ⇒ 结果按数字下标返回，非按主键索引）。
      *
      * @param array       $cond     where 条件
@@ -448,26 +474,19 @@ class ApiBatchService
      * @param object|null $d        连接/从库选择器
      * @return array 行数组；无结果返回空数组
      */
-    public static function itemRawFind($cond = array(), $orderby = array('id' => -1), $page = 1, $pagesize = 100, $key = '', $col = array(), $d = NULL)
+    public static function itemRawFind($cond = array(), $orderby = array('id' => -1), $page = 1, $pagesize = 100, $key = '', $col = array(), $d = NULL): array
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch_item', 'id')->find($cond, $orderby, $page, $pagesize, $key, $col, $d);
     }
 
-    /**
-     * 明细表条件计数。
-     *
-     * @param array       $cond 条件；空=全表计数
-     * @param object|null $d    连接/从库选择器
-     * @return int
-     */
-    /**
+/**
      * 明细表条件删除；空条件返回 FALSE 防全表删。
      *
      * @param array       $cond 删除条件
      * @param object|null $d    连接/从库选择器
      * @return int|false 影响行数 / FALSE
      */
-    public static function itemRawDelete($cond = array(), $d = NULL)
+    public static function itemRawDelete($cond = array(), $d = NULL): int|false
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch_item', 'id')->delete($cond, $d);
     }
@@ -479,7 +498,7 @@ class ApiBatchService
      * @param object|null $d    连接/从库选择器
      * @return int|false 插入行数；空数组返回 FALSE
      */
-    public static function itemBigInsert($rows, $d = NULL)
+    public static function itemBigInsert($rows, $d = NULL): int|false
     {
         return \App\Repository\RepositoryFactory::table('api_import_batch_item', 'id')->bigInsert($rows, $d);
     }
@@ -491,10 +510,10 @@ class ApiBatchService
      * @param array $arr 列名=>值
      * @return int|false 新批次 ID / FALSE（空数组）
      */
-    public static function create($arr)
+    public static function create($arr): int|false
     {
-        api_import_batch_require_tables();
-        return api_import_batch__create($arr);
+        self::requireTables();
+        return self::rawCreate($arr);
     }
 
     /**
@@ -504,10 +523,10 @@ class ApiBatchService
      * @param array      $update 列名=>值
      * @return int|false 影响行数 / FALSE（空更新）
      */
-    public static function update($id, $update)
+    public static function update($id, $update): int|false
     {
-        api_import_batch_require_tables();
-        return api_import_batch__update($id, $update);
+        self::requireTables();
+        return self::rawUpdate($id, $update);
     }
 
     /**
@@ -516,10 +535,10 @@ class ApiBatchService
      * @param int|string $id 批次主键
      * @return array|null 命中行 / NULL（不存在）
      */
-    public static function read($id)
+    public static function read($id): ?array
     {
-        api_import_batch_require_tables();
-        return api_import_batch__read($id);
+        self::requireTables();
+        return self::rawRead($id);
     }
 
     /**
@@ -530,10 +549,10 @@ class ApiBatchService
      * @param int   $pagesize 每页条数
      * @return array 以批次 id 索引的行数组
      */
-    public static function find($cond = array(), $page = 1, $pagesize = 20)
+    public static function find($cond = array(), $page = 1, $pagesize = 20): array
     {
-        api_import_batch_require_tables();
-        return api_import_batch__find($cond, array('id' => -1), $page, $pagesize, 'id');
+        self::requireTables();
+        return self::rawFind($cond, array('id' => -1), $page, $pagesize, 'id');
     }
 
     /**
@@ -542,10 +561,10 @@ class ApiBatchService
      * @param array $cond 条件；空=全表计数
      * @return int
      */
-    public static function count($cond = array())
+    public static function count($cond = array()): int
     {
-        api_import_batch_require_tables();
-        return api_import_batch__count($cond);
+        self::requireTables();
+        return self::rawCount($cond);
     }
 
     /**
@@ -561,7 +580,7 @@ class ApiBatchService
      * @param int   $pagesize  每页条数
      * @return array {items, all_items, total, page, pagesize, totalpage}
      */
-    public static function listPrepare($batches, $filters = array(), $sort = 'latest', $page = 1, $pagesize = 20)
+    public static function listPrepare($batches, $filters = array(), $sort = 'latest', $page = 1, $pagesize = 20): array
     {
         $page = max(1, intval($page));
         $pagesize = max(1, intval($pagesize));
@@ -569,8 +588,8 @@ class ApiBatchService
         $prepared = array();
 
         foreach ($batches as $batch) {
-            $batch = api_import_batch_attach_risk_profile($batch);
-            $level = api_import_batch_risk_level_key(intval($batch['_risk_score'] ?? 0));
+            $batch = \App\Service\Collection\ApiBatchRiskService::attachRiskProfile($batch);
+            $level = \App\Service\Collection\ApiBatchRiskService::levelKey(intval($batch['_risk_score'] ?? 0));
             if ($risk_level !== 'all' && $level !== $risk_level) {
                 continue;
             }
@@ -622,7 +641,7 @@ class ApiBatchService
      * @return array {total_batches, finished_batches, rolled_back_batches, total_imported,
      *               total_updated, avg_risk_score, top_updated_batch, top_skipped_batch, top_risk_batch}
      */
-    public static function listAnalyze($batches)
+    public static function listAnalyze($batches): array
     {
         $stats = array(
             'total_batches' => count($batches),
@@ -647,7 +666,7 @@ class ApiBatchService
             $imported = max(0, intval($batch['imported_num'] ?? 0));
             $updated = max(0, intval($batch['updated_num'] ?? 0));
             $skipped = max(0, intval($batch['duplicate_num'] ?? 0));
-            $risk = api_import_batch_risk_profile($batch);
+            $risk = \App\Service\Collection\ApiBatchRiskService::profile($batch);
             $risk_score = intval($risk['score'] ?? 0);
 
             if ($status === 1) $stats['finished_batches']++;
@@ -657,7 +676,7 @@ class ApiBatchService
             $risk_sum += $risk_score;
 
             $batch['_risk_score'] = $risk_score;
-            $batch['_risk_label'] = $risk['label'] ?? api_import_batch_risk_label($risk_score);
+            $batch['_risk_label'] = $risk['label'] ?? \App\Service\Collection\ApiBatchRiskService::label($risk_score);
             $batch['_risk_summary'] = $risk['summary'] ?? '';
             $batch['_risk_reasons'] = $risk['reasons'] ?? array();
 
@@ -674,8 +693,8 @@ class ApiBatchService
 
         $stats['avg_risk_score'] = round($risk_sum / max(1, count($batches)), 2);
         $stats['top_updated_batch'] = $top_updated ?: array();
-        $stats['top_skipped_batch'] = !empty($top_skipped) ? api_import_batch_attach_skip_breakdown($top_skipped) : array();
-        $stats['top_risk_batch'] = !empty($top_risk) ? api_import_batch_attach_skip_breakdown($top_risk) : array();
+        $stats['top_skipped_batch'] = !empty($top_skipped) ? \App\Service\Collection\ApiBatchItemService::attachSkipBreakdown($top_skipped) : array();
+        $stats['top_risk_batch'] = !empty($top_risk) ? \App\Service\Collection\ApiBatchItemService::attachSkipBreakdown($top_risk) : array();
         return $stats;
     }
 
@@ -686,41 +705,19 @@ class ApiBatchService
      * @param array      $rows     明细行数组
      * @return int|false 插入行数；入参为空或全部行被剥空返回 FALSE
      */
-    public static function appendItems($batch_id, $rows)
+    public static function appendItems($batch_id, $rows): int|false
     {
         if (empty($batch_id) || empty($rows)) return FALSE;
-        api_import_batch_require_tables();
+        self::requireTables();
         $filtered_rows = array();
         foreach ($rows as $row) {
-            $row = api_import_batch_item_filter_row($row);
+            $row = self::itemFilterRow($row);
             if (!empty($row)) {
                 $filtered_rows[] = $row;
             }
         }
         if (empty($filtered_rows)) return FALSE;
-        return api_import_batch_item_big_insert($filtered_rows);
-    }
-
-    /**
-     * 标记批次收尾：写入 status + finish_date（$note 非空才附带 note）。
-     * 未校验批次是否存在，直接按主键 update。
-     *
-     * @param int|string $batch_id 批次主键；空则拒绝
-     * @param int        $status   收尾状态（默认 1=完成，2=回滚）
-     * @param string     $note     备注，空串则不写该键
-     * @return int|false 影响行数 / FALSE（batch_id 为空或主表无该键更新）
-     */
-    public static function markFinished($batch_id, $status = 1, $note = '')
-    {
-        if (empty($batch_id)) return FALSE;
-        $update = array(
-            'status' => intval($status),
-            'finish_date' => time(),
-        );
-        if ($note !== '') {
-            $update['note'] = $note;
-        }
-        return api_import_batch_update($batch_id, $update);
+        return self::itemBigInsert($filtered_rows);
     }
 
     /**
@@ -734,29 +731,67 @@ class ApiBatchService
      * @param int|string $batch_id 批次主键
      * @return array {code:0|(-1), message:string, rollback_num?:int}
      */
-    public static function rollbackRaw($batch_id)
+    public static function rollbackRaw($batch_id): array
     {
         try {
             return CollectionBatchStateService::withLock((int)$batch_id, static function () use ($batch_id) {
                 \App\Service\System\ArticleTagSchema::ensureReady();
                 $db = _SERVER('db');
-                if ($db->inTransaction() || !$db->beginTransaction()) throw new \RuntimeException('无法开始回滚，请稍后重试');
+                $pdo = ($db && method_exists($db, 'connect')) ? $db->connect() : null;
+                $vodLockName = '';
+                $isMysql = ($pdo instanceof \PDO)
+                    ? (strtolower((string)$pdo->getAttribute(\PDO::ATTR_DRIVER_NAME)) === 'mysql')
+                    : (stripos((string)($db->type ?? 'mysql'), 'mysql') !== false);
+                if ($pdo instanceof \PDO && $isMysql) {
+                    $dbName = (string)$pdo->query('SELECT DATABASE()')->fetchColumn();
+                    $vodLockName = 'collect_vod_' . substr(hash('sha256', $db->tablepre . $dbName), 0, 32);
+                    $lkStmt = $pdo->prepare('SELECT GET_LOCK(?, 30)');
+                    $lkStmt->execute(array($vodLockName));
+                    if ((int)$lkStmt->fetchColumn() !== 1) {
+                        throw new \RuntimeException('当前有采集或替换任务正在执行，请稍后再试');
+                    }
+                }
+                $committedDeletedVids = array();
                 try {
-                    $result = self::rollbackLocked((int)$batch_id);
-                    if ((int)$result['code'] !== 0) { $db->rollBack(); return $result; }
-                    if (!$db->commit()) throw new \RuntimeException('批次回滚保存失败，请重试');
-                    page_cache_bump();
-                    return $result;
-                } catch (\Throwable $e) { $db->rollBack(); throw $e; }
+                    if ($db->inTransaction() || !$db->beginTransaction()) throw new \RuntimeException('无法开始回滚，请稍后重试');
+                    try {
+                        $result = self::rollbackLocked((int)$batch_id, $committedDeletedVids);
+                        if ((int)$result['code'] !== 0) { $db->rollBack(); return $result; }
+                        if (!$db->commit()) throw new \RuntimeException('批次回滚保存失败，请重试');
+                    } catch (\Throwable $e) { $db->rollBack(); throw $e; }
+                } finally {
+                    if ($vodLockName !== '' && $pdo instanceof \PDO) {
+                        try {
+                            $relStmt = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+                            $relStmt->execute(array($vodLockName));
+                        } catch (\Throwable $e) {}
+                    }
+                }
+                // 事务成功提交后再清理外部 ES 索引与各层缓存，避免回滚导致 ES/缓存不可逆失真
+                \App\Service\Front\TypeService::bumpFacets();
+                foreach ($committedDeletedVids as $_vid) {
+                    content_cache_delete('vod_', $_vid);
+                }
+                if (!empty(_SERVER('conf')['es_on']) && $committedDeletedVids) {
+                    foreach ($committedDeletedVids as $_vid) {
+                        \App\Service\System\ElasticService::deleteOne((int)$_vid);
+                    }
+                }
+                cache_delete('sticky_video_list');
+                cache_shared_set('sticky_video_ver', time(), 86400);
+                cache_delete('runtime');
+                \App\Service\Content\CateService::deleteCache();
+                page_cache_bump();
+                return $result;
             });
         } catch (\RuntimeException $e) {
             return ['code'=>-1, 'message'=>$e instanceof \PDOException ? '批次回滚失败，请检查数据库后重试' : $e->getMessage()];
         }
     }
 
-    private static function rollbackLocked(int $batch_id): array
+    private static function rollbackLocked(int $batch_id, array &$committedDeletedVids = array()): array
     {
-        api_import_batch_require_tables();
+        self::requireTables();
         $batch = CollectionBatchStateService::batch($batch_id);
         if (empty($batch)) {
             return array('code' => -1, 'message' => '批次不存在');
@@ -764,11 +799,11 @@ class ApiBatchService
         if (intval($batch['status']) === 2) {
             return array('code' => -1, 'message' => '该批次已回滚');
         }
-        if (!api_import_batch_item_supports_field('action_type')
+        if (!self::itemSupportsField('action_type')
             && (CollectionBatchStateService::read($batch_id)['items_version'] ?? 0) !== 1) {
             return ['code'=>-1, 'message'=>'旧批次明细无法区分新增和更新，不能安全自动回滚；现有内容已保留，请先核对批次明细'];
         }
-        $hasActionType = api_import_batch_item_supports_field('action_type');
+        $hasActionType = self::itemSupportsField('action_type');
         // 分页扫全批次明细（消除 100,000 条截断导致静默漏删），同时收集受影响分类重算 cate.videos
         $chunkSize = 2000;
         $scanPage = 1;
@@ -776,7 +811,7 @@ class ApiBatchService
         $affectedCids = array();
         $deletedVids = array();
         while (true) {
-            $chunk = api_import_batch_item_find_by_batch($batch_id, $scanPage, $chunkSize);
+            $chunk = \App\Service\Collection\ApiBatchItemService::findByBatch($batch_id, $scanPage, $chunkSize);
             if (empty($chunk)) break;
             $hasAnyItem = true;
             $chunkVids = array();
@@ -792,21 +827,26 @@ class ApiBatchService
             }
             if (!empty($chunkVids)) {
                 foreach (array_chunk($chunkVids, 200) as $delPart) {
-                    // 跳过已被手工删除的视频，避免空块导致 VideoService::deleteAll 返回 FALSE 中止整批回滚
-                    $existingRows = video__find(array('vid' => $delPart), array('vid' => 1), 1, count($delPart), 'vid', array('vid'));
+                    // 同时读取影片当前实际 cid（可能已在后台改过分类），避免现分类 cate.videos 虚高
+                    $existingRows = \App\Repository\RepositoryFactory::vod()->find(array('vid' => $delPart), array('vid' => 1), 1, count($delPart), 'vid', array('vid', 'cid'));
                     if (empty($existingRows)) continue;
+                    foreach ($existingRows as $er) {
+                        $curCid = intval($er['cid'] ?? 0);
+                        if ($curCid > 0) $affectedCids[$curCid] = true;
+                    }
                     $existingVids = array_map('intval', array_keys($existingRows));
-                    if (FALSE === \App\Service\Content\VideoService::deleteAll($existingVids)) {
+                    if (FALSE === \App\Service\Content\VideoService::deleteAll($existingVids, true)) {
                         xn_log('rollback aborted: VideoService::deleteAll returned FALSE, batch=' . $batch_id, 'api_batch_error');
                         return array('code' => -1, 'message' => '回滚失败：内容未被删除（多为回收站快照写入失败），批次保持未回滚，请检查回收站表结构后重试');
                     }
+                    foreach ($existingVids as $ev) $committedDeletedVids[$ev] = $ev;
                 }
             }
             if (count($chunk) < $chunkSize) break;
             $scanPage++;
         }
         if (!$hasAnyItem) {
-            $saved = api_import_batch_update($batch_id, array(
+            $saved = self::update($batch_id, array(
                 'status' => 2,
                 'rollback_date' => time(),
                 'rollback_num' => 0,
@@ -820,15 +860,15 @@ class ApiBatchService
             $cnt = \App\Service\Content\VideoService::countByCid($acid);
             \App\Service\Content\CateService::update($acid, array('videos' => $cnt));
         }
-        if (api_import_batch_item__delete(array('batch_id' => $batch_id)) === false) throw new \RuntimeException('批次明细清理失败');
-        $saved = api_import_batch_update($batch_id, array(
+        if (self::itemRawDelete(array('batch_id' => $batch_id)) === false) throw new \RuntimeException('批次明细清理失败');
+        $saved = self::update($batch_id, array(
             'status' => 2,
             'rollback_date' => time(),
             'rollback_num' => count($deletedVids),
             'note' => '已回滚批次导入内容',
         ));
         if (!$saved) throw new \RuntimeException('批次回滚状态保存失败');
-        cate_list_cache_delete();
+        \App\Service\Content\CateService::deleteCache();
         return array('code' => 0, 'message' => '回滚成功', 'rollback_num' => count($deletedVids));
     }
 

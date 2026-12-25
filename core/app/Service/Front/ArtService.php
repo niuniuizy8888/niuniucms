@@ -23,8 +23,10 @@ class ArtService
      * @return array found=TRUE 时含 art/cid/cate/cup/sonlist/like_state/favorite_state/safe_token/adlist/likelist；
      *               否则 {found:false, reason:..., url?}
      */
-    public static function build(int $aid, int $uid, int $gid, array $conf, array $catelist, array $cate_nav, int $alias_cid = 0): array
+    public static function build(int $aid, int $uid, int $gid, array $conf, ?array $catelist, ?array $cate_nav, int $alias_cid = 0): array
     {
+        $catelist = $catelist ?? array();
+        $cate_nav = $cate_nav ?? array();
         $art = \App\Service\Content\ArtService::read($aid);
         if (!$art) {
             return array('found' => false, 'reason' => 'art_not_found');
@@ -46,7 +48,6 @@ class ArtService
         $like_state = \App\Service\Content\LikeService::check($aid, $uid, 1) ? 'un' : '';
         $favorite_state = \App\Service\Content\FavoriteService::check($aid, $uid, 1) ? 'un' : '';
         $safe_token = $uid > 0 ? bull_token_set($uid, 'member_action') : '';
-        $adlist = array();
         \App\Service\Content\ArtService::incViews($aid);
         \App\Service\Content\ArtService::recordTopView($aid, $cid);
         $likelist = \App\Service\Content\RelationService::buildArtRelated($art);
@@ -61,7 +62,7 @@ class ArtService
             'like_state' => $like_state,
             'favorite_state' => $favorite_state,
             'safe_token' => $safe_token,
-            'adlist' => $adlist,
+            'adlist' => AdService::forArea('art_detail'),
             'likelist' => $likelist,
         );
     }

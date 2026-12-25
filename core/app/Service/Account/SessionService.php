@@ -5,8 +5,7 @@ namespace App\Service\Account;
  * 会话域服务：承接 model/session.php 的 sess_start/gc、在线统计与附件清理
  * 说明：SessionHandlerInterface 实现全部在 Handler/ 目录（OO 形态）：DualSessionHandler（现役：
  *   登录→MySQL、匿名→Redis）与 BullSessionHandler（Redis 不可用时的纯 MySQL 回退）。
- *   历史 Redis-only 形态 RedisBullSessionHandler 全仓 0 实例化，已在「死代码清理轮」删除
- *   （原文件在 core/app/Service/Account/Handler/，删除记录见 oldskills/security/CHANGESET-审查修复轮.md（与 web 根同级；死代码清理轮））。
+ *   历史 Redis-only 形态 RedisBullSessionHandler 全仓 0 实例化，已清理移除。
  *   注：model/session.php 是**纯函数兼容壳**，不含任何类。
  */
 class SessionService
@@ -18,6 +17,26 @@ class SessionService
     public static function authKeyTag(): string
     {
         return substr(hash('sha256', 'sess_ak|' . (string)xn_key()), 0, 16);
+    }
+
+    /** 统一安全 Cookie 选项构造（HttpOnly + SameSite=Lax + HTTPS 自动 Secure） */
+    public static function cookieOptions(int $expires, ?array $conf = null): array
+    {
+        if ($conf === null) {
+            $raw = _SERVER('conf');
+            $conf = is_array($raw) ? $raw : array();
+        }
+        $opt = array(
+            'expires'  => $expires,
+            'path'     => (string)($conf['cookie_path'] ?? ''),
+            'secure'   => http_is_https($conf, FALSE),
+            'httponly' => TRUE,
+            'samesite' => 'Lax',
+        );
+        if (!empty($conf['cookie_domain'])) {
+            $opt['domain'] = (string)$conf['cookie_domain'];
+        }
+        return $opt;
     }
 
     /** 剔除匿名会话中的瞬态渲染键 */
@@ -36,7 +55,7 @@ class SessionService
      * @param string $session_name 会话名，忽略
      * @return bool 恒 true——不要改成 false：处理器会把它当「open 失败」中止会话
      */
-    public static function open($save_path, $session_name)
+    public static function open($save_path, $session_name): bool
     {
         return true;
     }
@@ -45,7 +64,7 @@ class SessionService
      * SessionHandlerInterface::close 的空实现占位：落库已在 write() 回调完成，close 无资源要释放。
      * @return bool 恒 true
      */
-    public static function close()
+    public static function close(): bool
     {
         return true;
     }
@@ -58,7 +77,7 @@ class SessionService
      * @param string $sid 会话 ID（空则回退 session_id()）
      * @return string PHP 会话格式原文；无内容为空串
      */
-    public static function read($sid)
+    public static function read($sid): string
     {
         $longip = _SERVER('longip');         $time = _SERVER('time');         global $g_session;
         if (empty($sid)) {
@@ -73,11 +92,13 @@ class SessionService
         }
         if (empty($arr)) {
             self::$loadedFrom = 'none';       // 服务端没有这份会话（被回收/从未落库）
+            self::$loadedSid = NULL;
             self::$initialKeys = array();
             self::newSession($sid);
             return '';
         }
         self::$loadedFrom = 'mysql';          // 主行命中（真实数据可能在 session_data）
+        self::$loadedSid = (string)$sid;
         if (1 == $arr['bigdata']) {
             $arr2 = \App\Repository\RepositoryFactory::table('session_data', 'sid')->read($sid, 'sid');
             // 老库升级等场景 session_data.data 可能为 NULL，强制转 string（Handler::read 要求 string 返回）
@@ -89,6 +110,7 @@ class SessionService
         if (isset($parsed['_ak']) && !hash_equals(self::authKeyTag(), (string)$parsed['_ak'])) {
             self::destroy($sid);
             self::$loadedFrom = 'none';
+            self::$loadedSid = NULL;
             self::$initialKeys = array();
             self::newSession($sid);
             return '';
@@ -106,22 +128,14 @@ class SessionService
      * @param string $sid 会话 ID
      * @return void（首访探针分支提前返回，不建行）
      */
-    public static function newSession($sid)
+    public static function newSession($sid): void
     {
         $time = _SERVER('time');         $longip = _SERVER('longip');         $conf = _SERVER('conf');         global $g_session, $g_session_invalid;
         $agent = _SERVER('HTTP_USER_AGENT');
         // 干掉同 ip 的 sid，仅仅在遭受攻击的时候
         //session_delete(array('ip'=>$longip));
         $cookie_test = _COOKIE('cookie_test');
-        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
-        $cookie_opt = array(
-            'expires' => $time + 86400,
-            'path' => $conf['cookie_path'],
-            'secure' => $https,
-            'httponly' => TRUE,
-            'samesite' => 'Lax',
-        );
-        if (!empty($conf['cookie_domain'])) $cookie_opt['domain'] = $conf['cookie_domain'];
+        $cookie_opt = self::cookieOptions($time + 86400, is_array($conf) ? $conf : null);
         if ($cookie_test) {
             $cookie_test_decode = xn_decrypt($cookie_test, $conf['auth_key']);
             $g_session_invalid = !hash_equals(md5($agent . '|cookie_test'), (string)$cookie_test_decode)
@@ -156,12 +170,16 @@ class SessionService
      * 会话未激活（CLI/冒烟环境没走 session_start）时跳过 decode，避免 PHP 告警。
      * @return void
      */
-    public static function restart()
+    public static function restart(): void
     {
         global $sid;
         $data = self::read($sid);
-        // 会话未激活时跳过（CLI/冒烟环境无 session_start，session_decode 会告警；）
-        if (session_status() === PHP_SESSION_ACTIVE) session_decode($data); // 直接存入了 $_SESSION
+        // 安全加固：用 parseSessionData（allowed_classes => false）替代原生 session_decode，禁止对象反序列化
+        if (session_status() === PHP_SESSION_ACTIVE && $data !== '') {
+            foreach (self::parseSessionData($data) as $k => $v) {
+                $_SESSION[$k] = $v;
+            }
+        }
     }
 
     /**
@@ -169,7 +187,7 @@ class SessionService
      * （写前重读 + 按键合并防并发覆盖、bigdata>255 字符路由到 session_data、P-9 延迟更新短路、匿名无数据不建行）。
      * @return bool 恒 TRUE（write() 全路径只回 TRUE；写失败以 session_write_error 日志留痕表达，不能据此判定落库成功）
      */
-    public static function save()
+    public static function save(): void
     {
         global $sid;
         self::write($sid, TRUE);
@@ -204,7 +222,7 @@ class SessionService
      * @return bool 恒 TRUE —— **写失败以 session_write_error 日志留痕表达，不上抛也不回 FALSE**，
      *              调用方不能据返回值判定「真的落库了」
      */
-    public static function write($sid, $data)
+    public static function write($sid, $data): bool
     {
         $time = _SERVER('time');         $longip = _SERVER('longip');         $conf = _SERVER('conf');         global $g_session, $g_session_invalid;
         $uid = intval(_SESSION('uid'));
@@ -216,13 +234,32 @@ class SessionService
         $url = _SERVER('REQUEST_URI');
         $agent = _SERVER('HTTP_USER_AGENT');
 
-        // 写入前重新读取当前行（含 bigdata 展开），按键合并，防并发写覆盖丢失
+        // 写入前重新读取当前行（含 bigdata 展开），按键合并，防并发写覆盖丢失；用 builder()->get() 严格区分 DB 错误(false) 与行已删除([])
         $cur = null;
+        $curRow2 = null;
         $curData = '';
+        $curReadFailed = false;
         try {
-            $cur = \App\Repository\RepositoryFactory::table('session', 'sid')->read($sid, 'sid');
+            $curRows = \App\Repository\RepositoryFactory::table('session', 'sid')
+                ->builder()
+                ->select(array('sid', 'uid', 'cid', 'url', 'last_date', 'data', 'ip', 'useragent', 'bigdata'))
+                ->where('sid', '=', $sid)
+                ->limit(1)
+                ->get();
+            if ($curRows === false) {
+                $curReadFailed = true;
+            } elseif (is_array($curRows) && isset($curRows[0])) {
+                $cur = $curRows[0];
+            }
         } catch (\Throwable $e) {
             $cur = null;
+            $curReadFailed = true;
+        }
+        // 防并发登出/踢人后会话复活：本请求启动时从 MySQL 加载的就是同一 sid，
+        // 现确认库中行已被并发删除（非 DB 读取异常），不再把已销毁的登录态重新写活。
+        if ($uid > 0 && !$curReadFailed && !is_array($cur)
+            && self::$loadedFrom === 'mysql' && self::$loadedSid === (string)$sid) {
+            return TRUE;
         }
         if (is_array($cur)) {
             $curData = (string)($cur['data'] ?? '');
@@ -230,9 +267,16 @@ class SessionService
                 // bigdata 行：session.data 列留空，真实数据在 session_data 表
                 $curData = '';
                 try {
-                    $curRow2 = \App\Repository\RepositoryFactory::table('session_data', 'sid')->read($sid, 'sid');
-                    $curData = (string)($curRow2['data'] ?? '');
+                    $curRows2 = \App\Repository\RepositoryFactory::table('session_data', 'sid')
+                        ->builder()
+                        ->select(array('sid', 'data'))
+                        ->where('sid', '=', $sid)
+                        ->limit(1)
+                        ->get();
+                    $curRow2 = (is_array($curRows2) && isset($curRows2[0])) ? $curRows2[0] : null;
+                    $curData = is_array($curRow2) ? (string)($curRow2['data'] ?? '') : '';
                 } catch (\Throwable $e) {
+                    $curRow2 = null;
                     $curData = '';
                 }
             }
@@ -287,7 +331,6 @@ class SessionService
         $len = strlen($data);
         // 修复：两张表的写入统一走 putRow()/putData()——按真实列宽截断 + 失败重试 + 失败留痕，
         // 不再允许「 REPLACE 报 1406 → 驱动层吞成 false → 会话静默丢失」这条路径存在。
-        if ($len > 255 && 0 == $baseBigdata) self::putData($sid, '', $time);
         if ($len <= 255) {
             $update = $hasRow ? array_diff_value($arr, $base) : NULL;
             self::putRow($sid, $arr, $update);
@@ -299,7 +342,8 @@ class SessionService
             self::putRow($sid, $arr, $update);
             $arr2 = array('data' => $data, 'last_date' => $time);
             if ($session_delay_update_on) unset($arr2['last_date']);
-            $update2 = $hasRow ? array_diff_value($arr2, $base) : NULL;
+            // 与 session_data 实际现行做 diff（而非与 session 主行比较），避免无变更也每请求全量重写
+            $update2 = (is_array($curRow2) && 1 == $baseBigdata) ? array_diff_value($arr2, $curRow2) : NULL;
             self::putData($sid, $data, $time, $update2);
         }
         return TRUE;
@@ -320,13 +364,81 @@ class SessionService
             if ($bar === false) break;
             $key = substr($str, $offset, $bar - $offset);
             if ($key === '') break;
-            $rest = substr($str, $bar + 1);
-            $val = @unserialize($rest, array('allowed_classes' => false));
-            if ($val === false && 0 !== strncmp($rest, 'b:0;', 4)) break; // 损坏数据停止解析，保留已解析部分（b:0; 为合法 false 值）
+            $valStart = $bar + 1;
+            $valEnd = self::scanSerializedEnd($str, $valStart, $len);
+            if ($valEnd === null || $valEnd <= $valStart) break;
+            $chunk = substr($str, $valStart, $valEnd - $valStart);
+            $val = @unserialize($chunk, array('allowed_classes' => false));
+            if ($val === false && $chunk !== 'b:0;') break;
             $out[$key] = $val;
-            $offset = $bar + 1 + strlen(@serialize($val));
+            $offset = $valEnd;
         }
         return $out;
+    }
+
+    /** 精确扫描一条 PHP serialize 值在原文中的字节结束偏移（避免重序列化长度漂移导致后续键截断） */
+    private static function scanSerializedEnd(string $s, int $pos, int $len, int $depth = 0): ?int
+    {
+        if ($pos >= $len || $depth > 64) return null;
+        $t = $s[$pos];
+        if ($t === 'N') {
+            return ($pos + 1 < $len && $s[$pos + 1] === ';') ? $pos + 2 : null;
+        }
+        if ($pos + 1 >= $len || $s[$pos + 1] !== ':') return null;
+        if ($t === 'b' || $t === 'i' || $t === 'd' || $t === 'r' || $t === 'R') {
+            $semi = strpos($s, ';', $pos + 2);
+            return ($semi !== false) ? $semi + 1 : null;
+        }
+        if ($t === 's') {
+            $c2 = strpos($s, ':', $pos + 2);
+            if ($c2 === false) return null;
+            $slen = substr($s, $pos + 2, $c2 - ($pos + 2));
+            if (!ctype_digit($slen)) return null;
+            $end = $c2 + 2 + (int)$slen + 2; // :"<bytes>";
+            if ($c2 + 1 >= $len || $s[$c2 + 1] !== '"' || $end > $len || substr($s, $end - 2, 2) !== '";') return null;
+            return $end;
+        }
+        if ($t === 'a') {
+            $c2 = strpos($s, ':', $pos + 2);
+            if ($c2 === false) return null;
+            $cntStr = substr($s, $pos + 2, $c2 - ($pos + 2));
+            if (!ctype_digit($cntStr) || $c2 + 1 >= $len || $s[$c2 + 1] !== '{') return null;
+            $cur = $c2 + 2;
+            $cnt = (int)$cntStr;
+            for ($i = 0; $i < $cnt; $i++) {
+                $cur = self::scanSerializedEnd($s, $cur, $len, $depth + 1);
+                if ($cur === null) return null;
+                $cur = self::scanSerializedEnd($s, $cur, $len, $depth + 1);
+                if ($cur === null) return null;
+            }
+            return ($cur < $len && $s[$cur] === '}') ? $cur + 1 : null;
+        }
+        if ($t === 'O' || $t === 'C') {
+            $c2 = strpos($s, ':', $pos + 2);
+            if ($c2 === false) return null;
+            $clen = substr($s, $pos + 2, $c2 - ($pos + 2));
+            if (!ctype_digit($clen) || $c2 + 1 >= $len || $s[$c2 + 1] !== '"') return null;
+            $afterCls = $c2 + 2 + (int)$clen + 2; // :"<cls>":
+            if ($afterCls > $len || substr($s, $afterCls - 2, 2) !== '":') return null;
+            $c3 = strpos($s, ':', $afterCls);
+            if ($c3 === false) return null;
+            $nStr = substr($s, $afterCls, $c3 - $afterCls);
+            if (!ctype_digit($nStr) || $c3 + 1 >= $len || $s[$c3 + 1] !== '{') return null;
+            if ($t === 'C') {
+                $end = $c3 + 2 + (int)$nStr + 1;
+                return ($end <= $len && $s[$end - 1] === '}') ? $end : null;
+            }
+            $cur = $c3 + 2;
+            $cnt = (int)$nStr;
+            for ($i = 0; $i < $cnt; $i++) {
+                $cur = self::scanSerializedEnd($s, $cur, $len, $depth + 1);
+                if ($cur === null) return null;
+                $cur = self::scanSerializedEnd($s, $cur, $len, $depth + 1);
+                if ($cur === null) return null;
+            }
+            return ($cur < $len && $s[$cur] === '}') ? $cur + 1 : null;
+        }
+        return null;
     }
 
     /**
@@ -348,7 +460,7 @@ class SessionService
      * @param string $sid 会话 ID
      * @return bool 恒 TRUE（不看底层 rowCount，删除失败不回吐）
      */
-    public static function destroy($sid)
+    public static function destroy($sid): bool
     {
         \App\Repository\RepositoryFactory::table('session', 'sid')->delete(array('sid' => $sid));
         \App\Repository\RepositoryFactory::table('session_data', 'sid')->delete(array('sid' => $sid));
@@ -373,7 +485,7 @@ class SessionService
      * 只发一次靠调用方约定不可靠，故在本方法内做幂等。
      * @return bool 是否成功重发
      */
-    public static function slideCookie()
+    public static function slideCookie(): bool
     {
         static $slid = FALSE;
         if ($slid) return FALSE;
@@ -404,11 +516,13 @@ class SessionService
      */
     public static $loadedFrom = NULL;
 
+    /** 本次请求 read() 命中时的原始 sid（供 write() 识别并发销毁后禁止复活同一 sid） */
+    public static $loadedSid = NULL;
+
     /** 本次请求 read() 读出的会话键清单，供 write() 合并时识别本请求显式 unset 的键 */
     public static $initialKeys = array();
 
-    /** 服务端确实没读到这份会话（新会话 / 被回收 / 写入失败） */
-    /**
+/**
      * 会话主行文本列的列宽（字符数）。默认按 install.sql 迁移后的宽度；
      * 探测到真实列宽后以真实值为准——见 columnLimits()。
      */
@@ -421,7 +535,7 @@ class SessionService
     public static $limitsFile = NULL;
 
     /** 带前缀的会话主表名（列宽探测用） */
-    public static function tableName()
+    public static function tableName(): string
     {
         $db = isset($_SERVER['db']) ? $_SERVER['db'] : (function_exists('_SERVER') ? _SERVER('db') : NULL);
         $pre = (is_object($db) && isset($db->tablepre)) ? (string)$db->tablepre : '';
@@ -429,9 +543,9 @@ class SessionService
     }
 
     /** 列宽文件缓存位置（JSON 格式，不受 OPcache 滞后与 PHP 文件执行面影响） */
-    public static function limitsFile()
+    public static function limitsFile(): string
     {
-        if (NULL !== self::$limitsFile) return self::$limitsFile;
+        if (NULL !== self::$limitsFile) return (string)self::$limitsFile;
         $conf = function_exists('_SERVER') ? _SERVER('conf') : (isset($GLOBALS['conf']) ? $GLOBALS['conf'] : array());
         $dir = !empty($conf['cache_path']) ? $conf['cache_path'] : (defined('APP_PATH') ? APP_PATH . 'runtime/cache/' : './runtime/cache/');
         return rtrim($dir, '/') . '/.sess_col_limits.json';
@@ -441,7 +555,7 @@ class SessionService
      * 从 DESCRIBE 的 Type 原文取字符列宽度：'varchar(255)' => 255；非字符列/未知 => 0
      * @return int
      */
-    public static function parseColumnLen($type)
+    public static function parseColumnLen($type): int
     {
         if (!is_string($type)) return 0;
         if (!preg_match('#^(?:char|varchar)[(]([0-9]+)[)]$#i', trim($type), $m)) return 0;
@@ -454,7 +568,7 @@ class SessionService
      * 探测不可用时退回 $softLimits（等于不做强截断，与已迁移 schema 的行为一致）。
      * @return array
      */
-    public static function columnLimits($force = FALSE)
+    public static function columnLimits($force = FALSE): array
     {
         if (!$force && is_array(self::$probedLimits) && self::$probedLimits) return self::$probedLimits;
         $file = self::limitsFile();
@@ -497,7 +611,7 @@ class SessionService
      * 4 字节 emoji 会触发 1366 Incorrect string value）+ 丢弃非法 UTF-8 序列。
      * url / useragent 都是对端可控数据，必须假定它什么都可能是。
      */
-    public static function sanitizeText($s)
+    public static function sanitizeText($s): string
     {
         $s = (string)$s;
         if ('' === $s) return $s;
@@ -519,11 +633,13 @@ class SessionService
      * @param array|null $limits 指定列宽（默认取 columnLimits()）
      * @return array
      */
-    public static function fitColumns(array $row, $limits = NULL)
+    public static function fitColumns(array $row, $limits = NULL): array
     {
         $limits = (is_array($limits) && $limits) ? $limits : self::columnLimits();
         foreach ($limits as $col => $len) {
             $len = (int)$len;
+            // 列均为 NOT NULL：不带 User-Agent 的请求取到 NULL，原样写库会报 1048
+            if (array_key_exists($col, $row) && NULL === $row[$col]) $row[$col] = '';
             if ($len < 1 || !isset($row[$col]) || !is_string($row[$col]) || '' === $row[$col]) continue;
             if (strlen($row[$col]) <= $len && !preg_match('#[^\x00-\x7F]#', $row[$col])) continue; // 纯 ASCII 且不超长：免处理
             $s = self::sanitizeText($row[$col]);
@@ -542,7 +658,7 @@ class SessionService
      * 在 SQLite 测试环境下「值没变化」也返回 0。三种「0」语义完全不同，只有回读才是事实。
      * 只比对本次要写的列，且不做类型强转（decimal 的 ip 回读是字符串）。
      */
-    public static function confirmed($repo, $sid, array $want)
+    public static function confirmed($repo, $sid, array $want): bool
     {
         try {
             $stored = $repo->read($sid, 'sid');
@@ -564,7 +680,7 @@ class SessionService
      * （主行的 bigdata 标志才是入口），于是会话看起来「存在」却每次都是空的——
      * 本次事故的现场形态（25 条孤儿 data 行）。所以这条路径也要能留痕。
      */
-    public static function putData($sid, $data, $time, $diff = NULL)
+    public static function putData($sid, $data, $time, $diff = NULL): bool
     {
         $repo = \App\Repository\RepositoryFactory::table('session_data', 'sid');
         $full = array('sid' => $sid, 'data' => $data, 'last_date' => $time);
@@ -599,7 +715,7 @@ class SessionService
      * @param array|null $diff 增量列（NULL = 整行 REPLACE）
      * @return bool 是否已落库（含「与库中行一致、无需写」）
      */
-    public static function putRow($sid, array $row, $diff = NULL)
+    public static function putRow($sid, array $row, $diff = NULL): bool
     {
         $sid = (string)$sid;
         if ('' === $sid) return FALSE;
@@ -624,11 +740,11 @@ class SessionService
     }
 
     /** 会话主行写入失败留痕（通道名含 error => LoggerService 恒写，与第十四轮审计通道同口径） */
-    public static function logWriteFailure($sid, $limits, $recovered)
+    public static function logWriteFailure($sid, $limits, $recovered): void
     {
-        if (!function_exists('xn_log')) return FALSE;
+        if (!function_exists('xn_log')) return;
         $fix = "ALTER TABLE " . self::tableName() . " MODIFY url varchar(255) NOT NULL DEFAULT '', MODIFY useragent varchar(255) NOT NULL DEFAULT '';"; // 可直接执行
-        return xn_log('session_row_write_failed sid=' . $sid
+        xn_log('session_row_write_failed sid=' . $sid
             . ' limits=' . json_encode($limits)
             . ' probed=' . json_encode(self::$probedLimits)
             . ' retry=' . ($recovered ? 'ok' : 'fail')
@@ -648,10 +764,11 @@ class SessionService
      * url_rewrite_on>1 时先 chdir(APP_PATH)——register_shutdown_function 回调里工作目录会丢失，write() 依赖相对路径资源。
      * @return string session_id()（失败链路上也可能为空串——调用方按 falsy 兜底）
      */
-    public static function start()
+    public static function start(): string
     {
         $conf = _SERVER('conf');         global $sid, $g_session;
-        $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty(_SERVER('HTTPS')) && strtolower((string)_SERVER('HTTPS')) !== 'off' && (string)_SERVER('HTTPS') !== '0');
+        $https = http_is_https($conf, FALSE);
+        ini_set('session.serialize_handler', 'php');
         ini_set('session.name', $conf['cookie_pre'] . 'sid');
         ini_set('session.use_cookies', TRUE);
         ini_set('session.use_only_cookies', TRUE);
@@ -687,14 +804,14 @@ class SessionService
         // 带失败回退的 session_start：自定义处理器失败时降级为默认文件处理器
         if (@session_start()) {
             self::stripL0LimiterHeaders();
-            $sid = session_id();
+            $sid = (string)session_id();
             return $sid;
         }
         // 降级：移除自定义处理器，使用文件处理器重试
         session_set_save_handler(new \SessionHandler(), true);
         @session_start();
         self::stripL0LimiterHeaders();
-        $sid = session_id();
+        $sid = (string)session_id();
         return $sid;
     }
 
@@ -706,7 +823,7 @@ class SessionService
      * 请求走 @nncms_php 无标记、头保持原样）时剥除之——被剥三件套的响应本就只服务可缓存流量，无副作用。
      * （QPS 轮，配合 extension/www.example.com/perf.conf）
      */
-    public static function stripL0LimiterHeaders()
+    public static function stripL0LimiterHeaders(): void
     {
         if (empty($_SERVER['NNCMS_L0'])) {
             return;
@@ -741,12 +858,7 @@ class SessionService
         return count($sidarr);
     }
 
-    /**
-     * 用后即焚超大会话附件：当前会话（global $sid）主行 bigdata=1 时复位标志（bigdata=0 + 刷 last_date）并删 session_data 行。
-     * 主行不存在或本就非 bigdata 行时不动。
-     * @return bool 恒 TRUE
-     */
-    /**
+/**
      * 获取 Redis 配置（从多层缓存配置中提取 redis 层）
      */
     public static function redisConfig(): array
@@ -859,7 +971,7 @@ class SessionService
      * 扫描 Redis 中全部 session（sess_* 键 -> unserialize 数组，含匿名 uid=0）
      * 三个在线统计入口共用该骨架（SCAN + mget + 反序列化）
      */
-    private static function scanRedisSessions()
+    private static function scanRedisSessions(): array
     {
         $sessions = array();
         $redis = self::redis();
@@ -890,7 +1002,7 @@ class SessionService
      *   会**双计**同一访客，这不是主备切换、不存在"Redis 挂了才查 MySQL"的语义。
      * @return int 在线数；实现带 max(1, ·) 下限 ⇒ 零访客也返回 1，勿当"是否有人在线"的布尔判据。
      */
-    public static function onlineCount()
+    public static function onlineCount(): int
     {
         $total = count(self::scanRedisSessions());
         // 双存储模式下，MySQL 还有登录 session
@@ -898,17 +1010,7 @@ class SessionService
         return max(1, $total);
     }
 
-    /**
-     * 在线用户详细列表（含用户名、分组、IP、最后活跃时间）
-     * ⚠ 名实更正：原注释写「优先 Redis SCAN + mget / 降级 MySQL session_find」，实现不是主备降级，
-     *   而是**两路合并 + 按 uid 去重**：先收 Redis 侧 sess_* 里有 uid 的会话（匿名跳过，Redis 先到先占位），
-     *   再用 MySQL 中 uid>0 的会话行补齐未出现过的人（登录态在双存储模式下的权威存储是 MySQL）。
-     *   ⇒ Redis 不可用（无 redis 扩展/连不上）时 scanRedisSessions() 返回空集，列表仍由 MySQL 撑起，
-     *     这才是原「降级」二字想表达但说错了的行为；两侧都有同一 uid 时以 Redis 记录为准。
-     *   注：实现里内联注释的步骤编号是 1→3（2 号步骤已不在代码中），按代码顺序读，勿按编号找代码。
-     * @return array 顺序列表，每行 uid/username/gid/ip_fmt/last_date_fmt/url/useragent；上限受 MySQL 侧 1000 行约束
-     */
-    /**
+/**
      * 在线用户 UID 集合（用于判断用户是否在线）
      * ⚠ 名实更正：原注释写「优先 Redis / 降级 MySQL」，实现是**两路合并 + 按 uid 去重**——
      *   先取 Redis sess_* 中带 uid 的会话，再用 MySQL 里 uid>0 的行补齐未见过的 uid。
@@ -917,13 +1019,13 @@ class SessionService
      * @return array 以 uid 为键的集合，值统一为 ['uid'=>uid]（Redis 路手拼、MySQL 路靠显式列 array('uid')
      *               取同一列，两路形态一致）；调用方只应把它当"是否在线"的键集合用。
      */
-    public static function onlineUserListCache()
+    public static function onlineUserListCache(): array
     {
         static $cache = array();
         $key = 'online_user_list';
         if (isset($cache[$key])) return $cache[$key];
         $cache[$key] = cache_get($key);
-        if (NULL === $cache[$key]) {
+        if (!is_array($cache[$key])) {
             $ulist = [];
             $seen_uid = [];
 
@@ -977,7 +1079,7 @@ class SessionService
                 $n++;
             }
         } catch (\Throwable $e) {}
-        $redis = function_exists('_sess_redis') ? _sess_redis() : null;
+        $redis = self::redis();
         if ($redis) {
             try {
                 $it = null;

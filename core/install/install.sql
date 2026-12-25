@@ -5,7 +5,7 @@
 # 会话表列宽与字符集同样以线上为准：session.data=varchar(1024)、session_data.data=mediumtext、utf8mb4
 # 唯一性约束（本文件独有的那张）：tag_id 有 UNIQUE(tagid,vid)，用于阻止重复标签绑定（审计缺陷 #4）。
 #   ⚠ **已装过的库不能靠本文件补索引**（这里全是 DROP TABLE + CREATE，重跑等于清库）——
-#   存量库的去重 + 加索引走一次性迁移工具 `.skills/deploy/tag_id-dedupe-migrate.php`（默认只读体检）。
+#   存量库的去重与加索引请使用独立维护脚本或增量升级流程处理。
 # 管理员占位行（niuniucms_user uid=1）：password 为**不可用占位散列**（对应一串 64 位随机明文，
 # 生成后即丢弃），salt 置空。安装器随后用向导表单填写的密码 db_update 覆盖本行
 # （core/install/index.php 安装流程的「管理员密码」段，密码散列覆盖成功后才会继续），覆盖失败即中止安装。故即便有人**手工导入本 SQL、不走安装器**，
@@ -15,7 +15,7 @@ DROP TABLE IF EXISTS `niuniucms_user`;
 CREATE TABLE `niuniucms_user` (
   `uid` int(11) unsigned NOT NULL AUTO_INCREMENT COMMENT '用户编号',
   `gid` smallint(6) unsigned NOT NULL DEFAULT '0' COMMENT '用户组编号',
-  `email` char(40) NOT NULL DEFAULT '' COMMENT '邮箱',
+  `email` varchar(100) NOT NULL DEFAULT '' COMMENT '邮箱',
   `username` char(32) NOT NULL DEFAULT '' COMMENT '用户名',
   `password` varchar(255) NOT NULL DEFAULT '' COMMENT '密码',
   `salt` varchar(32) NOT NULL DEFAULT '' COMMENT '密码盐',
@@ -23,7 +23,7 @@ CREATE TABLE `niuniucms_user` (
   `login_date` int(11) unsigned NOT NULL DEFAULT '0' COMMENT '最后登录时间',
   `login_ip` decimal(39,0) NOT NULL DEFAULT '0' COMMENT '最后登录IP',
   `logins` int(11) unsigned NOT NULL DEFAULT '0' COMMENT '登录次数',
-  `create_ip` int(11) unsigned NOT NULL DEFAULT '0' COMMENT '注册IP',
+  `create_ip` decimal(39,0) unsigned NOT NULL DEFAULT '0' COMMENT '注册IP',
   `likes` int(10) unsigned NOT NULL DEFAULT '0' COMMENT '点赞数',
   `get_likes` int(10) unsigned NOT NULL DEFAULT '0' COMMENT '获赞数',
   `favorites` int(10) unsigned NOT NULL DEFAULT '0' COMMENT '收藏数',
@@ -81,7 +81,11 @@ CREATE TABLE `niuniucms_kv` (
   `expiry` int(11) unsigned NOT NULL default '0',
   PRIMARY KEY(`k`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
-INSERT INTO `niuniucms_kv` (`k`, `v`, `expiry`) VALUES ('setting', '{"conf":{"name":"niuniucms","installed":0,"setting":{"website_mode":2,"tpl_mode":0,"map":"map","verify_video":0,"verify_post":0,"verify_special":0,"thumbnail_on":1,"save_image_on":1},"picture_size":{"width":400,"height":280},"theme":"default","shield":[],"index_stickys":0}}', 0);
+INSERT INTO `niuniucms_kv` (`k`, `v`, `expiry`) VALUES
+('setting', '{"conf":{"name":"niuniucms","installed":0,"setting":{"website_mode":2,"tpl_mode":0,"map":"map","verify_video":0,"verify_post":0,"verify_special":0,"thumbnail_on":1,"save_image_on":1},"picture_size":{"width":400,"height":280},"theme":"default","shield":[],"index_stickys":0}}', 0),
+('article_tag_schema_v1', '{"cursor":0,"checked":0,"done":true}', 0),
+('content_schema_v1', '1', 0),
+('content_publish_v1', '1', 0);
 # 分类
 DROP TABLE IF EXISTS `niuniucms_cate`;
 CREATE TABLE `niuniucms_cate` (
@@ -109,7 +113,7 @@ CREATE TABLE `niuniucms_cate` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='分类表'; 
 DROP TABLE IF EXISTS `niuniucms_session`;
 CREATE TABLE `niuniucms_session` (
-  `sid` char(32) NOT NULL default '0',  
+  `sid` varchar(128) NOT NULL default '0',  
   `uid` int(11) unsigned NOT NULL default '0', 
   `tid` int(11) unsigned NOT NULL default '0', 
   `cid` int(11) unsigned NOT NULL default '0', 
@@ -127,7 +131,7 @@ CREATE TABLE `niuniucms_session` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 DROP TABLE IF EXISTS `niuniucms_session_data`;
 CREATE TABLE `niuniucms_session_data` (
-  `sid` char(32) NOT NULL default '0',
+  `sid` varchar(128) NOT NULL default '0',
   `last_date` int(11) unsigned NOT NULL default '0',
   `data` mediumtext NOT NULL,
   PRIMARY KEY (`sid`)
@@ -184,10 +188,10 @@ CREATE TABLE `niuniucms_vod` (
   KEY `idx_filter` (`area`,`lang`,`year`,`cid`),
   KEY `idx_cid_vid` (`cid`,`vid`),
   KEY `idx_cid_lang_vid` (`cid`,`lang`,`vid`),
-  -- 修复（默认 MyISAM 安装报 1071）：utf8mb4 下 varchar(255) 全列索引 = 1020 B，
-  -- 既超 MyISAM 的 1000 B 硬限，也超 MySQL 5.6 默认行格式 InnoDB 的 767 B 限。
-  -- 改前缀 191 字符（191×4 = 764 B ≤ 767）——采集去重 `WHERE name = ?` 仍走该索引。
-  KEY `idx_name` (`name`(191))
+  -- 完整索引：utf8mb4 下 varchar(255) = 1020 B，在 InnoDB（DYNAMIC 行格式）3072 B 上限内；
+  -- 前缀索引用不上重复影片页的 GROUP BY name。MyISAM 上限 1000 B，安装器选 MyISAM 时
+  -- install_sql_file() 会把这一行换回前缀 name(191)（191×4 = 764 B）。
+  KEY `idx_name` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='视频表';
 DROP TABLE IF EXISTS `niuniucms_vod_sticky`;
 CREATE TABLE `niuniucms_vod_sticky` (
@@ -242,7 +246,7 @@ CREATE TABLE `niuniucms_tag` (
   `seo_key` varchar(255) NOT NULL DEFAULT '' COMMENT 'SEO关键词',
   `seo_des` varchar(255) NOT NULL DEFAULT '' COMMENT 'SEO描述',
   PRIMARY KEY (`tagid`),
-  KEY `name` (`name`),
+  UNIQUE KEY `uk_name` (`name`),
   KEY `en` (`en`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='标签表';
 DROP TABLE IF EXISTS `niuniucms_tag_id`;
@@ -262,8 +266,7 @@ DROP TABLE IF EXISTS `niuniucms_tag_id`;
 #                               $ignore 形参），使残余撞键（并发保存同一内容）只跳过那一行，
 #                               而不是让普通多值 INSERT 整条 1062 失败、把同批其它标签一起丢掉
 #                               —— 错误会被 prepare_execute 吞成 rowCount=0，调用方看不到异常。
-#                            ⚠ 存量库有历史重复，必须先跑
-#                            .skills/deploy/tag_id-dedupe-migrate.php（去重后再 ALTER）才能加此索引。
+#                            ⚠ 存量库若有历史重复数据，需先按 (tagid, vid) 去重后再补充此唯一索引。
 CREATE TABLE `niuniucms_tag_id` (
 `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 `tagid` int(11) unsigned NOT NULL DEFAULT '0',
@@ -395,6 +398,7 @@ DROP TABLE IF EXISTS `niuniucms_danmu`;
 CREATE TABLE `niuniucms_danmu` (
   `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '弹幕ID',
   `vid` int(10) UNSIGNED NOT NULL DEFAULT '0' COMMENT '视频ID',
+  `ep` int(10) UNSIGNED NOT NULL DEFAULT '0' COMMENT '集号(0=升级前的旧弹幕,归第1集)',
   `uid` int(10) UNSIGNED NOT NULL DEFAULT '0' COMMENT '用户ID',
   `username` varchar(30) NOT NULL DEFAULT '' COMMENT '用户名',
   `text` varchar(255) NOT NULL DEFAULT '' COMMENT '弹幕内容',
@@ -476,7 +480,7 @@ CREATE TABLE `niuniucms_recycle` (
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `type` varchar(16) NOT NULL DEFAULT '',
   `target_id` int(10) unsigned NOT NULL DEFAULT '0',
-  `data` longtext,   # 整行快照 JSON：含 vod.content(longtext)/play_url(审计口径实测最大 171KB) ⇒ text(64KB) 会 1406 截断失败，删除链因此硬失败（复核修正；存量库见 .skills/deploy/schema-migrate-cate-recycle.sql）
+  `data` longtext,   # 整行快照 JSON：含 vod.content(longtext)/play_url，需使用 longtext 避免 64KB 截断失败
   `uid` int(10) unsigned NOT NULL DEFAULT '0',
   `create_date` int(10) unsigned NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),

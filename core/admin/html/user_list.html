@@ -95,7 +95,7 @@ $('#userlist').on('click', '.delete-user', function() {
                 if (window.showToast) window.showToast('用户已删除', 'success');
                 $tr.fadeOut(160, function(){
                     $tr.remove();
-                    if ($('#userlist tbody tr').length === 0) window.location.reload();
+                    if ($('#userlist tr').length === 0) window.location.reload();
                 });
             } else {
                 $.alert(message);

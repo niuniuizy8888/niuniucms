@@ -41,11 +41,40 @@ class ContentVisibilityService
         return array_values(array_intersect($allowed, $requested));
     }
 
+    /**
+     * 前台放行的影片状态。内容升级（ContentSchema）完成前多放行 1：1.0.4 采集照抄源站 vod_status
+     * （1=已发布），与本站「待审核」同值，此时拦截会让老站的采集片全部消失。
+     */
+    public static function videoStatuses(): array
+    {
+        return \App\Service\System\ContentSchema::ready() ? array(0) : array(0, 1);
+    }
+
+    public static function videoVisible(array $row): bool
+    {
+        // 已发布的影片、没有状态列的行（文章）不需要查升级标记
+        if (0 === intval($row['status'] ?? 0)) return true;
+        return in_array(intval($row['status'] ?? 0), self::videoStatuses(), true);
+    }
+
+    /** 拼进 SQL 的同一条件；$column 只传写死的列名。 */
+    public static function videoStatusSql(string $column): string
+    {
+        return $column . ' IN (' . implode(',', self::videoStatuses()) . ')';
+    }
+
     public static function filter(array $rows): array
     {
         global $gid;
+        $isAdmin = defined('IN_ADMIN') && IN_ADMIN;
         foreach ($rows as $key => $row) {
-            if (!CateService::accessUser((int)($row['cid'] ?? 0), (int)$gid, 'allowread')) unset($rows[$key]);
+            if (!CateService::accessUser((int)($row['cid'] ?? 0), (int)$gid, 'allowread')) {
+                unset($rows[$key]);
+                continue;
+            }
+            if (!$isAdmin && is_array($row) && !self::videoVisible($row)) {
+                unset($rows[$key]);
+            }
         }
         return $rows;
     }

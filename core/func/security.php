@@ -67,6 +67,22 @@ function login_rate_check(string $key, int $max_attempts = 5, int $window = 300)
 }
 
 /**
+ * 登录失败计数键：按「账号名」与按「用户编号」必须用互不相同的固定前缀，
+ * 否则有人把 uid_1 当用户名反复试错，就能占满 1 号用户的计数把其锁在门外。
+ * @param string $scope 通道前缀：''=前台，'admin_'=后台
+ */
+function login_account_key(string $scope, string $account): string
+{
+    return $scope . 'acctname_' . $account;
+}
+
+/** 见 login_account_key()。 */
+function login_uid_key(string $scope, int $uid): string
+{
+    return $scope . 'acctuid_' . $uid;
+}
+
+/**
  * 同 IP 登录限流参数：读 throttle.php 的 login_max/login_window（后台「限速设置」保存）。
  * 未保存过时返回调用方给的默认值（前台 5/300、后台 10/300 历史口径不变）。
  * @param int $def_max 未配置时的次数
@@ -88,7 +104,7 @@ function login_rate_limits(int $def_max, int $def_window): array
 
 /**
  * 富文本白名单过滤（红线 §二.4 入库层，所有可存 HTML 的字段必须过此闸）：
- * 标签/属性/CSS 三重白名单（HTML_White 内联库，署名见 .skills/开发规范.md 末节「第三方代码与署名」）——协议判定走 PCRE，
+ * 标签/属性/CSS 三重白名单（HTML_White 内联库）——协议判定走 PCRE，
  * href 仅 http(s)/ed2k 系，src 仅 http(s) 或 data:image/{jpg,gif,jpeg,png};base64（svg 不在内）。
  * ⚠ conf['img_base64']==1 的覆盖分支与默认 img_url 正则逐字节相同，实测是 no-op（base64 图
  * 恒放行，与键值无关）——此处仅如实记录，勿据此键推断行为；且本函数读**物理 config.php**
@@ -99,11 +115,10 @@ function login_rate_limits(int $def_max, int $def_window): array
  */
 function xn_html_safe($doc, $arg = array())
 {
-    $conf = include nncms_runtime_path('config.php');
     empty($arg['table_max_width']) and $arg['table_max_width'] = 746; // 这个宽度为 回帖宽度
     $pattern = array(
-        'img_url' => '#^(?:https?://[^\'"\\\\<>:\s]+(?::\d+)?(?:/[^\'"\\\\<>\s]*)?|/[^\'"\\\\<>\s]*|data:image/(?:jpg|jpeg|gif|png|webp);base64,[A-Za-z0-9+/=]+)$#i',
-        'url' => '#^(?:https?://[^\'"\\\\<>:\s]+(?::\d+)?(?:/[^\'"\\\\<>\s]*)?|/[^\'"\\\\<>\s]*|\#[^\'"\\\\<>\s]*)$#i',
+        'img_url' => '#^(?:https?://[^\'"\\\\<>:\s]+(?::\d+)?(?:/[^\'"\\\\<>\s]*)?|/(?![/\\\\])[^\'"\\\\<>\s]*|data:image/(?:jpg|jpeg|gif|png|webp);base64,[A-Za-z0-9+/=]+)$#i',
+        'url' => '#^(?:https?://[^\'"\\\\<>:\s]+(?::\d+)?(?:/[^\'"\\\\<>\s]*)?|/(?![/\\\\])[^\'"\\\\<>\s]*|\#[^\'"\\\\<>\s]*)$#i',
         'mailto' => '#^mailto:[\w%.\-]+@[\w.\-]+\.[a-z]{2,24}$#i',
         'ftp_url' => '#^ftp://[^\'"\\\\<>\s]+$#i',
         'ed2k_url' => '#^(?:ed2k|thunder|qvod|magnet)://[^\s\'"\\\\<>]+$#i',
@@ -112,9 +127,6 @@ function xn_html_safe($doc, $arg = array())
         'css' => '#^[\(,\)\#;\w\-\.\s\x7f-\xff]+$#is',
         'word' => '#^[\w\-\x7f-\xff]+$#is',
     );
-    if (1 == array_value($conf, 'img_base64')) {
-        $pattern['img_url'] = '#^(?:https?://[^\'"\\\\<>:\s]+(?::\d+)?(?:/[^\'"\\\\<>\s]*)?|/[^\'"\\\\<>\s]*|data:image/(?:jpg|jpeg|gif|png|webp);base64,[A-Za-z0-9+/=]+)$#i';
-    }
     $white_tag = array(
         'a',
         'b',
@@ -200,9 +212,9 @@ function xn_html_safe($doc, $arg = array())
         'max-height' => array('range', 80000, array(1, 80000)),
         'line-height' => array('range', '14px', array(1, 50)),
         'color' => array('pcre', '#000000', array($pattern['color'])),
-        'background' => array('pcre', 'none', array($pattern['color'], '#^url\(https?://[^\'"\\\\<>\s\)]+\)[\w\s\-]*$#i')),
+        'background' => array('pcre', 'none', array($pattern['color'])),
         'background-color' => array('pcre', 'none', array($pattern['color'])),
-        'background-image' => array('pcre', 'none', array($pattern['img_url'])),
+        'background-image' => array('list', 'none', array('none')),
         'background-position' => array('pcre', 'none', array($pattern['safe'])),
         'border' => array('pcre', 'none', array($pattern['css'])),
         'border-left' => array('pcre', 'none', array($pattern['css'])),
@@ -244,23 +256,6 @@ function xn_html_safe($doc, $arg = array())
  */
 !defined('XN_BULL_TOKEN_REUSE') and define('XN_BULL_TOKEN_REUSE', 1800);
 
-/**
- * 取会话内仍可用的活跃 token（修复「退出登录恒报非法操作」的根因）
- *
- * 旧行为：每次整页渲染都调用 xn_encrypt（随机 IV）派生一个全新 token 并登记进
- * 场景指纹列表，而列表上限只有 6 条（bull_session_token_push）。后台只要再打开
- * 第 7 个页面，先前页面上那条「退出登录」链接里的 token 就被挤出列表 → 点击时
- * bull_session_token_has 判假 → 操作警告/非法操作。挂一条采集自动翻页链
- * （?0=api&1=api&p=N，每 3 秒整页渲染一次）时，20 秒即可把别的标签页清空，
- * 现场日志实证：用户 12:54 打开的页面，12:59 点退出时该 token 早已不在列表内。
- *
- * 现在同一会话（同 uid/同 IP/同 UA/同密码哈希盐）在复用窗口内固定复用同一个
- * token：渲染时该 token 的 md5 会被重新推到列表首位，因此旧链接/多标签页/
- * 长链采集期间都不会再被挤出，同时保留「每次写操作后轮换」的一次性语义。
- * 加密格式、校验链（解密 + ip + uid + UA + 时效）与后台 token 协议均未改动。
- *
- * @return string|false
- */
 /**
  * 高敏感单次场景清单：与普通场景令牌彻底隔离（独立密钥派生 + 独立会话槽 + 校验成功后立即消费防重放），
  * 防止 URL 或普通页面泄漏的 safe_token 被跨场景用于登出、改密、清库或密钥轮换。
@@ -499,7 +494,8 @@ function admin_bull_token_guard($uid, $scene = '', $token = '', $read_only = FAL
 function user_bull_token_guard($uid, $scene = '', $token = '')
 {
     if (NULL === $token || '' === $token) $token = param('safe_token');
-    if (FALSE !== bull_token_verify($uid, $token, $scene)) return;
+    $nextToken = bull_token_verify($uid, $token, $scene);
+    if (FALSE !== $nextToken) return $nextToken;
     $kind = bull_token_failure_kind($scene, $token, $uid);
     if ('session_expired' === $kind) {
         message(-1, '登录会话已失效（浏览器会话 Cookie 未保存或已过期）：刷新页面后重试，若仍失败请重新登录');
@@ -560,7 +556,7 @@ function bull_token_set($uid = 0, $safe_key = '')
         $pwd = md5($user['password']);
     } else {
         $useragent = _SERVER('HTTP_USER_AGENT');
-        $pwd = md5($useragent);
+        $pwd = md5((string)$useragent);
     }
     $salt = bull_token_scene_salt($pwd, $safe_key);
     $reuse = bull_token_reuse_get($uid, $pwd, $safe_key);
@@ -618,7 +614,7 @@ function bull_token_gen($uid, $salt = '')
 {
     $token_key = md5(xn_key() . $salt);
     $useragent = _SERVER('HTTP_USER_AGENT');
-    $ua_md5 = md5($useragent);
+    $ua_md5 = md5((string)$useragent);
     $ip = ip();
     $time = time();
     $token = xn_encrypt("$ip	$uid	$time	$ua_md5", $token_key);
@@ -691,6 +687,10 @@ function bull_token_decrypt($token, $uid, $salt = '', $safe_key = '', $life = 36
         if (isset($_SESSION['_bull_token_isolated'][$safe_key])) {
             unset($_SESSION['_bull_token_isolated'][$safe_key]);
         }
+    } elseif ($safe_key) {
+        // 同一页面会反复提交同一枚令牌：每次校验通过都把它重新置顶，
+        // 否则每次推入的新令牌会在第 12 次后把它挤出指纹环，误报「来自上一个会话」。
+        bull_session_token_push($safe_key, $token);
     }
     $new_token = bull_token_gen($uid, $sceneSalt);
     if ($safe_key) bull_session_token_push($safe_key, $new_token);
@@ -719,16 +719,19 @@ function bull_token_decrypt($token, $uid, $salt = '', $safe_key = '', $life = 36
  *     入库前保持干净文本，转码在入库时做，因此输出侧无需 htmlspecialchars_decode()；
  *     模板 `{$var}` 是裸 echo（审计 S-1），前台直出前仍要按上下文 xn_h()（红线 §二.4）。
  *  2) stripslashes() 会把合法的反斜杠一并吃掉（`\` → 空），别用在需要保留反斜杠的值上。
- *  3) 正斜杠是全量删除的，所以**绝不能用在 URL、日期、路径**上（会变 form 之类的残串）。
+ *  3) 正斜杠默认全量删除，所以**绝不能用在 URL、日期、路径**上（会变 form 之类的残串）。
+ *     站名、SEO 标题/关键词/描述这类展示文字传 $keepSlash=true 保留；分类名不能保留——
+ *     采集按「去掉斜杠后的名称」匹配本地分类，改口径会让已有绑定失配。
  * @param string $text 原始文本（调用点多为 param()/admin_param_text() 的结果，已带一层转义）
  * @return string 去标签去空白后的单行纯文本；入参为 NULL 时按空串处理（PHP 8 对 trim(null) 只发弃用通知）
  */
-function filter_all_html($text)
+function filter_all_html($text, bool $keepSlash = false)
 {
     $text = trim((string)$text);
     $text = stripslashes($text);
     $text = strip_tags($text);
-    $text = str_replace(array('&nbsp;', '/', "\t", "\r\n", "\r", "\n", '  ', '   ', '    ', '	'), '', $text);
+    $keepSlash or $text = str_replace('/', '', $text);
+    $text = str_replace(array('&nbsp;', "\t", "\r\n", "\r", "\n", '  ', '   ', '    ', '	'), '', $text);
     //$text = htmlspecialchars($text, ENT_QUOTES); // 入库前保留干净，入库时转码 输出时无需htmlspecialchars_decode()
     return $text;
 }
@@ -748,7 +751,7 @@ function filter_all_html($text)
  * （审计 S-1，长期修复未落地），后台 html 里凡拼接用户可控值都必须显式过本函数；
  * 反过来，param() 取回的值**默认已经转义过一次**，再套本函数就是 `&amp;amp;` 双重转义事故（§二.4）。
  * @param mixed $text 待转义值，内部强制 (string) 转换（取证：调用点传表单值、配置数组元素、
- *                    date() 串等标量，见 core/admin/route/api.php 与 plugins/rss、plugins/live 的 setting.php）；
+ *                    date() 串等标量，见 core/admin/route/api.php 与插件 setting.php）；
  *                    传 array/object 会触发 Array to string conversion 并输出残值，调用方自行保证是标量
  * @return string 转义后的安全文本（空值进、空串出）
  */
@@ -768,7 +771,7 @@ function xn_h($text)
  *   `core/admin/html/api_art_list.html`（2 处）、`api_fastapi.html`、`tmpl_cloud.html`。
  *   收口批次 A5 曾以「`--include='*.php'` 全仓零引用」为由删除本函数，**漏扫了 `core/admin/html/*.html`
  *   这类含 PHP 代码的视图**，导致这三个后台页 500；现已恢复，并作为「删除面核验必须覆盖 .html 视图」
- *   的反例记录在案（oldskills/security/CHANGESET-审查修复轮.md §10（与 web 根同级，已归档））。
+ *   的反例记录在案。
  * @param string $url 待输出的 URL（取证：语义要求字符串；传 NULL 在 PHP 8.5 只发弃用通知）
  * @param string $fallback 校验不过时的回退值，默认是空动作的伪协议串
  * @return string 通过校验 = 转义后的 URL；否则 = $fallback 原文
@@ -780,6 +783,34 @@ function xn_url_h($url, $fallback = 'javascript:void(0);')
         return $fallback;
     }
     return htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+}
+
+/**
+ * URL 的协议是否在允许范围内：没写协议的站内/相对地址放行，写了就必须在名单里。
+ * 先去掉控制字符和空格再判断（浏览器解析时会忽略它们，`java\tscript:` 等同 `javascript:`）。
+ * 只看协议，不做转义，也不证明地址可以访问。
+ * @param string $url 待检查的地址
+ * @param array $allowed 允许的协议（小写）
+ */
+function xn_url_scheme_ok($url, array $allowed = array('http', 'https')): bool
+{
+    $probe = (string)$url;
+    for ($i = 0; $i < 3; $i++) {
+        $next = preg_replace_callback('/&#(?:x0*([0-9a-f]{1,6})|0*([0-9]{1,7}));?/i', static function (array $m): string {
+            $cp = $m[1] !== '' ? hexdec($m[1]) : intval($m[2]);
+            return ($cp >= 0 && $cp <= 127) ? chr($cp) : $m[0];
+        }, $probe);
+        $next = html_entity_decode((string)$next, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        if ($next === $probe) break;
+        $probe = $next;
+    }
+    $probe = (string)preg_replace('/[\x00-\x20\x7F]/', '', $probe);
+    if ($probe === '') return true;
+    if (preg_match('/^([a-z][a-z0-9+.\-]*):/i', $probe, $m)) {
+        return in_array(strtolower($m[1]), $allowed, true);
+    }
+    $head = strcspn($probe, '/?#');
+    return !str_contains(substr($probe, 0, $head), ':');
 }
 
 /**
@@ -854,7 +885,7 @@ function api_wire_token($purpose = 'api')
 function api_wire_token_allows($token, $route, $fromHeader = FALSE)
 {
     if (!is_string($token) || $token === '' || !is_string($route)) return FALSE;
-    if ($route === 'images' && !$fromHeader) return FALSE;
+    if (in_array($route, array('images', 'replace'), TRUE) && !$fromHeader) return FALSE;
     $scopes = array(
         'collect' => array('api', 'collect', 'cron'),
         'images' => array('api', 'images'),

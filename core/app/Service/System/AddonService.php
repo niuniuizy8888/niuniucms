@@ -4,7 +4,7 @@ namespace App\Service\System;
 /**
  * 插件域服务（plugins/，W0 由 addons/ 改名，存量自动迁移）：编译期钩子注入 / overwrite 白名单替换 / conf.json 读写 / 生命周期 / 启用前校验 / 运行期引导
  *
- * 插件系统改造（R0-R3；插件契约与开发手册见 .skills/插件开发.md）：
+ * 插件系统服务（编译管线、钩子签名与插件生命周期管理）：
  *  - R0-1 listing() 惰性接线 init()（原根因：init 全库 0 调用 → 后台插件列表恒空）
  *  - R0-2 键归一：真实数据键 enable/installed（AddonManageService 负责 enable→enabled 展示映射）
  *  - R0-3 setting_url 指向真实路由 addon-setting（原 addons-setting 路由不存在=死链）
@@ -38,6 +38,13 @@ class AddonService
     private static $hooksListCache = NULL;
     /** hook 签名聚合表缓存（单一 .addon_hooksigs.json 取代每产物一个空 .hooksig sidecar） */
     private static $hooksSigMap = NULL;
+    private static $hooksSigMapPath = '';
+    /** 编译清单（.addon_manifest.php）与显式代际号（.addon_epoch）的请求级缓存 */
+    private const MANIFEST_VERSION = 1;
+    private static $manifestCache = NULL;
+    private static $manifestCachePath = '';
+    private static $epochCache = NULL;
+    private static $epochCachePath = '';
     /**
      * 最近一次商店插件清单拉取是否失败（FALSE=成功/未拉取）。
      * 供 AddonManageService/插件列表区分「商店未收录」与「商店暂不可达」——旧实现两者不可分辨，
@@ -63,7 +70,7 @@ class AddonService
     );
 
     /**
-     * 编译管线主入口（CLAUDE.md「当前架构·编译管线」）：按「源 mtime + overwrite mtime + hook 签名」判定失效，
+     * 编译管线主入口：按「源 mtime + overwrite mtime + hook/overwrite 签名 + 代际号 + 禁用开关」判定失效，
      * 失效则 编译(hook 内联/overwrite 替换) → 模板 include 展开 → 压缩 → 产物语法闸 后写缓存；
      * 产物坏时沿用旧产物，无旧产物降级为合法空产物（不推进签名、每请求重试）。
      * @param string $srcfile 源文件绝对路径
@@ -71,34 +78,49 @@ class AddonService
      */
     public static function includeFile($srcfile)
     {
-        $conf = _SERVER('conf');
-        $tmpfile = $conf['cache_path'] . substr(str_replace('/', '_', $srcfile), strlen(\APP_PATH));
-        $srcMtime = 0;
-        if (is_file($srcfile)) $srcMtime = filemtime($srcfile);
-        $overwriteFile = self::findOverwrite($srcfile);
-        // disabled_addons 下 compileSourceFile 直读源文件（不走 overwrite），mtime 也不应计入，避免空重建
-        if ($overwriteFile !== $srcfile && is_file($overwriteFile) && empty($conf['disabled_addons'])) {
-            $srcMtime = max($srcMtime, filemtime($overwriteFile));
+        $requested = (string)$srcfile;
+        $srcfile = self::fallbackSource($requested);
+        if ($srcfile !== $requested && $srcfile === self::theme404()) {
+            // 主题的 404 页是主题模板，只能走模板管线（剥 PHP、过内容闸、编译标签）；本管线会把其中的 PHP 当受信源码执行
+            if (function_exists('_file')) {
+                // 走到 404 时多半还没有页面级 SEO，主题头部的标题会是空的
+                if (empty($GLOBALS['seo']['t'])) $GLOBALS['seo']['t'] = '404 - 页面不存在';
+                return \_file($srcfile);
+            }
+            $srcfile = \APP_PATH . 'core/html/404.html';
         }
-        $tmpMtime = is_file($tmpfile) ? filemtime($tmpfile) : 0;
+        $conf = _SERVER('conf');
+        $srcNorm = str_replace('\\', '/', (string)$srcfile);
+        $appNorm = rtrim(str_replace('\\', '/', (string)\APP_PATH), '/') . '/';
+        $relSrc = str_starts_with($srcNorm, $appNorm) ? substr($srcNorm, strlen($appNorm)) : ltrim($srcNorm, '/');
+        $tmpfile = $conf['cache_path'] . str_replace('/', '_', $relSrc);
+        $srcMtime = 0;
+        $srcSize = 0;
+        if (is_file($srcfile)) {
+            $srcMtime = (int)filemtime($srcfile);
+            $srcSize = (int)filesize($srcfile);
+        }
+        $overwriteFile = self::findOverwrite($srcfile);
+        // disabled_addons 下 compileSourceFile 直读源文件（不走 overwrite），mtime/size 也不应计入，避免空重建
+        if ($overwriteFile !== $srcfile && is_file($overwriteFile) && empty($conf['disabled_addons'])) {
+            $srcMtime = max($srcMtime, (int)filemtime($overwriteFile));
+            $srcSize += (int)filesize($overwriteFile);
+        }
+        $tmpMtime = is_file($tmpfile) ? (int)filemtime($tmpfile) : 0;
         $tmpEmpty = is_file($tmpfile) && filesize($tmpfile) == 0;
-        // R1-3 hook 签名失效：hook 文件 mtime/size 或启用集合变化 → 强制重建。
-        // 原实现只跟踪源文件与 overwrite 文件的 mtime，改 hook 文件永远不生效（须后台启停清缓存）。
+        // R1-3 hook/overwrite 签名 + 显式代际号 + disabled_addons + 源文件 mtime:size 组合指纹：
+        // 常态下 $srcMtime < $tmpMtime 是正常稳态，绝不能每请求重编；
+        // 把 artifactEpoch() 与源文件 mtime:size 纳入签名，稳态 O(1) 命中且插件变更/清缓存/文件回滚时单次精确重建。
         $hookSig = self::hooksSignature();
-        // hook 签名存取走聚合表（单一 .addon_hooksigs.json；旧方案每产物一个 .hooksig sidecar——
-        // 无插件启用时全是 0 字节空文件，纯垃圾。本方案保留自动失效语义，只改存储形态为 sidecar JSON）
+        $epoch = self::artifactEpoch();
+        $daFlag = !empty($conf['disabled_addons']) ? '1' : '0';
+        $compileSig = $hookSig . '|ep:' . $epoch . '|da:' . $daFlag . '|src:' . $srcMtime . ':' . $srcSize;
         $storedSig = self::hooksSigGet($tmpfile);
-        $sigStale = ((NULL !== $storedSig) || ('' !== $hookSig)) && $storedSig !== $hookSig;
+        $sigStale = ($storedSig !== $compileSig);
         if (!is_file($tmpfile) || $tmpEmpty || DEBUG > 1 || $sigStale || ($srcMtime && $tmpMtime && $srcMtime > $tmpMtime)) {
             $s = self::compileSourceFile($srcfile);
             $s = self::processTemplateIncludes($s);
             $s = self::compressOutput($s, $tmpfile);
-            // ㉑：最终产物语法闸——解析失败拒写坏内容并响亮记日志；有旧产物沿用旧码；
-            // 无旧产物降级为**合法空产物**（include=no-op，页面缺块但站活——写坏内容=include 即 parse error 全站白屏）。
-            // 降级路径不推进签名 → 每请求重试直至源/hook 修复后自动恢复正常编译（推会使空产物固化）。
-            // 空产物闸（用户实测：主机杀毒清空中间文件/源文件 → 编译结果为空串，空串能过语法闸，
-            // 原逻辑会写出 0 字节 core_model_view.php 并推进签名 ⇒ _file() 未定义全站 fatal 且永不自愈）。
-            // 源非空而产物为空 / 非字符串 ⇒ 拒写、记日志，沿用旧的非空产物，否则直接 include 源文件。
             $emptyErr = self::artifactEmptyError($s, $srcfile);
             if (NULL !== $emptyErr) {
                 return self::degradeToSource($srcfile, $tmpfile, $tmpEmpty, $emptyErr);
@@ -110,8 +132,6 @@ class AddonService
                 if (!$tmpEmpty && is_file($tmpfile) && (int)filesize($tmpfile) > 0) {
                     return $tmpfile;
                 }
-                // 核心 PHP 源本身可解析时直接 include 源（不内联 hook，但函数齐全、站点可用），
-                // 只有源也坏/非 PHP 时才降级为合法空产物
                 if (self::sourceIncludable($srcfile)) {
                     self::$degraded++;
                     self::degradedMark($tmpfile, $srcfile, 'artifact parse error (hooks skipped): ' . $parseErr);
@@ -125,33 +145,35 @@ class AddonService
             if (!self::writeArtifact($tmpfile, $s)) {
                 return self::degradeToSource($srcfile, $tmpfile, FALSE, 'artifact write/verify failed');
             }
-            self::hooksSigSet($tmpfile, $hookSig);
+            self::hooksSigSet($tmpfile, $compileSig);
             self::degradedClear($tmpfile);
-        } elseif ($srcMtime && $tmpMtime && $srcMtime < $tmpMtime) {
-            // mtime 错乱防护：源时间戳早于缓存（文件复制/恢复导致时间戳倒退）时 mtime 判定失效，
-            // 编译后与缓存内容比对，内容不同则重建，避免旧缓存永不过期（如模板常量改版）
-            // 注意：$old 必须在压缩前读取（PHP 压缩档位会先写盘再 strip，压缩后读取会拿到中间态）
-            $old = @file_get_contents($tmpfile);
-            $s = self::compileSourceFile($srcfile);
-            $s = self::processTemplateIncludes($s);
-            $s = self::compressOutput($s, $tmpfile);
-            // 同样不允许用空/坏产物覆盖现有缓存
-            if (NULL !== self::artifactEmptyError($s, $srcfile) || NULL !== self::artifactParseError($s)) {
-                xn_log('compile artifact (mtime-guard) empty/invalid, keep old ' . $tmpfile, 'addon_compile_error');
-                return $tmpfile;
-            }
-            if (md5($s) !== md5((string)$old)) {
-                if (!self::writeArtifact($tmpfile, $s)) {
-                    return self::degradeToSource($srcfile, $tmpfile, FALSE, 'artifact write/verify failed');
-                }
-            }
-            self::hooksSigSet($tmpfile, $hookSig);
         }
         return $tmpfile;
     }
 
     /** 本请求内编译降级（直接 include 源文件 / 空产物）次数；model.min 构建据此决定是否推进签名 */
     public static $degraded = 0;
+
+    /**
+     * 站点根目录的 404.html 归站长自定义（不随仓库分发）；未提供时依次用当前主题的 html/404.html
+     * （配色随主题）和内置页，避免 404 输出空白。其他缺失文件原样返回，不影响可选模板的空产物行为。
+     */
+    public static function fallbackSource(string $srcfile): string
+    {
+        $isRoot404 = str_replace('\\', '/', $srcfile) === str_replace('\\', '/', \APP_PATH . '404.html');
+        if (!$isRoot404 || is_file($srcfile) || self::findOverwrite($srcfile) !== $srcfile) return $srcfile;
+        return self::theme404() ?? \APP_PATH . 'core/html/404.html';
+    }
+
+    /** 当前主题自带的 404 页（template/<主题>/html/404.html），没有或主题名不合法时返回 NULL */
+    private static function theme404(): ?string
+    {
+        // 极早期（设置函数尚未加载，如自测或安装阶段）取不到主题配置时按默认主题处理
+        $theme = function_exists('setting_get') ? \App\Service\System\TemplateService::currentTheme() : 'default';
+        if (!preg_match('#^[A-Za-z0-9_-]{1,64}$#D', $theme)) return NULL;
+        $file = \App\Service\System\TemplateService::templateRoot() . $theme . '/html/404.html';
+        return is_file($file) ? $file : NULL;
+    }
 
     /**
      * 空产物判定：编译结果非字符串，或去掉 PHP 开标签/空白后为空、而源文件本身非空。
@@ -161,8 +183,8 @@ class AddonService
     {
         if (!is_string($s)) return 'compile result is not a string (source unreadable?)';
         if (!self::codeBodyEmpty($s)) return NULL;
-        // R3-6c：æºæä»¶æ ¹æ¬ä¸å­å¨ï¼å¯éæ¨¡æ¿ç¼ºçï¼å¦é»è®¤ä¸»é¢æªéå 404.htmlï¼ï¼äº§ç©ç©ºå±é¢æè¡ä¸ºï¼
-        // ä¸ç®ç¼è¯éçº§ï¼é¿ååå°ãç¼ºæä»¶ãè¯¯æ¥ãæä»¶å­å¨ä½ 0 å­èï¼è¢«æè½¯æ¸ç©ºï¼ä»ç§å¸¸åè­¦ã
+        // R3-6c：源文件根本不存在（可选模板缺省）：产物空属预期行为，
+        // 不算编译降级，避免后台「缺文件」误报。文件存在但 0 字节仍照常告警。
         if (!is_file($srcfile)) return NULL;
         $srcSize = (int)@filesize($srcfile);
         if ($srcSize <= 0) return 'source file missing or 0 bytes: ' . $srcfile;
@@ -332,28 +354,361 @@ class AddonService
     }
 
     /**
+     * 复位进程内静态缓存（插件状态变更、清缓存、或测试切换临时目录时调用）。
+     */
+    public static function resetRuntimeCache(): void
+    {
+        self::$addons_paths = array();
+        self::$addonss = array();
+        self::$initialized = false;
+        self::$enabledPathsCache = NULL;
+        self::$hooksSigCache = NULL;
+        self::$hooksListCache = NULL;
+        self::$hooksSigMap = NULL;
+        self::$hooksSigMapPath = '';
+        self::$manifestCache = NULL;
+        self::$manifestCachePath = '';
+        self::$epochCache = NULL;
+        self::$epochCachePath = '';
+    }
+
+    private static function resolveCachePath(?string $dir = NULL): string
+    {
+        if (NULL === $dir || '' === $dir) {
+            $conf = function_exists('_SERVER') ? _SERVER('conf') : ($_SERVER['conf'] ?? array());
+            $dir = is_array($conf) && isset($conf['cache_path']) ? (string)$conf['cache_path'] : '';
+        }
+        if ('' === $dir && defined('APP_PATH')) {
+            $dir = \APP_PATH . 'runtime/cache/';
+        }
+        if ('' === $dir) return '';
+        return rtrim(str_replace('\\', '/', $dir), '/') . '/';
+    }
+
+    public static function epochFile(?string $dir = NULL): string
+    {
+        $base = self::resolveCachePath($dir);
+        return '' === $base ? '' : $base . '.addon_epoch';
+    }
+
+    public static function manifestFile(?string $dir = NULL): string
+    {
+        $base = self::resolveCachePath($dir);
+        return '' === $base ? '' : $base . '.addon_manifest.php';
+    }
+
+    private static function manifestLockFile(?string $dir = NULL): string
+    {
+        $base = self::resolveCachePath($dir);
+        return '' === $base ? '' : $base . '.addon_manifest.lock';
+    }
+
+    private static function atomicWriteFile(string $target, string $content, bool $invalidateOpcache = false): bool
+    {
+        $dir = dirname($target);
+        if (!is_dir($dir) && !@mkdir($dir, 0755, TRUE)) return false;
+        $tmp = $target . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+        $written = @file_put_contents($tmp, $content, LOCK_EX);
+        if ($written === false || $written !== strlen($content)) {
+            @unlink($tmp);
+            return false;
+        }
+        if (!@rename($tmp, $target)) {
+            $fallback = @file_put_contents($target, $content, LOCK_EX);
+            @unlink($tmp);
+            if ($fallback === false || $fallback !== strlen($content)) return false;
+        }
+        clearstatcache(TRUE, $target);
+        if ($invalidateOpcache && function_exists('opcache_invalidate')) {
+            @opcache_invalidate($target, TRUE);
+        }
+        return true;
+    }
+
+    /**
+     * 读取当前编译产物显式代际号（.addon_epoch）：
+     * 生产态（DEBUG=0）每个请求仅做一次轻量读，供编译清单校验与编译产物签名绑定。
+     */
+    public static function artifactEpoch(?string $dir = NULL): string
+    {
+        $base = self::resolveCachePath($dir);
+        if ('' === $base) return 'ep0';
+        if (NULL !== self::$epochCache && self::$epochCachePath === $base) {
+            return self::$epochCache;
+        }
+        $ef = $base . '.addon_epoch';
+        if (is_file($ef)) {
+            $val = trim((string)@file_get_contents($ef));
+            if ('' !== $val && strlen($val) <= 64 && 1 === preg_match('#^[A-Za-z0-9_.-]+$#', $val)) {
+                self::$epochCache = $val;
+                self::$epochCachePath = $base;
+                return $val;
+            }
+        }
+        // 首次初始化：加锁防多 worker 冷启生成不同代际号
+        $lockFp = is_dir($base) ? @fopen($base . '.addon_manifest.lock', 'c') : false;
+        if ($lockFp) @flock($lockFp, LOCK_EX);
+        try {
+            if (is_file($ef)) {
+                $val = trim((string)@file_get_contents($ef));
+                if ('' !== $val && strlen($val) <= 64 && 1 === preg_match('#^[A-Za-z0-9_.-]+$#', $val)) {
+                    self::$epochCache = $val;
+                    self::$epochCachePath = $base;
+                    return $val;
+                }
+            }
+            $ep = sprintf('%d_%s', time(), bin2hex(random_bytes(4)));
+            if (is_dir($base)) {
+                self::atomicWriteFile($ef, $ep);
+            }
+            self::$epochCache = $ep;
+            self::$epochCachePath = $base;
+            return $ep;
+        } finally {
+            if ($lockFp) {
+                @flock($lockFp, LOCK_UN);
+                @fclose($lockFp);
+            }
+        }
+    }
+
+    /**
+     * 显式推进代际号并失效编译清单（插件启停/安装/卸载/上传覆盖/清编译缓存时调用）。
+     * 推进后旧清单与旧签名产物在下一请求自动重建，避免清目录与并发编译之间的陈旧回写竞态。
+     */
+    public static function bumpEpoch(?string $dir = NULL): string
+    {
+        $base = self::resolveCachePath($dir);
+        $prev = (NULL !== self::$epochCache && self::$epochCachePath === $base) ? (string)self::$epochCache : '';
+        $ep = sprintf('%d_%s', time(), bin2hex(random_bytes(4)));
+        if ($ep === $prev) {
+            $ep = sprintf('%d_%s', time(), bin2hex(random_bytes(5)));
+        }
+        if ('' !== $base && is_dir($base)) {
+            $lockFp = @fopen($base . '.addon_manifest.lock', 'c');
+            if ($lockFp) @flock($lockFp, LOCK_EX);
+            try {
+                self::atomicWriteFile($base . '.addon_epoch', $ep);
+                $mf = $base . '.addon_manifest.php';
+                if (is_file($mf)) {
+                    @unlink($mf);
+                    if (function_exists('opcache_invalidate')) @opcache_invalidate($mf, TRUE);
+                }
+            } finally {
+                if ($lockFp) {
+                    @flock($lockFp, LOCK_UN);
+                    @fclose($lockFp);
+                }
+            }
+        }
+        self::resetRuntimeCache();
+        if ('' !== $base) {
+            self::$epochCache = $ep;
+            self::$epochCachePath = $base;
+        }
+        return $ep;
+    }
+
+    /**
+     * 统计 plugins/<dir>/conf.json 的轻量元数据指纹（仅 stat 不读文件内容），
+     * 确保直接改盘修改插件 conf.json（未调用 bumpEpoch）时也能即时失效 .addon_manifest.php。
+     */
+    private static function pluginsConfDigest(string $appRoot): string
+    {
+        $confs = glob($appRoot . 'plugins/*/conf.json');
+        if (!is_array($confs) || empty($confs)) return 'empty';
+        sort($confs);
+        $buf = '';
+        foreach ($confs as $cf) {
+            $buf .= $cf . '|' . (int)@filemtime($cf) . '|' . (int)@filesize($cf) . "\n";
+        }
+        return md5($buf);
+    }
+
+    /**
+     * 扫描当前 plugins/ 目录构建编译清单数据（enabled_paths / hooks / overwrites / hooks_sig / conf_sig）。
+     */
+    private static function scanManifestData(string $epoch, int $disabledFlag, string $appRoot, string $confSig = ''): array
+    {
+        $enabledPaths = array();
+        $hooks = array();
+        $overwrites = array();
+        $hooksSig = '';
+        if ('' === $confSig) {
+            $confSig = self::pluginsConfDigest($appRoot);
+        }
+
+        if (0 === $disabledFlag) {
+            $addonsPaths = glob($appRoot . 'plugins/*', GLOB_ONLYDIR);
+            if (is_array($addonsPaths)) {
+                sort($addonsPaths);
+                $hookBuckets = array();
+                $owRanks = array();
+                $sigRaw = '';
+                foreach ($addonsPaths as $path) {
+                    $conffile = $path . '/conf.json';
+                    if (!is_file($conffile)) continue;
+                    $rawConf = (string)@file_get_contents($conffile);
+                    $pconf = function_exists('xn_json_decode') ? xn_json_decode($rawConf) : json_decode($rawConf, TRUE);
+                    if (empty($pconf) || !is_array($pconf)) continue;
+                    if (empty($pconf['enable']) || empty($pconf['installed'])) continue;
+                    $enabledPaths[$path] = $pconf;
+
+                    $dir = function_exists('file_name') ? file_name($path) : basename($path);
+                    $hookpaths = glob($appRoot . "plugins/$dir/hook/*.*");
+                    if (is_array($hookpaths)) {
+                        sort($hookpaths);
+                        foreach ($hookpaths as $hp) {
+                            if (!is_file($hp)) continue;
+                            $sigRaw .= $hp . '|' . (int)@filemtime($hp) . '|' . (int)@filesize($hp) . "\n";
+                            $hookname = function_exists('file_name') ? file_name($hp) : basename($hp);
+                            $rank = isset($pconf['hooks_rank'][$hookname]) ? (int)$pconf['hooks_rank'][$hookname] : 0;
+                            $hookBuckets[$hookname][] = array('hookpath' => $hp, 'rank' => $rank);
+                        }
+                    }
+
+                    $owRoot = $appRoot . "plugins/$dir/overwrite";
+                    if (is_dir($owRoot)) {
+                        $owPrefixLen = strlen(rtrim(str_replace('\\', '/', $owRoot), '/')) + 1;
+                        $it = new \RecursiveIteratorIterator(
+                            new \RecursiveDirectoryIterator($owRoot, \FilesystemIterator::SKIP_DOTS)
+                        );
+                        foreach ($it as $f) {
+                            if (!$f->isFile() || $f->isLink()) continue;
+                            $absOw = str_replace('\\', '/', (string)$f->getPathname());
+                            $rel = substr($absOw, $owPrefixLen);
+                            if ('' === $rel || !self::overwriteAllowed($appRoot . $rel, $appRoot)) continue;
+                            $owName = basename($rel);
+                            $rank = isset($pconf['overwrites_rank'][$owName]) ? (int)$pconf['overwrites_rank'][$owName] : 0;
+                            if (!isset($owRanks[$rel]) || $rank >= $owRanks[$rel]) {
+                                $owRanks[$rel] = $rank;
+                                $overwrites[$rel] = $appRoot . "plugins/$dir/overwrite/$rel";
+                            }
+                        }
+                    }
+                }
+                foreach ($hookBuckets as $hookname => $arrlist) {
+                    usort($arrlist, static function (array $a, array $b): int {
+                        return (int)$b['rank'] <=> (int)$a['rank'];
+                    });
+                    $hooks[$hookname] = array_column($arrlist, 'hookpath');
+                }
+                ksort($hooks);
+                ksort($overwrites);
+                foreach ($overwrites as $owRel => $owPath) {
+                    $sigRaw .= 'ow:' . $owRel . '=>' . $owPath . '|' . (int)@filemtime($owPath) . '|' . (int)@filesize($owPath) . "\n";
+                }
+                $hooksSig = ('' === $sigRaw) ? '' : md5($sigRaw);
+            }
+        }
+
+        return array(
+            'version' => self::MANIFEST_VERSION,
+            'app_root' => $appRoot,
+            'epoch' => $epoch,
+            'conf_sig' => $confSig,
+            'disabled_addons' => $disabledFlag,
+            'hooks_sig' => $hooksSig,
+            'enabled_paths' => $enabledPaths,
+            'hooks' => $hooks,
+            'overwrites' => $overwrites,
+        );
+    }
+
+    private static function isManifestValid($loaded, string $epoch, int $disabledFlag, string $appRoot, string $confSig): bool
+    {
+        return is_array($loaded)
+            && isset($loaded['version'], $loaded['app_root'], $loaded['epoch'], $loaded['conf_sig'], $loaded['disabled_addons'], $loaded['hooks_sig'], $loaded['enabled_paths'], $loaded['hooks'], $loaded['overwrites'])
+            && (int)$loaded['version'] === self::MANIFEST_VERSION
+            && (string)$loaded['app_root'] === $appRoot
+            && (string)$loaded['epoch'] === $epoch
+            && (string)$loaded['conf_sig'] === $confSig
+            && (int)$loaded['disabled_addons'] === $disabledFlag
+            && is_array($loaded['enabled_paths'])
+            && is_array($loaded['hooks'])
+            && is_array($loaded['overwrites']);
+    }
+
+    /**
+     * O(1) 读取编译清单：
+     *  - 生产态（DEBUG=0）：读 .addon_epoch 与 conf.json 轻量 stat 指纹校验后直接 include OPcache 缓存的 .addon_manifest.php；
+     *  - 缺失/代际号或 conf.json 变化/开发态（DEBUG>0）：加锁重扫一次 plugins/ 并原子落盘。
+     */
+    public static function loadManifest(?string $dir = NULL, ?string $appRootOverride = NULL): array
+    {
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : ($_SERVER['conf'] ?? array());
+        $disabledFlag = (!is_array($conf) || empty($conf['disabled_addons'])) ? 0 : 1;
+        $debugLevel = defined('DEBUG') ? (int)\DEBUG : 0;
+        $base = self::resolveCachePath($dir);
+        $appRoot = NULL !== $appRootOverride
+            ? rtrim(str_replace('\\', '/', $appRootOverride), '/') . '/'
+            : (defined('APP_PATH') ? (string)\APP_PATH : '');
+
+        if (NULL !== self::$manifestCache
+            && self::$manifestCachePath === $base
+            && (string)(self::$manifestCache['app_root'] ?? '') === $appRoot
+            && (int)(self::$manifestCache['disabled_addons'] ?? -1) === $disabledFlag) {
+            return self::$manifestCache;
+        }
+
+        $epoch = self::artifactEpoch($base);
+        $confSig = self::pluginsConfDigest($appRoot);
+        $mf = '' !== $base ? $base . '.addon_manifest.php' : '';
+
+        // 生产态 O(1) 命中路径：OPcache 直接返回常驻数组
+        if (0 === $debugLevel && '' !== $mf && is_file($mf)) {
+            $loaded = @include $mf;
+            if (self::isManifestValid($loaded, $epoch, $disabledFlag, $appRoot, $confSig)) {
+                self::$manifestCache = $loaded;
+                self::$manifestCachePath = $base;
+                return $loaded;
+            }
+        }
+
+        // 开发态（DEBUG > 0）每请求实时扫描，不写死生产清单
+        if ($debugLevel > 0 || '' === $base || !is_dir($base)) {
+            $fresh = self::scanManifestData($epoch, $disabledFlag, $appRoot, $confSig);
+            self::$manifestCache = $fresh;
+            self::$manifestCachePath = $base;
+            return $fresh;
+        }
+
+        // 生产态未命中或代际号变更：加锁双查后重建并原子写盘
+        $lockFp = @fopen(self::manifestLockFile($base), 'c');
+        if ($lockFp) @flock($lockFp, LOCK_EX);
+        try {
+            $epoch = self::artifactEpoch($base);
+            $confSig = self::pluginsConfDigest($appRoot);
+            if (is_file($mf)) {
+                $loaded = @include $mf;
+                if (self::isManifestValid($loaded, $epoch, $disabledFlag, $appRoot, $confSig)) {
+                    self::$manifestCache = $loaded;
+                    self::$manifestCachePath = $base;
+                    return $loaded;
+                }
+            }
+            $fresh = self::scanManifestData($epoch, $disabledFlag, $appRoot, $confSig);
+            $php = "<?php\nreturn " . var_export($fresh, TRUE) . ";\n";
+            self::atomicWriteFile($mf, $php, TRUE);
+            self::$manifestCache = $fresh;
+            self::$manifestCachePath = $base;
+            return $fresh;
+        } finally {
+            if ($lockFp) {
+                @flock($lockFp, LOCK_UN);
+                @fclose($lockFp);
+            }
+        }
+    }
+
+    /**
      * 当前启用插件全部 hook 文件的特征签名（path|mtime|size）。
-     * '' = 无启用插件或无 hook 文件（含 disabled_addons=1）——此时不参与失效判定。
-     * conf.json 的 enable 标志变化仍依赖后台 toggle 的 clearTmpDir（手改 conf.json 不清缓存=既有语义）。
+     * 生产态从编译清单 O(1) 读取；'' = 无启用插件或无 hook 文件（含 disabled_addons=1）。
      */
     public static function hooksSignature()
     {
-        if (NULL !== self::$hooksSigCache) return self::$hooksSigCache;
-        $conf = _SERVER('conf');
-        if (!empty($conf['disabled_addons'])) {
-            self::$hooksSigCache = '';
-            return self::$hooksSigCache;
-        }
-        $raw = '';
-        foreach (self::enabledPaths() as $path => $pconf) {
-            $hookpaths = glob(\APP_PATH . 'plugins/' . file_name($path) . '/hook/*.*');
-            if (!is_array($hookpaths)) continue;
-            sort($hookpaths);
-            foreach ($hookpaths as $hp) {
-                $raw .= $hp . '|' . @filemtime($hp) . '|' . @filesize($hp) . "\n";
-            }
-        }
-        self::$hooksSigCache = ('' === $raw) ? '' : md5($raw);
+        $m = self::loadManifest();
+        self::$hooksSigCache = (string)($m['hooks_sig'] ?? '');
         return self::$hooksSigCache;
     }
 
@@ -371,10 +726,11 @@ class AddonService
      */
     private static function hooksSigGet($tmpfile)
     {
-        if (NULL === self::$hooksSigMap) {
-            $f = self::hooksSigMapFile();
+        $f = self::hooksSigMapFile();
+        if (NULL === self::$hooksSigMap || self::$hooksSigMapPath !== $f) {
             $decoded = is_file($f) ? json_decode((string)file_get_contents($f), TRUE) : array();
             self::$hooksSigMap = is_array($decoded) ? $decoded : array();
+            self::$hooksSigMapPath = $f;
         }
         $k = basename($tmpfile);
         return array_key_exists($k, self::$hooksSigMap) ? (string)self::$hooksSigMap[$k] : NULL;
@@ -391,22 +747,55 @@ class AddonService
         self::hooksSigGet($tmpfile); // 确保表已装载
         $k = basename($tmpfile);
         if (array_key_exists($k, self::$hooksSigMap) && (string)self::$hooksSigMap[$k] === (string)$sig) return;
-        self::$hooksSigMap[$k] = $sig;
-        file_put_contents_try(self::hooksSigMapFile(), json_encode(self::$hooksSigMap));
+        $f = self::hooksSigMapFile();
+        $dir = dirname($f);
+        if (!is_dir($dir)) @mkdir($dir, 0755, TRUE);
+        $lockFp = is_dir($dir) ? @fopen($f . '.lock', 'c') : false;
+        if ($lockFp) @flock($lockFp, LOCK_EX);
+        try {
+            $diskMap = is_file($f) ? json_decode((string)@file_get_contents($f), TRUE) : array();
+            if (!is_array($diskMap)) $diskMap = array();
+            if (is_array(self::$hooksSigMap)) {
+                foreach (self::$hooksSigMap as $mk => $mv) {
+                    if (!array_key_exists($mk, $diskMap)) $diskMap[$mk] = $mv;
+                }
+            }
+            $diskMap[$k] = (string)$sig;
+            self::$hooksSigMap = $diskMap;
+            self::$hooksSigMapPath = $f;
+            $encoded = json_encode($diskMap);
+            if (is_string($encoded)) {
+                self::atomicWriteFile($f, $encoded, FALSE);
+            }
+        } finally {
+            if ($lockFp) {
+                @flock($lockFp, LOCK_UN);
+                @fclose($lockFp);
+            }
+        }
     }
 
-    /** 模板层（view::_file）签名失效判定：hook 文件集合/内容变化 → 模板产物需重建（此前模板 hook 改动不生效） */
-    public static function hookSigStaleFor($tmpfile)
+    /** 模板层（view::_file）签名失效判定：hook/overwrite 集合变化、显式代际号推进或 disabled_addons 切换 → 模板产物需重建 */
+    public static function hookSigStaleFor($tmpfile, string $srcSig = '')
     {
-        $sig = self::hooksSignature();
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : ($_SERVER['conf'] ?? array());
+        $daFlag = (!is_array($conf) || empty($conf['disabled_addons'])) ? '0' : '1';
+        $hookSig = self::hooksSignature();
+        $sig = $hookSig . '|ep:' . self::artifactEpoch() . '|da:' . $daFlag . ('' === $srcSig ? '' : '|src:' . $srcSig);
         $stored = self::hooksSigGet($tmpfile);
-        return ((NULL !== $stored) || ('' !== $sig)) && $stored !== $sig;
+        if (NULL === $stored) {
+            // 还没登记过签名：带源文件签名的调用方（model.min.php）重建一次并登记，否则覆盖升级后的旧产物永远对不上
+            return '' !== $hookSig || '1' === $daFlag || '' !== $srcSig;
+        }
+        return $stored !== $sig;
     }
 
-    /** 模板层产物重建后保存签名 */
-    public static function hookSigSave($tmpfile)
+    /** 产物重建后保存签名（含当前显式代际号、disabled_addons 状态与可选的源文件签名） */
+    public static function hookSigSave($tmpfile, string $srcSig = '')
     {
-        self::hooksSigSet($tmpfile, self::hooksSignature());
+        $conf = function_exists('_SERVER') ? _SERVER('conf') : ($_SERVER['conf'] ?? array());
+        $daFlag = (!is_array($conf) || empty($conf['disabled_addons'])) ? '0' : '1';
+        self::hooksSigSet($tmpfile, self::hooksSignature() . '|ep:' . self::artifactEpoch() . '|da:' . $daFlag . ('' === $srcSig ? '' : '|src:' . $srcSig));
     }
 
     /**
@@ -427,12 +816,43 @@ class AddonService
     }
 
     /**
+     * 已剥头、不带 php 开标签的钩子正文是否为 PHP 语句；否则按 HTML 处理。
+     * 按记号判断：能解析，去掉收尾的空白/注释/闭合标签后以分号或花括号结束，
+     * 且出现过变量、调用、赋值或语句关键字——「Copyright;」这类纯文字也能当常量表达式解析，不能算代码。
+     */
+    private static function isBarePhp($t): bool
+    {
+        try {
+            $tokens = token_get_all("<?php\n" . (string)$t, TOKEN_PARSE);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        array_shift($tokens);
+        while ($tokens) {
+            $last = end($tokens);
+            if (is_array($last) && (in_array($last[0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT, T_CLOSE_TAG), true)
+                || (T_INLINE_HTML === $last[0] && '' === trim($last[1])))) {
+                array_pop($tokens);
+                continue;
+            }
+            break;
+        }
+        $last = end($tokens);
+        if (';' !== $last && '}' !== $last) return false;
+        $plain = array(T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_LNUMBER, T_DNUMBER, T_WHITESPACE, T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML, T_OPEN_TAG, T_CLOSE_TAG);
+        foreach ($tokens as $tk) {
+            if (is_array($tk) ? !in_array($tk[0], $plain, true) : in_array($tk, array('(', '=', '{'), true)) return true;
+        }
+        return false;
+    }
+
+    /**
      * 模板 include 标签处理（<template include="...">...</template>）
      */
     private static function processTemplateIncludes($s)
     {
         for ($i = 0; $i < 10; ++$i) {
-            $s = preg_replace_callback('#<template\sinclude="(.*?)">(.*?)</template>#is', '_include_callback_1', $s);
+            $s = preg_replace_callback('#<template\sinclude="(.*?)">(.*?)</template>#is', array(self::class, 'includeTemplateCallback'), $s);
             if (!str_contains($s, '<template')) break;
         }
         return $s;
@@ -508,17 +928,17 @@ class AddonService
         if (!$ok) {
             return ' ';
         }
-        $r = @file_get_contents($real);
+        // 插件 overwrite 对被引入的子模板同样生效（内容仍走下方剥 PHP 与内容闸）
+        $source = rtrim($base, '/') . '/' . ltrim($path, '/');
+        $overwrite = self::findOverwrite($source);
+        $r = @file_get_contents($overwrite !== $source ? $overwrite : $real);
         if ($r === FALSE) {
             return ' ';
         }
         $r = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $r);
         $r = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $r);
         try {
-            $incFindings = \App\Service\System\TemplateService::legacyRegexFindings($r);
-            if (empty($incFindings)) {
-                $incFindings = \App\Service\System\LexicalSafetyService::scanTemplate($r);
-            }
+            $incFindings = \App\Service\System\LexicalSafetyService::scanTemplate($r);
             if (!empty($incFindings)) {
                 if (function_exists('xn_log')) {
                     $first = $incFindings[0];
@@ -526,6 +946,11 @@ class AddonService
                     xn_log('template <template include> content gate rejected: ' . $reason, 'addon_compile_error');
                 }
                 return ' ';
+            }
+            $legacy = \App\Service\System\TemplateService::legacyRegexFindings($r);
+            if (!empty($legacy) && function_exists('xn_log')) {
+                $l0 = $legacy[0];
+                xn_log('template <template include> legacy-rule notice (not blocked): ' . (is_array($l0) ? json_encode($l0, JSON_UNESCAPED_UNICODE) : (string)$l0), 'addon_compile_error');
             }
         } catch (\Throwable $e) {
             if (function_exists('xn_log')) xn_log('template <template include> content gate error: ' . $e->getMessage(), 'addon_compile_error');
@@ -644,8 +1069,7 @@ class AddonService
         return $arr;
     }
 
-    /** 反向依赖：启用了依赖 $dir 的插件清单（$_dir => version）。'theme' 分支同 dependencies() 恒空。 */
-    /**
+/**
      * 启用插件：目录名/conf.json 校验 → software_version 与 verifyAddonCode 前置闸 → 写 enable=1 →
      * overwrite 基线存量补录（已有基线绝不重算，防洗掉漂移证据）→ clearTmpDir 强制重编产物。
      * @param string $dir 插件目录名（仅 [A-Za-z0-9_-]）
@@ -677,6 +1101,7 @@ class AddonService
             self::overwriteBaselineWrite($dir);
         }
         self::clearTmpDir();
+        function_exists('page_cache_bump') and page_cache_bump(true);
         return TRUE;
     }
 
@@ -709,7 +1134,7 @@ class AddonService
             if ('.' === $name[0]) continue;                        // 点文件：熔断/会话列宽等状态
             if (str_starts_with($name, 'lock_')) continue;            // 互斥锁
             $ext = strtolower(file_ext($name));
-            $isSig = ('.hooksig' === substr($name, -8));
+            $isSig = ('.hooksig' === substr($name, -8)) || ('.meta' === substr($name, -5));
             if ($isSig) {
                 xn_unlink($f);
                 continue;
@@ -719,6 +1144,8 @@ class AddonService
             xn_unlink($f);
         }
         xn_unlink($dir . 'model.min.php');
+        // 推进显式代际号并失效编译清单（同时复位本进程静态缓存，防止并发编译回写旧代际产物）
+        self::bumpEpoch($dir);
     }
 
     /**
@@ -736,6 +1163,7 @@ class AddonService
         if (empty($r)) return self::fail('conf.json 写入失败');
         if (isset(self::$addonss[$dir])) self::$addonss[$dir]['enable'] = 0;
         self::clearTmpDir();
+        function_exists('page_cache_bump') and page_cache_bump(true);
         return TRUE;
     }
 
@@ -773,7 +1201,7 @@ class AddonService
         $installfile = \APP_PATH . "plugins/$dir/install.php";
         if (is_file($installfile)) {
             try {
-                include _include($installfile);
+                include self::includeFile($installfile);
             } catch (\Throwable $e) {
                 // 事务语义：脚本失败回滚安装标志，避免"半安装"状态
                 file_replace_var($conffile, array('installed' => 0, 'enable' => 0), TRUE);
@@ -786,6 +1214,7 @@ class AddonService
             }
         }
         self::clearTmpDir();
+        function_exists('page_cache_bump') and page_cache_bump(true);
         return TRUE;
     }
 
@@ -813,7 +1242,7 @@ class AddonService
         $uninstallfile = \APP_PATH . "plugins/$dir/uninstall.php";
         if (is_file($uninstallfile)) {
             try {
-                include _include($uninstallfile);
+                include self::includeFile($uninstallfile);
             } catch (\Throwable $e) {
                 file_replace_var($conffile, array('installed' => 1, 'enable' => 0), TRUE);
                 if (isset(self::$addonss[$dir])) {
@@ -825,6 +1254,7 @@ class AddonService
             }
         }
         self::clearTmpDir();
+        function_exists('page_cache_bump') and page_cache_bump(true);
         return TRUE;
     }
 
@@ -910,25 +1340,30 @@ class AddonService
                 return self::fail('条目被拒绝: ' . $entry);
             }
             $st = $zip->statIndex($i);
-            $uncompressed += (is_array($st) && isset($st['size'])) ? (int)$st['size'] : 0;
+            $entrySize = (is_array($st) && isset($st['size'])) ? (int)$st['size'] : -1;
+            if ($entrySize < 0) {
+                $zip->close();
+                return self::fail('压缩包条目大小异常: ' . $entry);
+            }
+            $uncompressed += $entrySize;
             if ($uncompressed > self::ZIP_MAX_UNCOMPRESSED) {
                 $zip->close();
                 return self::fail('解压总量超限（上限 200MB）');
             }
         }
-        // 2) 解压到 cache_path 临时目录
-        $tmpDir = (isset($conf['cache_path']) ? $conf['cache_path'] : \APP_PATH . 'runtime/cache/') . 'addon_upload_' . date('YmdHis') . '_' . mt_rand(100000, 999999) . '/';
+        // 2) 解压到 cache_path 临时目录（流式计量真实写出字节，防伪造 size=0 压缩炸弹）
+        $tmpDir = (isset($conf['cache_path']) ? $conf['cache_path'] : \APP_PATH . 'runtime/cache/') . 'addon_upload_' . date('YmdHis') . '_' . bin2hex(random_bytes(6)) . '/';
         if (!@mkdir($tmpDir, 0755, TRUE)) {
             $zip->close();
             return self::fail('临时目录创建失败');
         }
-        if (!$zip->extractTo($tmpDir)) {
+        if (!\App\Service\System\CloudOpsService::extractZipBounded($zip, $tmpDir, self::ZIP_MAX_UNCOMPRESSED)) {
             $zip->close();
             rmdir_recusive($tmpDir);
             return self::fail('解压失败');
         }
         $zip->close();
-        // 3) 定位插件根目录与目录名：优先 $forceDir > 包内唯一根子目录名；包根直接 conf.json 且未指定名 → 拒绝
+        // 3) 定位插件根目录与目录名：指定 $forceDir 时强制核验包内目录名/标识一致，阻断跨插件包替换攻击
         $sourceDir = '';
         $dir = '';
         if (is_file($tmpDir . 'conf.json')) {
@@ -939,7 +1374,12 @@ class AddonService
             $rootEntries = glob($tmpDir . '*');
             if (is_array($subdirs) && 1 === count($subdirs) && count($rootEntries) === 1) {
                 $sourceDir = rtrim($subdirs[0], '/') . '/';
-                $dir = ('' !== (string)$forceDir) ? (string)$forceDir : file_name(rtrim($subdirs[0], '/'));
+                $innerDir = file_name(rtrim($subdirs[0], '/'));
+                if ('' !== (string)$forceDir && $innerDir !== (string)$forceDir) {
+                    rmdir_recusive($tmpDir);
+                    return self::fail('插件包内部目录名（' . $innerDir . '）与目标插件（' . $forceDir . '）不一致，已拒绝替换');
+                }
+                $dir = ('' !== (string)$forceDir) ? (string)$forceDir : $innerDir;
             }
         }
         if ('' === $dir || '' === $sourceDir) {
@@ -953,6 +1393,13 @@ class AddonService
         if (!is_file($sourceDir . 'conf.json')) {
             rmdir_recusive($tmpDir);
             return self::fail('无效插件包: conf.json 不存在');
+        }
+        if ('' !== (string)$forceDir) {
+            $pkgConf = xn_json_decode((string)file_get_contents($sourceDir . 'conf.json'));
+            if (is_array($pkgConf) && !empty($pkgConf['dir']) && is_string($pkgConf['dir']) && $pkgConf['dir'] !== (string)$forceDir) {
+                rmdir_recusive($tmpDir);
+                return self::fail('插件包 conf.json 声明的目录（' . $pkgConf['dir'] . '）与目标插件（' . $forceDir . '）不一致，已拒绝替换');
+            }
         }
         // 解压后符号链接复检 + 在暂存目录完成代码校验与标志归一，再原子落位（消除生产目录未校验竞态窗口）
         $stageIter = new \RecursiveIteratorIterator(
@@ -974,13 +1421,17 @@ class AddonService
         $target = \APP_PATH . 'plugins/' . $dir;
         $backupPath = '';
         $prevFlags = NULL;
-        if ($keepFlags && is_file($target . '/conf.json')) {
+        $wasEnabled = FALSE;
+        if (is_file($target . '/conf.json')) {
             $pj = xn_json_decode((string)file_get_contents($target . '/conf.json'));
             if (is_array($pj)) {
-                $prevFlags = array(
-                    'installed' => isset($pj['installed']) ? (int)$pj['installed'] : 0,
-                    'enable' => isset($pj['enable']) ? (int)$pj['enable'] : 0,
-                );
+                $wasEnabled = !empty($pj['enable']);
+                if ($keepFlags) {
+                    $prevFlags = array(
+                        'installed' => isset($pj['installed']) ? (int)$pj['installed'] : 0,
+                        'enable' => isset($pj['enable']) ? (int)$pj['enable'] : 0,
+                    );
+                }
             }
         }
         $stageConfFile = $sourceDir . 'conf.json';
@@ -1015,19 +1466,25 @@ class AddonService
                 $backupPath = \APP_PATH . 'runtime/backup/addon_' . $dir . '_' . $stamp . '_' . bin2hex(random_bytes(4));
             }
             @mkdir(dirname($backupPath), 0755, TRUE);
-            if (!@rename($target, $backupPath)) {
+            function_exists('ensure_dir_deny_htaccess') and ensure_dir_deny_htaccess(dirname($backupPath));
+            if (!xn_move_dir($target, $backupPath)) {
                 rmdir_recusive($tmpDir);
                 return self::fail('旧插件目录备份失败，已中止（未做任何改动）');
             }
         }
-        // 5) 原子落位
-        if (!@rename(rtrim($sourceDir, '/'), $target)) {
+        // 5) 落位（同卷原子改名；跨卷先复制到 plugins/ 内再改名）
+        if (!xn_move_dir($sourceDir, $target)) {
             rmdir_recusive($tmpDir);
-            if ('' !== $backupPath) @rename($backupPath, $target);
+            if ('' !== $backupPath) xn_move_dir($backupPath, $target);
             return self::fail('插件目录落位失败');
         }
         rmdir_recusive($tmpDir);
-        if ($keepFlags) self::clearTmpDir(); // 覆盖已启用插件的文件后，编译产物必须重建
+        if ($keepFlags || $wasEnabled || '' !== $backupPath) {
+            self::clearTmpDir(); // 覆盖既有或已启用插件后，编译产物与页缓存必须重建
+            function_exists('page_cache_bump') and page_cache_bump(true);
+        } else {
+            self::bumpEpoch();
+        }
         self::overwriteBaselineWrite($dir);
         self::$lastError = '';
         return $dir;
@@ -1094,12 +1551,7 @@ class AddonService
         return TRUE;
     }
 
-    /**
-     * 语法闸：token_get_all($code, TOKEN_PARSE)——解析器级校验，语法错误抛 \ParseError（捕获后转拒绝原因）。
-     * 零外部依赖（不依赖 php -l 可执行/php_strip_whitespace——后者只做词法 strip，parse error 不报错，实测无效）。
-     * @return NULL 语法 OK；string 错误描述
-     */
-    /**
+/**
      * 最终编译产物语法闸（上线审核轮 ㉑）：对写盘前的拼接产物做 TOKEN_PARSE。
      * verifyAddonCode 闸的是剥头后 payload 单文件字符串，与拼接后的最终产物不是同一字符串——
      * balancePhpMode 计数失衡的静默方向（hook 含开标签字面量）产物 lint 全绿但会吞码/泄漏明文，
@@ -1146,24 +1598,13 @@ class AddonService
     }
 
     /**
-     * 已启用插件清单：扫描 plugins 各子目录的 conf.json，取 enable 且 installed 均真值者。
-     * 请求级 static 缓存（self::$enabledPathsCache；resetRuntimeCache 可复位）。
+     * 已启用插件清单：生产态直接从编译清单 O(1) 返回；开发态每请求扫描 plugins/。
      * @return array 键=插件目录绝对路径，值=conf.json 解码后的数组
      */
     public static function enabledPaths()
     {
-        if (NULL !== self::$enabledPathsCache) return self::$enabledPathsCache;
-        $returnPaths = array();
-        $addonsPaths = glob(\APP_PATH . 'plugins/*', GLOB_ONLYDIR);
-        foreach ($addonsPaths as $path) {
-            $conffile = $path . '/conf.json';
-            if (!is_file($conffile)) continue;
-            $pconf = xn_json_decode(file_get_contents($conffile));
-            if (empty($pconf) || !is_array($pconf)) continue;
-            if (empty($pconf['enable']) || empty($pconf['installed'])) continue;
-            $returnPaths[$path] = $pconf;
-        }
-        self::$enabledPathsCache = $returnPaths;
+        $m = self::loadManifest();
+        self::$enabledPathsCache = (array)($m['enabled_paths'] ?? array());
         return self::$enabledPathsCache;
     }
 
@@ -1186,24 +1627,66 @@ class AddonService
     }
 
     /**
-     * 对任意字符串执行 hook 标记内联：模板编译管线（view::_file）在「剥离模板原生 php」
-     * 之后调用本方法内联 hook——插件受信代码的 php 段不参与模板剥离（此前顺序相反，wrapped 格式
-     * hook 的逻辑整段被 view 剥离规则清空=开关/配置失效，HTML 壳无条件输出=假工作）。
+     * 对源码或编译后模板执行 hook 标记内联（token 级隔离）：
+     *  - $templateMode=true（view::_file 模板管线）：仅在 T_INLINE_HTML token 内展开 `<!--{hook ...}-->`，
+     *    绝不跨 PHP 字符串字面量匹配 `// hook`；替换结果两侧固定补空格（空替换回 `' '` 而非 `''`），
+     *    彻底阻断 `<<!--{hook x.php}-->?php` 删除注释后拼接重组出 `<?php` 的沙箱绕过。
+     *  - $templateMode=false（PHP 源码 includeFile 管线）：仅在 T_INLINE_HTML 内展开 `<!--{hook ...}-->`
+     *    并在 T_COMMENT 内展开 `// hook`，同样保护字符串字面量且补空格防相邻字符重组。
      */
-    public static function inlineHookMarkers($s)
+    public static function inlineHookMarkers($s, bool $templateMode = false)
     {
+        if (!is_string($s) || '' === $s) return (string)$s;
         $addonsPaths = self::enabledPaths();
         for ($i = 0; $i <= 10; ++$i) {
-            if (str_contains($s, '<!--{hook') || str_contains($s, '// hook')) {
-                if (empty($addonsPaths)) {
-                    $s = preg_replace('#<!--{hook\s+(.*?)}-->#', '', $s);
-                } else {
-                    // 标记来源即拼接上下文：`<!--{hook}-->`（模板 HTML 位）→ @html@ 前缀内部标记；
-                    // 源码原生 `// hook`（PHP 位）→ 普通标记。回调据此归一 hook body 格式。
-                    $s = preg_replace('#<!--{hook\s+(.*?)}-->#', '// hook @html@\\1', $s);
-                    $s = preg_replace_callback('#//\s*hook\s+(\S+)#is', 'addons_compile_srcfile_callback', $s);
+            $hasHtmlHook = str_contains($s, '<!--{hook');
+            $hasPhpHook = !$templateMode && str_contains($s, '// hook');
+            if (!$hasHtmlHook && !$hasPhpHook) {
+                break;
+            }
+            $tokens = @token_get_all($s);
+            if (!is_array($tokens)) {
+                break;
+            }
+            $changed = false;
+            $out = '';
+            foreach ($tokens as $tok) {
+                if (!is_array($tok)) {
+                    $out .= $tok;
+                    continue;
                 }
-            } else {
+                $type = $tok[0];
+                $text = $tok[1];
+                if ($type === T_INLINE_HTML && str_contains($text, '<!--{hook')) {
+                    if (empty($addonsPaths)) {
+                        $next = preg_replace('#<!--\{hook\s+(.*?)\}-->#', ' ', $text);
+                    } else {
+                        $next = preg_replace_callback('#<!--\{hook\s+(.*?)\}-->#', static function (array $m): string {
+                            $name = trim((string)$m[1]);
+                            if ($name === '' || preg_match('#\s#', $name)) {
+                                return ' ';
+                            }
+                            $res = self::compileSourceFileCallback(array($m[0], '@html@' . $name));
+                            return ' ' . $res . ' ';
+                        }, $text);
+                    }
+                    if (is_string($next) && $next !== $text) {
+                        $changed = true;
+                        $text = $next;
+                    }
+                } elseif (!$templateMode && !empty($addonsPaths) && $type === T_COMMENT && preg_match('#^//\s*hook\s+(\S+)#i', $text, $hm)) {
+                    $res = self::compileSourceFileCallback($hm);
+                    $trail = str_ends_with($text, "\n") ? "\n" : '';
+                    $next = $res . $trail;
+                    if ($next !== $text) {
+                        $changed = true;
+                        $text = $next;
+                    }
+                }
+                $out .= $text;
+            }
+            $s = $out;
+            if (!$changed) {
                 break;
             }
         }
@@ -1215,10 +1698,15 @@ class AddonService
      * 其余（core/config、core/func、core/db、入口文件、core/app 等）一律忽略替换。
      * @return bool
      */
-    public static function overwriteAllowed($srcfile)
+    public static function overwriteAllowed($srcfile, ?string $appRoot = NULL)
     {
-        if (!defined('APP_PATH')) return FALSE;
-        $rel = ltrim(substr($srcfile, strlen(\APP_PATH)), '/');
+        $rootBase = NULL !== $appRoot
+            ? rtrim(str_replace('\\', '/', $appRoot), '/') . '/'
+            : (defined('APP_PATH') ? rtrim(str_replace('\\', '/', (string)\APP_PATH), '/') . '/' : '');
+        if ('' === $rootBase) return FALSE;
+        $normSrc = str_replace('\\', '/', (string)$srcfile);
+        if (!str_starts_with($normSrc, $rootBase)) return FALSE;
+        $rel = ltrim(substr($normSrc, strlen($rootBase)), '/');
         if ('' === $rel) return FALSE;
         foreach (self::OVERWRITE_ALLOWED_ROOTS as $root) {
             if (str_starts_with($rel, $root)) return TRUE;
@@ -1227,33 +1715,21 @@ class AddonService
     }
 
     /**
-     * overwrite 替换解析（R3-3 白名单内）：遍历启用插件 overwrite 目录下同相对路径的文件，
-     * 命中则返回替换文件路径，多插件同文件时按 conf.json 的 overwrites_rank 取高者（同级后者胜）。
+     * overwrite 替换解析（R3-3 白名单内）：生产态从编译清单 O(1) 哈希查找（零目录扫描），
+     * 命中候选文件时再做一次 is_file 兜底防手工删文件导致断链。
      * @param string $srcfile 源文件绝对路径
      * @return string 替换文件路径；无替换或不在白名单时原样返回 $srcfile
      */
     public static function findOverwrite($srcfile)
     {
-        $addonsPaths = self::enabledPaths();
-        if (empty($addonsPaths)) return $srcfile;
         if (!self::overwriteAllowed($srcfile)) return $srcfile;
-        $len = strlen(\APP_PATH);
-        $returnfile = $srcfile;
-        $maxrank = 0;
-        foreach ($addonsPaths as $path => $pconf) {
-            $dir = file_name($path);
-            $filepathHalf = substr($srcfile, $len);
-            $overwriteName = file_name($srcfile);
-            $overwriteFile = \APP_PATH . "plugins/$dir/overwrite/$filepathHalf";
-            if (is_file($overwriteFile)) {
-                $rank = isset($pconf['overwrites_rank'][$overwriteName]) ? $pconf['overwrites_rank'][$overwriteName] : 0;
-                if ($rank >= $maxrank) {
-                    $returnfile = $overwriteFile;
-                    $maxrank = $rank;
-                }
-            }
+        $m = self::loadManifest();
+        if (empty($m['overwrites'])) return $srcfile;
+        $rel = ltrim(str_replace('\\', '/', substr((string)$srcfile, strlen(\APP_PATH))), '/');
+        if (isset($m['overwrites'][$rel]) && is_file($m['overwrites'][$rel])) {
+            return (string)$m['overwrites'][$rel];
         }
-        return $returnfile;
+        return $srcfile;
     }
 
     /**
@@ -1386,28 +1862,9 @@ class AddonService
      */
     public static function compileSourceFileCallback(array $m)
     {
-        if (NULL === self::$hooksListCache) {
-            $hooks = array();
-            $addonsPaths = self::enabledPaths();
-            if (empty($addonsPaths)) return '';
-            foreach ($addonsPaths as $path => $pconf) {
-                $dir = file_name($path);
-                $hookpaths = glob(\APP_PATH . "plugins/$dir/hook/*.*");
-                if (is_array($hookpaths)) {
-                    foreach ($hookpaths as $hookpath) {
-                        $hookname = file_name($hookpath);
-                        $rank = isset($pconf['hooks_rank'][$hookname]) ? $pconf['hooks_rank'][$hookname] : 0;
-                        $hooks[$hookname][] = array('hookpath' => $hookpath, 'rank' => $rank);
-                    }
-                }
-            }
-            foreach ($hooks as $hookname => $arrlist) {
-                $arrlist = arrlist_multisort($arrlist, 'rank', FALSE);
-                $hooks[$hookname] = arrlist_values($arrlist, 'hookpath');
-            }
-            self::$hooksListCache = $hooks;
-        }
-        $hooks = self::$hooksListCache;
+        $manifest = self::loadManifest();
+        $hooks = (array)($manifest['hooks'] ?? array());
+        self::$hooksListCache = $hooks;
         $s = '';
         $hookname = (string)$m[1];
         // 拼接上下文：标记来自模板 `<!--{hook}-->`（@html@ 前缀内部标记）= HTML 位；原生 `// hook` = PHP 位
@@ -1421,14 +1878,20 @@ class AddonService
             $fileext = file_ext($hookname);
             foreach ($hooks[$hookname] as $path) {
                 $t = file_get_contents($path);
-                if ('php' == $fileext && preg_match('#^\s*<\?php\s+exit;#is', $t)) {
+                $closedHeader = FALSE;
+                if ('php' == $fileext && preg_match('#^\s*<\?php\s+exit;\s*(\?>)?#is', $t, $hm)) {
+                    $closedHeader = isset($hm[1]);
                     // 剥头（修正）：exit; 后的可选闭合标签一并剥离——
                     // HTML 上下文 hook 约定头写「exit 分号加闭合标签」+ 逻辑用 php 标签包裹
                     // （裸语句在 HTML 拼接位=纯文本，旧实现会产出孤儿花括号 = 整页 parse error）；
                     // PHP 上下文裸语句格式向后完全兼容。
                     $t = preg_replace('#^\s*<\?php\s+exit;\s*(?:\?>)?(.*?)$#is', '\\1', $t);
                 }
-                if ('php' == $fileext) {
+                if ('php' == $fileext && $closedHeader && !self::isBarePhp($t) && !preg_match('#^\s*<\?php\b#i', $t)) {
+                    // 头部已闭合且正文不是 PHP 语句 = 正文就是 HTML：原样输出，不得包进 php 标签（否则产物语法错误、整页空白）
+                    $t = self::balancePhpMode($t, FALSE);
+                    if (!$isHtmlPoint) $t = '?>' . $t . '<?php ';
+                } elseif ('php' == $fileext) {
                     // 上下文归一：同一份 hook 可能被任一上下文的点引用，拼接后必须恢复拼接前的模式态——
                     // PHP 位：剥掉 wrapped 格式的首开标签（嵌套开标签=解析错误），并按开/闭计数补齐使 body 结束于 PHP 态
                     //   （否则 wrapped 格式的尾闭合标签会关闭 PHP 模式，引导体泄漏成文本直到源码里裸露的
@@ -1436,12 +1899,17 @@ class AddonService
                     //   并保证结束于文本态（模板续 HTML）。
                     // 口径：计数按 php 开标签/闭标签字面出现次数——hook 体内字符串字面量包含这两个序列时会失衡，属已知边界。
                     if ($isHtmlPoint) {
-                        if (!preg_match('#^\s*<\?php\b#', $t)) $t = "<?php\n" . $t . "\n?>";
+                        if (!preg_match('#^\s*<\?php\b#i', $t)) $t = "<?php\n" . $t . "\n";
                         $t = self::balancePhpMode($t, FALSE);
                     } else {
-                        $t = preg_replace('#^(\s*)<\?php\b#', '\\1', $t, 1);
+                        $t = preg_replace('#^(\s*)<\?php\b#i', '\\1', $t, 1);
                         $t = self::balancePhpMode($t, TRUE);
                     }
+                }
+                // 模板位逐个过语法闸：写坏的钩子只跳过它自己，不连累整页和其他插件
+                if ($isHtmlPoint && NULL !== ($hookErr = self::artifactParseError($t))) {
+                    function_exists('xn_log') and xn_log('hook skipped ' . $path . ' :: ' . $hookErr, 'addon_compile_error');
+                    continue;
                 }
                 $s .= $t;
             }
@@ -1468,13 +1936,7 @@ class AddonService
         return arrlist_cond_orderby($arr, $cond, $orderby, $page, $pagesize);
     }
 
-    /**
-     * 单插件展示数据（默认值归一 + setting_url）。
-     * R0-3：setting 路由名修正为 addon-setting（原 addons-setting 指向不存在的路由文件=死链）；
-     * R2-1：官方商店合并逻辑整族拆除（official 恒空导致 have_upgrade/downloads 等字段失去数据源）。
-     * $localFirst 参数保留签名兼容（本地数据是唯一数据源）。
-     */
-    /**
+/**
      * R3-1 运行期引导：装载 enabled 插件的 bootstrap.php（插件在此用 App::listen 注册事件监听），
      * 完成后触发 'addon.boot' 事件。bootstrap 直接 include（不经编译缓存：改动即时生效，
      * 语法已在 enable/install 时被 verifyAddonCode 闸住）；单插件引导异常只记日志不阻断整站。
@@ -1505,8 +1967,7 @@ class AddonService
         \App::fire('addon.boot', NULL);
     }
 
-    /** 测试钩子：清空本进程静态缓存（生产禁调——静态缓存本就随 FPM 请求重建） */
-    /* ---------------- B3：商店打通（检查更新 / 一键更新） ---------------- */
+/* ---------------- B3：商店打通（检查更新 / 一键更新） ---------------- */
 
     /**
      * 最近一次商店清单拉取是否失败（页面用：失败时不能把"没查到"当成"商店未收录"）。
@@ -1703,10 +2164,12 @@ class AddonService
         $url = self::storeDownloadUrl($dir, $entry);
         if ('' === $url) return self::fail('无法解析插件下载地址（商店未下发 download_url）');
 
-        $tmp = _SERVER('conf')['cache_path'] . 'store_' . $dir . '_' . mt_rand(100000, 999999) . '.zip';
-        // 代码审查 #1 修复：流式下载（原 https_request 整包入内存；插件包可达数 MB~数十 MB，
-        // 并发安装会顶 memory_limit）。http_download_to_file 直接落盘并在传输中校验 PK 前缀。
-        $dl = http_download_to_file($url, $tmp, 200 * 1048576, 60, 5, 'PK', 0, 'cloud');
+        $storeHost = strtolower(rtrim((string)parse_url($base, PHP_URL_HOST), '.'));
+        $allowedHosts = $storeHost !== '' ? array($storeHost) : array();
+        if (empty($allowedHosts)) return self::fail('商店地址无效（缺少主机名）');
+        $tmp = _SERVER('conf')['cache_path'] . 'store_' . $dir . '_' . bin2hex(random_bytes(6)) . '.zip';
+        // 流式下载并在每一跳重定向校验商店主机白名单与 PK 魔数
+        $dl = http_download_to_file($url, $tmp, 200 * 1048576, 60, 5, 'PK', 0, 'cloud', $allowedHosts);
         if (!$dl['ok']) {
             if (is_file($tmp)) @unlink($tmp);
             return self::fail('下载失败：' . $dl['error']);
@@ -1720,7 +2183,7 @@ class AddonService
             return self::fail('sha256 校验失败（防传输篡改/镜像不同步），已中止并清理临时包');
         }
         // M-1（R4）：验签前置闸（fail-closed）——插件包必须带商店 Ed25519 签名。
-        // 优先用 X-Store-Sig 头（绑定交付字节），回退商店元数据 sig 字段；校验覆盖已下载字节 sha256。
+        // 优先用 X-Store-Manifest-Sig 头；没有时取 X-Store-Sig 头或商店元数据 sig 字段，同样要绑定类型、目录、版本和已下载字节的 sha256。
         $sigB64 = (string)($dl['store_sig'] ?? '');
         if ('' === $sigB64 && isset($entry['sig'])) $sigB64 = (string)$entry['sig'];
         $sigChk = \App\Service\System\CloudOpsService::verifyStorePackageSignature(
@@ -1729,7 +2192,8 @@ class AddonService
             (string)($entry['version'] ?? ''),
             (string)$dl['sha256'],
             $sigB64,
-            intval($dl['store_sig_exp'] ?? 0)
+            intval($dl['store_sig_exp'] ?? 0),
+            (string)($dl['store_manifest_sig'] ?? '')
         );
         if (!$sigChk['ok']) {
             if (is_file($tmp)) @unlink($tmp);

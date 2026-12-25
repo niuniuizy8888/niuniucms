@@ -19,20 +19,39 @@ class ApcuDriver implements CacheInterface
      */
     public function getName(): string { return 'apcu'; }
 
+    private const PAYLOAD_PREFIX = 'NNS1:';
+
+    private function packValue($value)
+    {
+        if (is_int($value)) return $value;
+        return self::PAYLOAD_PREFIX . serialize($value);
+    }
+
+    private function unpackValue($raw)
+    {
+        if (is_string($raw) && 0 === strncmp($raw, self::PAYLOAD_PREFIX, 5)) {
+            $body = substr($raw, 5);
+            $val = @unserialize($body, ['allowed_classes' => false]);
+            if ($val === false && $body !== 'b:0;') return null;
+            return $val;
+        }
+        return is_object($raw) ? null : $raw;
+    }
+
     /** @return mixed */
     public function get(string $key)
     {
         if (!function_exists('apcu_fetch')) return null;
         $ok = false;
         $val = apcu_fetch($this->prefix . $key, $ok);
-        return $ok ? $val : null;
+        return $ok ? $this->unpackValue($val) : null;
     }
 
     /** @return bool */
     public function set(string $key, $value, int $ttl = 0)
     {
         if (!function_exists('apcu_store')) return false;
-        return apcu_store($this->prefix . $key, $value, $ttl ?: 0);
+        return apcu_store($this->prefix . $key, $this->packValue($value), $ttl ?: 0);
     }
 
     /**
@@ -59,6 +78,10 @@ class ApcuDriver implements CacheInterface
     public function clear(): bool
     {
         if (!function_exists('apcu_clear_cache')) return false;
+        if ($this->prefix !== '' && class_exists('\APCuIterator') && function_exists('apcu_delete')) {
+            $pattern = '/^' . preg_quote($this->prefix, '/') . '/';
+            return (bool)@apcu_delete(new \APCuIterator($pattern, \APC_ITER_KEY));
+        }
         return apcu_clear_cache();
     }
 
@@ -85,7 +108,7 @@ class ApcuDriver implements CacheInterface
         $result = [];
         foreach ($keys as $k) {
             $pk = $this->prefix . $k;
-            $result[$k] = array_key_exists($pk, $vals) ? $vals[$pk] : null;
+            $result[$k] = array_key_exists($pk, $vals) ? $this->unpackValue($vals[$pk]) : null;
         }
         return $result;
     }

@@ -185,13 +185,7 @@ trait VideoStickyTrait
         return $r;
     }
 
-    /**
-     * 视频换分类后同步置顶关联行：vod_sticky.cid 按 vid 条件更新；随后清 sticky_video_list 并推进 sticky_video_ver（分页置顶缓存整体换代失效）。
-     * @param mixed $vid vod_sticky 主键 vid（不做存在性校验，vid 不存在则影响 0 行）
-     * @param mixed $newcid 新分类 ID
-     * @return int|false 影响行数（update 无 where/空数据才 FALSE，这里 cond 恒非空）
-     */
-    /**
+/**
      * 取消推荐/删除置顶关联：先 video__read 取视频行（不存在直接 FALSE）；
      * sticky==3 时递减 conf.index_stickys 并 setting_set 持久化；
      * video.sticky 非 0 时回写 vod.sticky=0 并清 sticky_video_list + 推进 sticky_video_ver；
@@ -202,10 +196,10 @@ trait VideoStickyTrait
     public static function stickyDelete($vid)
     {
         global $config;
-        $video = video__read(array('vid' => $vid));
+        $video = \App\Repository\RepositoryFactory::vod()->findOne(array('vid' => $vid));
         if (empty($video)) return FALSE;
-        if (3 == $video['sticky']) {
-            $config['index_stickys'] -= 1;
+        if (3 == $video['sticky'] && is_array($config) && isset($config['index_stickys'])) {
+            $config['index_stickys'] = max(0, intval($config['index_stickys']) - 1);
             setting_set('conf', $config);
         }
         if ($video['sticky']) {

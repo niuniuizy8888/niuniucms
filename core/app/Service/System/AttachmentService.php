@@ -33,7 +33,14 @@ class AttachmentService
         $table = AttachmentSchema::table('attachments');
         AttachmentSchema::sql('INSERT IGNORE INTO ' . $table . ' (url_hash,url,origin_hash,origin,path,backend,profile,bytes,sha256,created) VALUES (?,?,?,?,?,?,?,?,?,?)', [hash('sha256', $url),$url,hash('sha256',$origin),$origin,$path,$backend,$profile ? xn_encrypt(json_encode($profile)) : '',$info['bytes'] ?? 0,$info['sha256'] ?? '',time()]);
         if ($info) AttachmentSchema::sql('UPDATE ' . $table . ' SET origin_hash=?,origin=?,path=?,backend=?,profile=?,bytes=?,sha256=? WHERE url_hash=?', [hash('sha256',$origin),$origin,$path,$backend,$profile ? xn_encrypt(json_encode($profile)) : '',$info['bytes'],$info['sha256'],hash('sha256',$url)]);
-        return AttachmentSchema::sql('SELECT ' . self::COLS . ' FROM ' . $table . ' WHERE url_hash=?', [hash('sha256',$url)])->fetch(\PDO::FETCH_ASSOC);
+        $row = AttachmentSchema::sql('SELECT ' . self::COLS . ' FROM ' . $table . ' WHERE url_hash=?', [hash('sha256',$url)])->fetch(\PDO::FETCH_ASSOC);
+        return is_array($row) ? $row : [
+            'url_hash' => hash('sha256', $url), 'url' => $url,
+            'origin_hash' => hash('sha256', $origin), 'origin' => $origin,
+            'path' => $path, 'backend' => $backend, 'profile' => '',
+            'bytes' => (int)($info['bytes'] ?? 0), 'sha256' => (string)($info['sha256'] ?? ''),
+            'created' => time(),
+        ];
     }
 
     public static function index(string $source): array
@@ -155,6 +162,7 @@ class AttachmentService
                     // its replacement has downloaded and passed image validation.
                     AttachmentSchema::lock('delete:'.$path,static function() use($tmp,$local,$info) {
                         if ((!is_file($local)||hash_file('sha256',$local)!==$info['sha256']) && !rename($tmp,$local)) throw new \RuntimeException('无法保存图片，请检查 upload 目录权限');
+                        AttachmentStorage::publish($local);
                     });
                     $origin = $download;
                 }

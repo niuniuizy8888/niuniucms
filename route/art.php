@@ -32,7 +32,11 @@ if (!($data['found'] ?? false)) {
     }
     if (($data['reason'] ?? '') === 'forbidden') {
         http_response_code(403);
+        if ($json) {
+            message(-1, lang('forbidden'));
+        }
         $header['title'] = '无权限';
+        \App\Service\Front\SeoService::apply(array('seo_title' => '无权限 - ' . $conf['sitename']));
         $msg = $message = '您无权访问此内容，请登录或升级会员';
         include _file(view_load('message'));
         return;
@@ -42,14 +46,16 @@ if (!($data['found'] ?? false)) {
     return;
 }
 extract($data);
-\App\Service\Front\SeoService::apply($conf['seo']['art'], [
+// 正文在模板里原样输出，这里再净化一次：入库净化管不到的存量数据也不能带脚本出去（与 vod.php / play.php 同口径）
+$art['content'] = \App\Service\Content\ArtService::safeContent((string)($art['content'] ?? ''));
+\App\Service\Front\SeoService::apply(\App\Service\Front\SeoService::artConfig($conf['seo']['art'] ?? array()), [
     'name' => $art['name'],
-    'des' => xn_html_safe(filter_all_html(xn_substr($art['content'], 0, 120))),
+    'des' => xn_html_safe(content_summary($art['content'])),
     'cate_name' => $cate['name'],
     'sitename' => $conf['sitename'],
 ], [
     'url' => \App\Service\Front\SeoService::canonicalUrl((string)($art['url'] ?? '')),
-    'image' => (strncasecmp((string)($art['pic'] ?? ''), 'http', 4) === 0 ? $art['pic'] : http_url_path() . ltrim((string)($art['pic'] ?? ''), '/')),
+    'image' => ('' === trim((string)($art['pic'] ?? '')) ? '' : (strncasecmp((string)$art['pic'], 'http', 4) === 0 ? $art['pic'] : rtrim(http_url_path(), '/') . '/' . ltrim((string)$art['pic'], '/'))),
 ]);
 $artLd = array(
     '@context' => 'https://schema.org',

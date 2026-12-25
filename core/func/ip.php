@@ -139,20 +139,57 @@ function cdn_trusted_proxy_rules(?array $conf = null): array
 }
 
 /**
+ * 从转发头单个节点剥离可选端口（兼容 IPv4:port、[IPv6]:port 与引号包裹），
+ * 仅在剥离后为合法 IPv4/IPv6 时返回规范 IP 字符串，任何非法非空形态一律返回空串（供调用方 fail-closed）。
+ */
+function ip_strip_optional_port(string $raw): string
+{
+    $cand = trim($raw, " \t\r\n\"'");
+    if ($cand === '') return '';
+    if (preg_match('/^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/', $cand, $m)) {
+        if (isset($m[2]) && $m[2] !== '') {
+            $p = (int)$m[2];
+            if ($p < 1 || $p > 65535) return '';
+        }
+        return false !== filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? $m[1] : '';
+    }
+    if (preg_match('/^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/', $cand, $m)) {
+        $p = (int)$m[2];
+        if ($p < 1 || $p > 65535) return '';
+        return false !== filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? $m[1] : '';
+    }
+    return false !== filter_var($cand, FILTER_VALIDATE_IP) ? $cand : '';
+}
+
+/**
  * 判断当前请求是否经由可验证的 Cloudflare 边缘节点接入（直连 Cloudflare 边缘 IP，
  * 或本机回环 Nginx/Caddy 反代且最右侧外网跳为 Cloudflare 边缘 IP）
  */
 function request_from_verified_cloudflare(string $remote): bool
 {
+    $remote = ip_strip_optional_port($remote);
     if ($remote === '') return false;
     if (ip_is_cloudflare_edge($remote)) return true;
-    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
-        && !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $parts = array_reverse(array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])));
-        foreach ($parts as $cand) {
-            if ($cand === '' || false === filter_var($cand, FILTER_VALIDATE_IP)) continue;
-            if (ip_in_cidr_list($cand, array('127.0.0.0/8', '::1/128'))) continue;
-            return ip_is_cloudflare_edge($cand);
+    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))) {
+        // 本机反代显式设置了 X-Real-IP 时优先校验该跳，防止反代未剥离客户端伪造的 X-Forwarded-For
+        if (!empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
+            $realNorm = ip_strip_optional_port($_SERVER['HTTP_X_REAL_IP']);
+            if ($realNorm === '') return false;
+            if (!ip_in_cidr_list($realNorm, array('127.0.0.0/8', '::1/128'))) {
+                return ip_is_cloudflare_edge($realNorm);
+            }
+        }
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $parts = array_reverse(explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']));
+            foreach ($parts as $rawPart) {
+                $trimmed = trim($rawPart);
+                if ($trimmed === '') continue;
+                $cand = ip_strip_optional_port($trimmed);
+                // 遇到无法解析的非空跳立即 fail-closed，严禁 continue 向左穿透进客户端可控段
+                if ($cand === '') return false;
+                if (ip_in_cidr_list($cand, array('127.0.0.0/8', '::1/128'))) continue;
+                return ip_is_cloudflare_edge($cand);
+            }
         }
     }
     return false;
@@ -185,6 +222,33 @@ function ip_bind_subnet(string $ip, bool $exact = false): string
     return $ip;
 }
 
+/**
+ * 限流维度 IP 归并键：IPv4 保持单地址，IPv4-mapped IPv6（::ffff:x.x.x.x）还原为 IPv4，
+ * IPv6 归并到 /64 前缀（防止攻击者利用单个 /64 网段无限轮换后缀绕过登录/注册/搜索限流）。
+ */
+function ip_rate_bucket(string $ip = ''): string
+{
+    $ip = trim($ip !== '' ? $ip : (string)ip());
+    if ($ip === '') return '';
+    if (preg_match('/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i', $ip, $m) && false !== filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        return $m[1];
+    }
+    if (false !== filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+        $bin = @inet_pton($ip);
+        if ($bin !== false && strlen($bin) === 16) {
+            if (substr($bin, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
+                $v4 = @inet_ntop(substr($bin, 12, 4));
+                if ($v4 !== false) return $v4;
+            }
+            return ip_bind_subnet($ip, false);
+        }
+    }
+    if (false !== filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        return $ip;
+    }
+    return $ip;
+}
+
 function ip()
 {
     $conf = _SERVER('conf');
@@ -197,8 +261,8 @@ function ip()
     $autoCf = !array_key_exists('cdn_auto_cloudflare', $confArr) || !empty($confArr['cdn_auto_cloudflare']);
     if ($autoCf && !empty($_SERVER['HTTP_CF_CONNECTING_IP']) && is_string($_SERVER['HTTP_CF_CONNECTING_IP'])
         && request_from_verified_cloudflare($remote)) {
-        $cfIp = trim($_SERVER['HTTP_CF_CONNECTING_IP']);
-        if ($cfIp !== '' && false !== filter_var($cfIp, FILTER_VALIDATE_IP)) {
+        $cfIp = ip_strip_optional_port($_SERVER['HTTP_CF_CONNECTING_IP']);
+        if ($cfIp !== '') {
             return $cfIp;
         }
     }
@@ -219,38 +283,48 @@ function ip()
         if (!str_starts_with($explicitHeader, 'HTTP_')) {
             $explicitHeader = 'HTTP_' . str_replace('-', '_', $explicitHeader);
         }
-        $cand = trim((string)($_SERVER[$explicitHeader] ?? ''));
-        if ($cand !== '' && false !== filter_var($cand, FILTER_VALIDATE_IP)) {
+        $cand = ip_strip_optional_port((string)($_SERVER[$explicitHeader] ?? ''));
+        if ($cand !== '') {
             return $cand;
         }
     }
     // 上游为 Cloudflare 时优先采信权威单值头 CF-Connecting-IP
     if (!empty($_SERVER['HTTP_CF_CONNECTING_IP']) && is_string($_SERVER['HTTP_CF_CONNECTING_IP'])
         && request_from_verified_cloudflare($remote)) {
-        $cfIp = trim($_SERVER['HTTP_CF_CONNECTING_IP']);
-        if ($cfIp !== '' && false !== filter_var($cfIp, FILTER_VALIDATE_IP)) {
+        $cfIp = ip_strip_optional_port($_SERVER['HTTP_CF_CONNECTING_IP']);
+        if ($cfIp !== '') {
             return $cfIp;
         }
     }
-    // 默认采信 X-Forwarded-For，并从右向左跳过受信代理网段，取首个非受信代理的合法 IP
+    // 本机回环反代若设置了 X-Real-IP 且该跳本身不是上游受信 CDN，优先取 X-Real-IP（防反代只设 X-Real-IP 未清客户端伪造 XFF）
+    $loopbackRealIp = '';
+    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
+        && !empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
+        $loopbackRealIp = ip_strip_optional_port($_SERVER['HTTP_X_REAL_IP']);
+        if ($loopbackRealIp === '') {
+            return $remote;
+        }
+        if (!ip_in_cidr_list($loopbackRealIp, $trusted)) {
+            return $loopbackRealIp;
+        }
+    }
+    // 采信 X-Forwarded-For，从右向左跳过受信代理网段（兼容 IP:port）；遇非法跳立即 break fail-closed，绝不向左穿透
     if (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $parts = array_reverse(array_map('trim', explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])));
-        foreach ($parts as $cand) {
-            if ($cand === '' || false === filter_var($cand, FILTER_VALIDATE_IP)) {
-                continue;
+        $parts = array_reverse(explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']));
+        foreach ($parts as $rawPart) {
+            $trimmed = trim($rawPart);
+            if ($trimmed === '') continue;
+            $cand = ip_strip_optional_port($trimmed);
+            if ($cand === '') {
+                break;
             }
             if (!ip_in_cidr_list($cand, $trusted)) {
                 return $cand;
             }
         }
     }
-    // 本机回环反代仅设置 X-Real-IP 未设 XFF 时的兜底
-    if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
-        && !empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
-        $realIp = trim($_SERVER['HTTP_X_REAL_IP']);
-        if ($realIp !== '' && false !== filter_var($realIp, FILTER_VALIDATE_IP)) {
-            return $realIp;
-        }
+    if ($loopbackRealIp !== '') {
+        return $loopbackRealIp;
     }
     return $remote;
 }
@@ -297,18 +371,65 @@ function safe_long2ip($longip)
  *                        BCMath 分支要求是可参与 bcmath 运算的数字串）
  * @return string 规范化后的 IPv6 文本（如 2001:db8::1）
  */
+function ip2long_v6(string $ip): string
+{
+    $packed = @inet_pton($ip);
+    if ($packed === false || strlen($packed) !== 16) return '0';
+    // 纯 PHP 128 位大端转十进制（不依赖 GMP/BCMath 扩展）
+    $dec = '0';
+    foreach (unpack('n8', $packed) as $chunk) {
+        // dec = dec * 65536 + chunk
+        $carry = (int)$chunk;
+        $out = '';
+        for ($i = strlen($dec) - 1; $i >= 0; $i--) {
+            $prod = ((int)$dec[$i]) * 65536 + $carry;
+            $out = ($prod % 10) . $out;
+            $carry = intdiv($prod, 10);
+        }
+        if ($carry > 0) $out = $carry . $out;
+        $dec = ltrim($out, '0');
+        if ($dec === '') $dec = '0';
+    }
+    return $dec;
+}
+
 function long2ip_v6($dec)
 {
+    $dec = trim((string)$dec);
+    // 严格校验无符号十进制且 <= 2^128 - 1，防止超宽串被截取成伪造 IPv6 或触发 TypeError
+    if (!preg_match('/^\d+$/', $dec)) return '0.0.0.0';
+    $dec = ltrim($dec, '0');
+    if ($dec === '') return '::';
+    $max128 = '340282366920938463463374607431768211455';
+    if (strlen($dec) > 39 || (strlen($dec) === 39 && strcmp($dec, $max128) > 0)) {
+        return '0.0.0.0';
+    }
     if (function_exists('gmp_init')) {
         $bin = gmp_strval(gmp_init($dec, 10), 2);
     } elseif (function_exists('bcadd')) {
         $bin = '';
+        $cur = $dec;
         do {
-            $bin = bcmod($dec, '2') . $bin;
-            $dec = bcdiv($dec, '2', 0);
-        } while (bccomp($dec, '0'));
+            $bin = bcmod($cur, '2') . $bin;
+            $cur = bcdiv($cur, '2', 0);
+        } while (bccomp($cur, '0') > 0);
     } else {
-        throw new \RuntimeException('GMP or BCMATH extension not installed!');
+        // 纯 PHP 十进制除 2 转二进制，无扩展也能安全工作
+        $bin = '';
+        $cur = $dec;
+        while ($cur !== '' && $cur !== '0') {
+            $next = '';
+            $rem = 0;
+            $len = strlen($cur);
+            for ($i = 0; $i < $len; $i++) {
+                $d = $rem * 10 + (int)$cur[$i];
+                $q = intdiv($d, 2);
+                $rem = $d % 2;
+                if ($next !== '' || $q > 0) $next .= $q;
+            }
+            $bin = $rem . $bin;
+            $cur = $next;
+        }
     }
     $bin = str_pad($bin, 128, '0', STR_PAD_LEFT);
     $ip = array();
@@ -318,5 +439,5 @@ function long2ip_v6($dec)
     }
     $ip = implode(':', $ip);
     $packed = @inet_pton($ip);
-    return $packed !== false ? (string)inet_ntop($packed) : '';
+    return $packed !== false ? (string)inet_ntop($packed) : '0.0.0.0';
 }

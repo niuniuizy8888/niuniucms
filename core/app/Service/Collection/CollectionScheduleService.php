@@ -56,7 +56,8 @@ class CollectionScheduleService
             return array('status' => 500, 'id' => $id, 'message' => $prefix . '采集失败，' . $result['error'] . '。请在后台任务管理查看详情。');
         }
         if ($result['status'] === TaskQueueService::STATUS_FINISHED) {
-            return array('status' => 200, 'id' => $id, 'message' => $prefix . '采集完成。' . self::progressText(TaskQueueService::progressList(array($id))[$id] ?? array()));
+            $progress = TaskQueueService::progressList(array($id))[$id] ?? array();
+            return array('status' => 200, 'id' => $id, 'message' => $prefix . '采集完成。' . self::progressText($progress) . self::skipText($progress));
         }
         if (!$result['attempted']) {
             return array('status' => 202, 'id' => $id, 'message' => $prefix . '已有采集任务正在处理，本次未重复启动；这不代表采集完成，请在后台查看状态。');
@@ -92,7 +93,10 @@ class CollectionScheduleService
         if (!isset($data['page']['pagecount'])) throw new \RuntimeException('获取来源内容失败：' . $code . '，第 ' . $page . ' 页');
         $total = min(max(0, (int)$data['page']['pagecount']), 5000);
         if ($page <= $total) {
-            $lines = $article ? ApiExecutionService::importArtData($data, $code, true) : ApiExecutionService::importVideoData($data, $code);
+            $skipped = array();
+            $lines = $article ? ApiExecutionService::importArtData($data, $code, true, $skipped)
+                : ApiExecutionService::importVideoData($data, $code, null, null, $skipped);
+            $progress = self::addSkipped($progress, (array)$skipped);
             \App::fire('addon.hook.collect.page', array('code' => $code, 'page' => $page, 'lines' => count((array)$lines)));
             $progress['done']++;
         }
@@ -114,5 +118,45 @@ class CollectionScheduleService
         if (!$progress) return '';
         return '已采集 ' . (int)($progress['done'] ?? 0) . ' 页'
             . (!empty($progress['complete']) ? '。' : '，下次从第 ' . (int)($progress['page'] ?? 1) . ' 页继续。');
+    }
+
+    /** 累计各页未入库条数：confirm=旧绑定待确认，origin=历史来源待确认，unbound=未绑定分类，player=线路没有对应播放器。 */
+    public static function addSkipped(array $progress, array $skipped): array
+    {
+        $total = array();
+        foreach (array('confirm', 'origin', 'unbound', 'player') as $key) {
+            $total[$key] = (int)($progress['skipped'][$key] ?? 0) + (int)($skipped[$key] ?? 0);
+        }
+        $progress['skipped'] = $total;
+        return $progress;
+    }
+
+    /** 未入库原因；没有跳过时返回空串。 */
+    public static function skipText(array $progress): string
+    {
+        $labels = array(
+            'confirm' => ' 条的分类绑定待确认，请打开“配置采集”重新核对分类',
+            'origin' => ' 条的历史来源待确认，请到视频管理的分类核对确认',
+            'unbound' => ' 条属于未绑定分类',
+            'player' => ' 条的源站线路在本站没有对应播放器，请打开“配置采集”核对播放器',
+        );
+        $parts = array();
+        foreach ($labels as $key => $label) {
+            $count = (int)($progress['skipped'][$key] ?? 0);
+            if ($count > 0) $parts[] = $count . $label;
+        }
+        return $parts ? '未入库：' . implode('；', $parts) . '。' : '';
+    }
+
+    /** 需要站长处理的跳过写入错误日志；同一来源每小时最多一条。主动不绑定的分类不记。 */
+    public static function logSkipped(string $code, array $skipped): void
+    {
+        unset($skipped['unbound']);
+        $text = self::skipText(array('skipped' => $skipped));
+        if ($text === '') return;
+        $key = 'collect_skip_' . md5($code);
+        if (cache_get($key)) return;
+        cache_set($key, 1, 3600);
+        xn_log('collect skipped, source ' . $code . ', current page: ' . $text, 'task_error');
     }
 }

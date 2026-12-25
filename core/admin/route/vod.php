@@ -36,18 +36,20 @@ switch ($action) {
                     'data'=>\App\Service\Admin\VodCategoryReviewService::listing($reviewCode, admin_param_int('page', 1, 1), (bool)admin_param_int('all', 0, 0, 1))], JSON_UNESCAPED_UNICODE);
             } catch (\Throwable $e) {
                 xn_log('video category review: ' . $e->getMessage(), 'category_review_error');
-                message(1, xn_h($e instanceof \PDOException ? '保存失败，请重试；当前页未提交' : $e->getMessage()));
+                message(1, $e instanceof \PDOException ? '保存失败，请重试；当前页未提交' : $e->getMessage());
             }
             exit;
         } else message(1, lang('method_error'));
         break;
     case 'list':
         if ('GET' == $method) {
+            \App\Service\System\ContentSchema::ensure();
             $filters = array(
                 'cid' => admin_param_int('cid', 0, 0),
                 'page' => admin_param_int('page', 1, 1),
                 'pagesize' => admin_param_int('pagesize', 20, 10, 100),
                 'sticky' => admin_param_int('sticky', -1, -1, 1),
+                'status' => admin_param_int('status', -1, -1, 2),
                 'range' => admin_param_text('range', '', 16),
             );
             // 修复：列表页工具栏「关键词」表单提交到 vod-list（不是 vod-search），此前 list 分支不读 keyword，
@@ -70,6 +72,7 @@ switch ($action) {
                 'page' => admin_param_int('page', 1, 1),
                 'pagesize' => admin_param_int('pagesize', 20, 10, 100),
                 'sticky' => admin_param_int('sticky', -1, -1, 1),
+                'status' => admin_param_int('status', -1, -1, 2),
                 'range' => admin_param_text('range', '', 16),
             ));
             extract($data, EXTR_SKIP);
@@ -97,7 +100,12 @@ switch ($action) {
         message($result['code'], $result['message']);
         break;
      case 'posterlist':
-         $data = \App\Service\Admin\VodEditService::posterListPage(admin_param_int('page', 1, 1), 20, $uid);
+         $data = \App\Service\Admin\VodEditService::posterListPage(
+             admin_param_int('page', 1, 1),
+             20,
+             $uid,
+             admin_param_text('keyword', '', 100) // 原生 GET 表单值已由 PHP 解码，不能再 xn_urldecode
+         );
          extract($data, EXTR_SKIP);
          include _include(ADMIN_PATH . 'html/vod_poster.html');
         break;

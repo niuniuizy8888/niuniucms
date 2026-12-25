@@ -20,6 +20,7 @@
                                 <th class="text-center" style="width:80px;">组ID</th>
                                 <th>视频名称</th>
                                 <th class="text-center" style="width:100px;">重复数量</th>
+                                <th style="width:200px;">发布状态</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -31,9 +32,10 @@
                                 <td class="text-center"><?php echo intval($group['group_vid']);?></td>
                                 <td><?php echo xn_h(html_entity_decode((string)$group['name'], ENT_QUOTES, 'UTF-8'));?></td>
                                 <td class="text-center"><span class="badge bg-danger"><?php echo intval($group['count']);?></span></td>
+                                <td><?php foreach ((array)$group['states'] as $state => $num) { ?><span class="badge <?php echo 0 === $state ? 'bg-success' : 'bg-secondary'; ?> me-1"><?php echo xn_h((\App\Service\Admin\VodManageService::STATUS_NAMES[$state] ?? '其他') . ' ' . $num); ?></span><?php } ?></td>
                             </tr>
                             <?php }} else { ?>
-                            <tr><td colspan="4"><div class="empty-state">
+                            <tr><td colspan="5"><div class="empty-state">
                                 <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
                                 <h4>没有发现重复视频</h4>
                             </div></td></tr>
@@ -63,7 +65,7 @@ function batchMerge(type) {
     var ruleLabel = (type === 'max') ? '保留最大 VID 记录（合并其余重复项播放源并移除重复记录）' : '保留最小 VID 记录（合并其余重复项播放源并移除重复记录）';
     window.nnConfirm({
         title: '确认批量合并重复视频？',
-        message: '已勾选 ' + groups.length + ' 组同名视频。\n合并策略：' + ruleLabel,
+        message: '已勾选 ' + groups.length + ' 组同名视频。\n合并策略：' + ruleLabel + '\n组内只要有一部已发布，合并后就是已发布。',
         tone: 'warning',
         confirmText: '确认合并'
     }, function () {
@@ -75,8 +77,9 @@ function batchMerge(type) {
         }, function (code, message) {
             if (code == 0) {
                 var cleanMsg = String(message || '').replace(/<[^>]*>/g, '').trim() || ('成功合并 ' + groups.length + ' 组视频');
-                if (window.showToast) window.showToast(cleanMsg, 'success', 2000);
-                setTimeout(function () { window.location.reload(); }, 700);
+                var partial = cleanMsg.indexOf('没有合并') !== -1;
+                if (window.showToast) window.showToast(cleanMsg, partial ? 'warning' : 'success', partial ? 8000 : 2000);
+                setTimeout(function () { window.location.reload(); }, partial ? 8000 : 700);
             } else {
                 $btns.prop('disabled', false);
                 $.alert(message || '合并失败');

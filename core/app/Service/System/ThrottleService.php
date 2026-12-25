@@ -40,6 +40,43 @@ class ThrottleService
     }
 
     /**
+     * 只读探查当前窗口是否仍未触顶（不递增计数；用于登录前判断失败计数是否已满，只在真正验密失败时才调 check() 累加）。
+     * @return bool true=尚未触顶（当前已累计次数 < $maxAttempts）；false=已达或超过上限
+     */
+    public static function peek(string $scene, string $key, int $maxAttempts = 5, int $window = 300): bool
+    {
+        $rateKey = 'throttle_' . $scene . '_' . md5((string)$key);
+        $now = intval(_SERVER('time')) ?: time();
+
+        if (function_exists('apcu_fetch')) {
+            $ok = false;
+            $val = apcu_fetch($rateKey, $ok);
+            if ($ok && is_int($val)) {
+                return $val < $maxAttempts;
+            }
+        }
+        $dir = self::$storeDir !== null
+            ? self::$storeDir
+            : ((defined('APP_PATH') ? APP_PATH : dirname(dirname(dirname(dirname(__DIR__)))) . '/') . 'runtime/throttle');
+        $file = $dir . '/' . md5($rateKey . '|' . $window) . '.cnt';
+        if (is_file($file)) {
+            $raw = (string)@file_get_contents($file);
+            $state = $raw !== '' ? @unserialize($raw, array('allowed_classes' => false)) : false;
+            if (is_array($state) && isset($state['first'], $state['count']) && $now >= intval($state['first']) && ($now - intval($state['first'])) <= $window) {
+                return intval($state['count']) < $maxAttempts;
+            }
+            return true;
+        }
+        if (function_exists('cache_get')) {
+            $data = cache_get($rateKey);
+            if (is_array($data) && isset($data['first'], $data['count']) && ($now - intval($data['first'])) <= $window) {
+                return intval($data['count']) < $maxAttempts;
+            }
+        }
+        return true;
+    }
+
+    /**
      * APCu 原子计数：add(0) 建窗 + inc(+1) 递增
      * 判定原则：仅当本进程内首次调用成功读写才启用 APCu 通道；任何 False 立即永久回退文件层
      * （避免「键不存在被当作放行」造成限流静默失效，如 apc.enabled=0/CLI 未启用场景）
@@ -108,6 +145,8 @@ class ThrottleService
         fflush($fp);
         @flock($fp, LOCK_UN);
         fclose($fp);
+        // 清理按「修改时间超过 1 小时」判断：更长的窗口把修改时间后移，保证窗口内不被删
+        if ($window > 3600) @touch($file, $now + $window - 3600);
         // 概率清理过期计数文件（1% 概率，每次最多扫描 200 个），防 runtime/throttle/*.cnt 长期堆积耗尽 inode
         if (mt_rand(1, 100) === 1) {
             self::gcCountFiles($dir, $now);

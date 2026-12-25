@@ -30,11 +30,12 @@ if ($method === 'POST') {
                 if (intval($gid) !== 1) {
                     $submittedBackend = isset($input['backend']) ? trim((string)$input['backend']) : '';
                     $storedStorage = \App\Service\System\AttachmentStorage::settings();
-                    $ftpKeys = ['host', 'port', 'user', 'password', 'directory', 'public_url', 'passive', 'tls', 'keep_local', 'timeout'];
                     $touchesFtp = ($submittedBackend === 'ftp') || (($storedStorage['backend'] ?? 'local') === 'ftp');
                     if (!$touchesFtp) {
-                        foreach ($ftpKeys as $fk) {
-                            if (array_key_exists($fk, $input) && trim((string)$input[$fk]) !== '' && (string)$input[$fk] !== (string)($storedStorage[$fk] ?? '')) {
+                        // 非超管页面上 host/user/password/public_url 均为空，仅当显式填入这些 FTP 凭据字段时才视为尝试改 FTP；
+                        // 不再拿已脱敏的默认值 port/directory/passive/tls/timeout 比对存储值（既消除布尔探测，也不误杀 local_url 保存）。
+                        foreach (['host', 'user', 'password', 'public_url'] as $fk) {
+                            if (array_key_exists($fk, $input) && trim((string)$input[$fk]) !== '') {
                                 $touchesFtp = true;
                                 break;
                             }
@@ -45,6 +46,8 @@ if ($method === 'POST') {
                     }
                     // 非超管仅允许更新 local_url，彻底阻断借 backend=local 篡改隐藏 FTP 参数
                     $input = ['backend' => 'local', 'local_url' => (string)($input['local_url'] ?? '')];
+                } else {
+                    $input = \App\Service\System\AttachmentStorage::fromForm($input);
                 }
                 \App\Service\System\AttachmentStorage::save($input);
                 $result = ['message'=>'存储设置已保存，已有图片不会自动迁移'];
@@ -53,7 +56,7 @@ if ($method === 'POST') {
                 if (intval($gid) !== 1) {
                     throw new \RuntimeException('仅超级管理员可测试 FTP 远程连接');
                 }
-                $result = ['message'=>\App\Service\System\AttachmentStorage::probe($input, !empty($_POST['upload']))];
+                $result = ['message'=>\App\Service\System\AttachmentStorage::probe(\App\Service\System\AttachmentStorage::fromForm($input), !empty($_POST['upload']))];
                 break;
             case 'preview':
                 if (intval($gid) !== 1 && trim((string)($input['target'] ?? '')) === 'ftp') {
@@ -78,8 +81,28 @@ if ($method === 'POST') {
                 }
                 $result = \App\Service\System\AttachmentJobService::step($id);
                 break;
-            case 'status': $result = \App\Service\System\AttachmentJobService::status($id); break;
-            case 'details': $result = \App\Service\System\AttachmentJobService::details($id,$input); break;
+            case 'status':
+                if (intval($gid) !== 1) {
+                    \App\Service\System\AttachmentSchema::ensure();
+                    $jobOptRaw = \App\Service\System\AttachmentSchema::sql('SELECT options FROM ' . \App\Service\System\AttachmentSchema::table('attachment_jobs') . ' WHERE id=?', [$id])->fetchColumn();
+                    $jobOpt = is_string($jobOptRaw) ? json_decode($jobOptRaw, true) : null;
+                    if (($jobOpt['target'] ?? '') === 'ftp') {
+                        throw new \RuntimeException('仅超级管理员可查看 FTP 远程同步任务');
+                    }
+                }
+                $result = \App\Service\System\AttachmentJobService::status($id);
+                break;
+            case 'details':
+                if (intval($gid) !== 1) {
+                    \App\Service\System\AttachmentSchema::ensure();
+                    $jobOptRaw = \App\Service\System\AttachmentSchema::sql('SELECT options FROM ' . \App\Service\System\AttachmentSchema::table('attachment_jobs') . ' WHERE id=?', [$id])->fetchColumn();
+                    $jobOpt = is_string($jobOptRaw) ? json_decode($jobOptRaw, true) : null;
+                    if (($jobOpt['target'] ?? '') === 'ftp') {
+                        throw new \RuntimeException('仅超级管理员可查看 FTP 远程同步任务明细');
+                    }
+                }
+                $result = \App\Service\System\AttachmentJobService::details($id,$input);
+                break;
             case 'references': $result = \App\Service\System\AttachmentService::references($id); break;
             case 'pause': case 'resume': case 'stop': case 'retry':
                 if (intval($gid) !== 1) {
@@ -102,7 +125,12 @@ if ($method === 'POST') {
                 }
                 $result = \App\Service\System\AttachmentService::delete($id);
                 break;
-            case 'overview': $result = \App\Service\System\AttachmentJobService::overview($input); break;
+            case 'overview':
+                $result = \App\Service\System\AttachmentJobService::overview($input);
+                if (intval($gid) !== 1 && isset($result['jobs']) && is_array($result['jobs'])) {
+                    $result['jobs'] = array_values(array_filter($result['jobs'], static fn($j) => (($j['options']['target'] ?? '') !== 'ftp')));
+                }
+                break;
             default: throw new \InvalidArgumentException('操作无效');
         }
         if (!in_array($op,['preview','step','status','details','references','overview'],true)) admin_audit_log('attachment_'.$op, ['id'=>$id]);
@@ -129,9 +157,29 @@ if ($method === 'POST') {
     }
     exit;
 }
-bull_token_set($uid, 'admin_attachment');
-$safe_token = bull_token_get($uid, 'admin_attachment');
+$safe_token = bull_token_set($uid, 'admin_attachment');
 $storage = \App\Service\System\AttachmentStorage::settings();
 $attachment_data = \App\Service\System\AttachmentJobService::overview([]);
+if (intval($gid) !== 1) {
+    // 非超管不暴露超管配置的 FTP 服务器元数据、FTP 任务及图片机器凭据
+    $storage['host'] = '';
+    $storage['port'] = 21;
+    $storage['user'] = '';
+    $storage['directory'] = '/';
+    $storage['public_url'] = '';
+    $storage['passive'] = true;
+    $storage['tls'] = false;
+    $storage['keep_local'] = true;
+    $storage['timeout'] = 15;
+    $storage['has_password'] = false;
+    if (isset($attachment_data['jobs']) && is_array($attachment_data['jobs'])) {
+        $attachment_data['jobs'] = array_values(array_filter($attachment_data['jobs'], static fn($j) => (($j['options']['target'] ?? '') !== 'ftp')));
+    }
+}
+// 用单独的变量，不改写全局 $catelist（公共头尾模板也会读它）
+$attach_catelist = cate_list_cache();
+is_array($attach_catelist) || $attach_catelist = [];
+// 单页（category=2）没有视频和文章，不作为筛选项。
+$attach_catelist = array_filter($attach_catelist, static fn($c) => 2 !== (int)($c['category'] ?? 0));
 $header = ['title'=>'附件管理'];
 include _include(ADMIN_PATH . 'html/attachment.html');

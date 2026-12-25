@@ -12,13 +12,11 @@ class CategoryManageService
      */
     public static function listPage(array $catelist, int $uid): array
     {
-        $tree = category_tree($catelist);
+        $tree = \App\Service\Content\CateService::categoryTree($catelist);
         return array(
             'arrlist' => $tree,
             'categoryRows' => self::categoryRows((array)$tree),
             'safe_token' => bull_token_set($uid, 'admin_cate'),
-            // 导入/清空分类为独立 POST 场景，需单独生成场景 token
-            'import_token' => bull_token_set($uid, 'admin_api_import'),
             'del_token' => bull_token_set($uid, 'admin_api_catedel'),
             // 「清空分类」确认框要报出真实爆炸半径（栏目数 / 挂着的内容数）
             'cate_total' => \App\Repository\RepositoryFactory::cate()->count(),
@@ -41,16 +39,19 @@ class CategoryManageService
     {
         // $withContent=TRUE：编辑页必须拿到单页正文，否则表单正文为空，保存即清空原有内容（数据丢失）。
         // 列表/全局 catelist 口径刻意不含 content 大列（见 CateService::findFmt）。
-        $_cate = cate_read($cid, TRUE);
+        $_cate = \App\Service\Content\CateService::read(intval($cid), TRUE);
         empty($_cate) and message(-1, lang('cate_not_exists'));
 
-        foreach (array('name', 'seo_title', 'seo_key') as $_k) {
+        foreach (array('name', 'seo_title', 'seo_key', 'seo_des') as $_k) {
             isset($_cate[$_k]) and $_cate[$_k] = html_entity_decode((string)$_cate[$_k], ENT_QUOTES, 'UTF-8');
         }
-        array_htmlspecialchars($_cate);
+        foreach ($_cate as &$_cv) {
+            if (is_string($_cv)) $_cv = htmlspecialchars($_cv, ENT_QUOTES, 'UTF-8');
+        }
+        unset($_cv);
         return array(
             '_cid' => $cid,
-            'arrlist' => self::categoryRows((array)category_tree($catelist), $cid),
+            'arrlist' => self::categoryRows((array)\App\Service\Content\CateService::categoryTree($catelist), $cid),
             'name' => $_cate['name'],
             'seo_title' => $_cate['seo_title'],
             'seo_key' => $_cate['seo_key'],
@@ -73,7 +74,7 @@ class CategoryManageService
      * @param int $uid 当前管理员 uid
      * @return array<int> 本次提交过的 cid 列表（未校验存在性；审计日志 cate_rank 记同一列表）
      */
-    public static function rank(int $uid): array
+    public static function rank(int $uid): array|false
     {
         self::verifyAdminToken($uid);
 
@@ -85,8 +86,10 @@ class CategoryManageService
         $changed = array();
         foreach ($cidarr as $k => $v) {
             $cid = intval($k);
-            $rank = intval(array_value($rankarr, $k));
-            cate_update($cid, array('rank' => $rank));
+            $rank = max(0, min(65535, intval(array_value($rankarr, $k))));
+            if (FALSE === \App\Service\Content\CateService::update(intval($cid), array('rank' => $rank))) {
+                return FALSE;
+            }
             $changed[] = $cid;
         }
 
@@ -103,13 +106,13 @@ class CategoryManageService
     public static function create(int $uid): int
     {
         $payload = self::adminPayload($uid);
-        $cid = cate_create($payload);
+        $cid = \App\Service\Content\CateService::create($payload);
         // ⚠ 写失败 fail-closed（复核修正）：旧库缺 `content` 列时 INSERT 会 1054，被 prepare_execute
         //   吞成「0 行」⇒ 旧实现照样回 0，路由层再报「分类创建成功」。现在显式中断。
         if (empty($cid)) {
             message(-1, lang('create_failed'));
         }
-        !empty($payload['cup']) and cate_update(intval($payload['cup']), array('son+' => 1));
+        !empty($payload['cup']) and \App\Service\Content\CateService::update(intval($payload['cup']), array('son+' => 1));
         admin_audit_log('cate_create', array('name' => $payload['name'], 'cid' => $cid));
         return intval($cid);
     }
@@ -123,10 +126,16 @@ class CategoryManageService
     public static function update(int $uid): int
     {
         $cid = admin_param_int('cid', 0, 0);
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         empty($cate) and message(-1, lang('cate_not_exists'));
 
         $payload = self::adminPayload($uid, $cid);
+        // 有下级分类时：任何一级都不能改成单页（2）或更换内容类型，频道（1）也不能移到别的分类下
+        if (!empty($cate['son']) && (2 === intval($payload['category'])
+            || (1 === intval($cate['category']) && 1 !== intval($payload['category']))
+            || intval($payload['model']) !== intval($cate['model']))) {
+            throw new \DomainException('该分类还有下级分类，不能改成单页或更换内容类型，频道也不能移到其他分类下；请先调整下级分类');
+        }
         $oldCup = intval($cate['cup']);
         $newCup = intval($payload['cup']);
 
@@ -134,7 +143,7 @@ class CategoryManageService
         //   前者必须让管理员看到失败，否则「编辑成功」但正文/SEO 一个字都没改。
         //   注：影响行数为 0 也可能是「提交内容与库内完全一致」（MySQL 语义），故只在**列缺失类**
         //   失败上中断：这里用 FALSE（语句失败）与「写入后回读校验」两条判据。
-        $affected = cate_update($cid, $payload);
+        $affected = \App\Service\Content\CateService::update(intval($cid), $payload);
         if (false === $affected) {
             message(-1, lang('save_failed'));
         }
@@ -145,22 +154,26 @@ class CategoryManageService
             $verify = \App\Repository\RepositoryFactory::cate()->findOne(array('cid' => $cid));
             if (!is_array($verify) || !array_key_exists('content', $verify)
                 || (string)($verify['content'] ?? '') !== (string)$payload['content']) {
-                xn_log('cate update verify failed: cid=' . $cid . '（多为存量库缺 cate.content 列，需执行 .skills/deploy/schema-migrate-cate-recycle.sql）', 'cate_error');
+                xn_log('cate update verify failed: cid=' . $cid . '（多为存量库缺 cate.content 列，需执行升级迁移 SQL 补齐字段）', 'cate_error');
                 message(-1, lang('save_failed'));
             }
         }
         if ($oldCup !== $newCup) {
-            !empty($oldCup) and cate_update($oldCup, array('son-' => 1));
-            !empty($newCup) and cate_update($newCup, array('son+' => 1));
+            !empty($oldCup) and \App\Service\Content\CateService::update(intval($oldCup), array('son-' => 1));
+            !empty($newCup) and \App\Service\Content\CateService::update(intval($newCup), array('son+' => 1));
         }
 
+        // 影片、文章的单行缓存里带着分类名和按别名生成的网址
+        if ((string)$cate['name'] !== (string)$payload['name'] || (string)($cate['alias'] ?? '') !== (string)($payload['alias'] ?? '')) {
+            foreach (array('vod_read_ver', 'art_read_ver') as $versionKey) cache_shared_set($versionKey, bin2hex(random_bytes(8)), 0);
+        }
         admin_audit_log('cate_update', array('cid' => $cid, 'name' => $payload['name']));
         return $cid;
     }
 
     /**
      * 删除分类（POST + safe_token 'admin_cate' + managecate 门禁）。
-     * 前置守卫：分类下有视频（video_vid_find_by_cid 取样）或有子分类（son>0）即 message(-1) 拒删；
+     * 前置守卫：分类下有视频（含未发布，主表取样）或有子分类（son>0）即 message(-1) 拒删；
      * 通过后清 vod/vodVid 中该 cid 的行（守卫下通常为空，属纵深防御）、cate_delete 删行并失效缓存，
      * 再剔除采集绑定 $conf['bind'] 中该分类名的映射并 kv_set 落盘。
      * 注意：守卫只查视频，文章类栏目挂文不被拦截（已登记可疑点，见批次汇报）。
@@ -173,17 +186,21 @@ class CategoryManageService
         self::verifyAdminToken($uid);
 
         $cid = admin_param_int('cid', 0, 0);
-        $cate = cate_read($cid);
+        $cate = \App\Service\Content\CateService::read(intval($cid));
         empty($cate) and message(-1, lang('cate_not_exists'));
 
-        $videolist = video_vid_find_by_cid($cid, 1, 20);
-        empty($videolist) || message(-1, lang('cate_delete_video_before_delete_cate'));
+        // 查主表：索引不含未发布影片，漏掉的话下面会把它们直接删掉
+        $videolist = \App\Repository\RepositoryFactory::vod()->find(array('cid' => $cid), array('vid' => 1), 1, 1, 'vid', array('vid'));
+        $artlist = \App\Service\Content\ArtService::indexIdsByCid($cid, 1, 1, TRUE, 'aid', array('aid'));
+        if (!empty($videolist) || !empty($artlist)) {
+            message(-1, !empty($videolist) ? lang('cate_delete_video_before_delete_cate') : '该分类下仍有文章，请先删除或转移文章后再删除分类');
+        }
         !empty($cate['son']) and message(-1, lang('cate_please_delete_sub_cate'));
 
         \App\Repository\RepositoryFactory::vod()->delete(array('cid' => $cid));
         \App\Repository\RepositoryFactory::vodVid()->delete(array('cid' => $cid));
         // 复核修正：底部分类删除失败（语句失败/行已被并发删除）不再静默当成功
-        if (FALSE === cate_delete($cid)) {
+        if (FALSE === \App\Service\Content\CateService::delete(intval($cid))) {
             message(-1, lang('save_failed'));
         }
 
@@ -206,17 +223,19 @@ class CategoryManageService
     public static function createAjax(array $payload, bool $canCreateCategories = false): array
     {
         if (!$canCreateCategories) return array('success' => false, 'msg' => lang('user_group_insufficient_privilege'));
-        $name = filter_all_html($payload['type_name'] ?? '');
+        $name = trim(filter_all_html($payload['type_name'] ?? ''));
         empty($name) and message(1, lang('data_empty_to_last_step'));
 
-        $cate_arr = arrlist_key_values(cate_list_cache(), 'name', 'cid');
+        $cate_arr = arrlist_key_values(\App\Service\Content\CateService::listCache(), 'name', 'cid');
         // 分类名统一转义入库（与 buildCategoryTree 同口径），查重按原名/转义名双查兼容存量
         $name_esc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
         if (isset($cate_arr[$name]) || isset($cate_arr[$name_esc])) {
             return array('success' => false, 'msg' => lang('cate_not_exist'));
         }
 
-        self::createCategory($payload, $name);
+        if (self::createCategory($payload, $name) <= 0) {
+            return array('success' => false, 'msg' => lang('create_failed'));
+        }
         admin_audit_log('api_newcreate', array('code' => $payload['code'] ?? '', 'name' => $name));
         return array('success' => true, 'msg' => '创建成功');
     }
@@ -230,9 +249,11 @@ class CategoryManageService
     public static function createVideo(array $payload, bool $canCreateCategories = false): array
     {
         if (!$canCreateCategories) return array('success' => false, 'msg' => lang('user_group_insufficient_privilege'));
-        $name = filter_all_html($payload['name'] ?? '');
+        $name = trim(filter_all_html($payload['name'] ?? ''));
         empty($name) and message(1, lang('data_empty_to_last_step'));
-        self::createCategory($payload, $name);
+        if (self::createCategory($payload, $name) <= 0) {
+            return array('success' => false, 'msg' => lang('create_failed'));
+        }
         \App\Service\Collection\ApiBindService::autoBindAll($payload['code'] ?? '', $payload['api'] ?? '');
         admin_audit_log('api_create', array('code' => $payload['code'] ?? '', 'name' => $name));
         return array('success' => true, 'msg' => '分类创建成功');
@@ -247,11 +268,13 @@ class CategoryManageService
     public static function createArt(array $payload, bool $canCreateCategories = false): array
     {
         if (!$canCreateCategories) return array('success' => false, 'msg' => lang('user_group_insufficient_privilege'));
-        $name = filter_all_html($payload['name'] ?? '');
+        $name = trim(filter_all_html($payload['name'] ?? ''));
         empty($name) and message(1, lang('data_empty_to_last_step'));
         // 文章采集建类固定写入文章模型，避免前端漏传/误传时落到视频模型。
         $payload['model'] = 1;
-        self::createCategory($payload, $name);
+        if (self::createCategory($payload, $name) <= 0) {
+            return array('success' => false, 'msg' => lang('create_failed'));
+        }
         \App\Service\Collection\ApiArtService::autoBindAll($payload['code'] ?? '', $payload['api'] ?? '');
         admin_audit_log('api_art_create', array('code' => $payload['code'] ?? '', 'name' => $name));
         return array('success' => true, 'msg' => '分类创建成功');
@@ -260,7 +283,7 @@ class CategoryManageService
     /**
      * 统一建类内核（createAjax/createVideo/createArt 共用）——入库转义口径的落点：
      * name/seo_title/seo_key 走 filter_all_html + htmlspecialchars(ENT_QUOTES)，seo_des 走 xn_html_safe
-     * （前台导航裸 echo 依赖此处，见 CLAUDE.md「安全红线·转义分层」）。
+     * （前台导航裸 echo 依赖此处入库转义）。
      * alias 由 uniq_id() 生成并校验保留字/重复；语义注意：$payload['category'] 非 0 时被重载为
      * **父频道 cid**（0 时父级取 fup），实际入库行 category 恒为 0（子栏目）。
      * 校验失败一律 message() 中断（fail-closed）。
@@ -272,13 +295,13 @@ class CategoryManageService
     {
         $time = _SERVER('time');         global $alias_reservation;
 
-        // 统一入库口径：分类名/SEO 短文本转义（filter_all_html 去标签但保留引号，meta content 与导航裸 echo 属性上下文会逃逸）
-        $name = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
-        $seo_des = xn_html_safe($payload['seo_des'] ?? '');
+        // 统一入库口径：分类名/SEO 短文本转义并按列宽（name=60, seo_*=255）安全截断防 MySQL 8 1406
+        $name = \App\Service\Content\VideoService::fitText(htmlspecialchars($name, ENT_QUOTES, 'UTF-8'), 60);
+        $seo_des = \App\Service\Content\VideoService::fitText(xn_html_safe($payload['seo_des'] ?? ''), 255);
         $nav_display = intval($payload['nav_display'] ?? 0);
         $model = intval($payload['model'] ?? 0);
-        $seo_title = htmlspecialchars(filter_all_html((string)($payload['seo_title'] ?? '')), ENT_QUOTES, 'UTF-8');
-        $seo_key = htmlspecialchars(filter_all_html((string)($payload['seo_key'] ?? '')), ENT_QUOTES, 'UTF-8');
+        $seo_title = \App\Service\Content\VideoService::fitText(htmlspecialchars(trim(filter_all_html((string)($payload['seo_title'] ?? ''), true)), ENT_QUOTES, 'UTF-8'), 255);
+        $seo_key = \App\Service\Content\VideoService::fitText(htmlspecialchars(trim(filter_all_html((string)($payload['seo_key'] ?? ''), true)), ENT_QUOTES, 'UTF-8'), 255);
         $category = intval($payload['category'] ?? 0);
         $alias = uniq_id();
         if (0 == $category) {
@@ -311,13 +334,16 @@ class CategoryManageService
             'alias' => $alias,
         );
         $_fid = \App\Repository\RepositoryFactory::cate()->insert($arr);
+        if (empty($_fid)) {
+            return 0;
+        }
         $cup and \App\Repository\RepositoryFactory::cate()->update(array('cid' => $cup), array('son+' => 1));
-        cate_list_cache_delete();
+        \App\Service\Content\CateService::deleteCache();
         return intval($_fid);
     }
 
     /**
-     * 后台增/改分类的统一取参与校验（CLAUDE.md「开发约定·后台参数与门禁」写操作三件套的 Service 侧落点）：
+     * 后台增/改分类的统一取参与校验：
      * verifyAdminToken CSRF 复核 → admin_param_int/text 取参 → 入库转义（同 createCategory 口径）→
      * 父级存在性/自环检查 → alias 格式、保留字、重复校验（$currentCid>0 时允许别名自用自己）。
      * 有任一校验不过即 message() 中断，返回的 payload 必是合法可写形态。
@@ -331,15 +357,15 @@ class CategoryManageService
 
         self::verifyAdminToken($uid);
 
-        // 与采集建类链统一「入库=转义」口径（filter_all_html 去标签但保留引号，属性上下文会逃逸）
-        $name = htmlspecialchars(filter_all_html(admin_param_text('name')), ENT_QUOTES, 'UTF-8');
+        // 与采集建类链统一「入库=转义」口径并按列宽（name=60, seo_*=255）安全截断防 MySQL 8 1406
+        $name = \App\Service\Content\VideoService::fitText(htmlspecialchars(trim(filter_all_html(admin_param_text('name', '', 255))), ENT_QUOTES, 'UTF-8'), 60);
         empty($name) and message(1, lang('data_empty_to_last_step'));
 
-        $seoDes = xn_html_safe(admin_param_text('seo_des', '', 500));
+        $seoDes = \App\Service\Content\VideoService::fitText(xn_html_safe(admin_param_text('seo_des', '', 500)), 255);
         $navDisplay = admin_param_int('nav_display', 0, 0, 1);
-        $model = admin_param_int('model', 0, 0);
-        $seoTitle = htmlspecialchars(filter_all_html(admin_param_text('seo_title', '', 255)), ENT_QUOTES, 'UTF-8');
-        $seoKey = htmlspecialchars(filter_all_html(admin_param_text('seo_key', '', 255)), ENT_QUOTES, 'UTF-8');
+        $model = admin_param_int('model', 0, 0, 1);
+        $seoTitle = \App\Service\Content\VideoService::fitText(htmlspecialchars(trim(filter_all_html(admin_param_text('seo_title', '', 255), true)), ENT_QUOTES, 'UTF-8'), 255);
+        $seoKey = \App\Service\Content\VideoService::fitText(htmlspecialchars(trim(filter_all_html(admin_param_text('seo_key', '', 255), true)), ENT_QUOTES, 'UTF-8'), 255);
         $parentCid = admin_param_int('category', 0, 0);
         $alias = filter_all_html(admin_param_text('alias', '', 50));
         // 栏目类型（审查修复轮 A4 单页实现）：1=频道（默认），2=单页。单页强制顶级、无子栏目，
@@ -357,7 +383,7 @@ class CategoryManageService
             if (!preg_match('#^[A-Za-z0-9_]+$#', $seoDes)) {
                 message('seo_des', lang('seo_des_invalid'));
             }
-            foreach ((array)cate_list_cache() as $_c) {
+            foreach ((array)\App\Service\Content\CateService::listCache() as $_c) {
                 if (intval($_c['cid'] ?? 0) === $currentCid) continue;
                 if (2 === intval($_c['category'] ?? 0) && (string)($_c['seo_des'] ?? '') === $seoDes) {
                     message('seo_des', lang('seo_des_duplicate'));
@@ -370,7 +396,7 @@ class CategoryManageService
             $display = 0;
             $category = 2;
         } elseif ($parentCid > 0) {
-            $parent = cate_read($parentCid);
+            $parent = \App\Service\Content\CateService::read(intval($parentCid));
             empty($parent) and message(-1, lang('cate_not_exists'));
             $currentCid && $parentCid === $currentCid and message(1, lang('data_malformation'));
             $cup = $parentCid;
@@ -384,7 +410,7 @@ class CategoryManageService
 
         !preg_match('#^[\w]*$#i', $alias) and message(1, lang('alias_tips'));
         $aliasReserved = (array)($GLOBALS['alias_reservation'] ?? array());
-        in_array($alias, $aliasReserved) and message('alias', lang('alias_system_reservation'));
+        (in_array($alias, $aliasReserved) || in_array(strtolower($alias), ConfigRuntimeService::RESERVED_DIRS, true)) and message('alias', lang('alias_system_reservation'));
         $aliasList = \App\Service\Content\CateService::aliasCache();
         if ($alias && !empty($aliasList) && isset($aliasList[$alias]) && intval($aliasList[$alias]) !== $currentCid) {
             message('alias', lang('alias_duplicate'));

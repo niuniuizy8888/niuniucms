@@ -26,7 +26,12 @@ function file_replace_var($filepath, $replace = array(), $pretty = FALSE)
 
     // 跨进程互斥锁：串行化同一配置文件的 读→合并→写 周期，防止并发覆盖丢失更新
     $lockDir = defined('APP_PATH') ? (APP_PATH . 'runtime/tmp/') : (rtrim(sys_get_temp_dir(), '/\\') . '/');
-    if (!is_dir($lockDir)) @mkdir($lockDir, 0755, true);
+    if (!is_dir($lockDir)) {
+        @mkdir($lockDir, 0755, true);
+        if (defined('APP_PATH') && function_exists('ensure_dir_deny_htaccess')) {
+            ensure_dir_deny_htaccess($lockDir);
+        }
+    }
     $real = @realpath($filepath);
     $lockPath = $lockDir . 'file_replace_' . sha1($real !== FALSE ? $real : $filepath) . '.lock';
     $lockFp = @fopen($lockPath, 'cb');
@@ -46,7 +51,7 @@ function file_replace_var($filepath, $replace = array(), $pretty = FALSE)
             if (!is_array($arr)) return FALSE;
             $arr = array_merge($arr, $replace);
             $s = "<?php\r\nreturn " . var_export($arr, true) . ";\r\n?>";
-            $bak = $filepath . '.bak.' . getmypid() . '.' . mt_rand(1000, 9999);
+            $bak = $filepath . '.bak.' . getmypid() . '.' . bin2hex(random_bytes(6));
             $hasBak = xn_copy($filepath, $bak);
             $r = file_put_contents_try($filepath, $s);
             if ($r != strlen($s)) {
@@ -67,7 +72,7 @@ function file_replace_var($filepath, $replace = array(), $pretty = FALSE)
             if (empty($arr)) return FALSE;
             $arr = array_merge($arr, $replace);
             $s = xn_json_encode($arr, $pretty);
-            $bak = $filepath . '.bak.' . getmypid() . '.' . mt_rand(1000, 9999);
+            $bak = $filepath . '.bak.' . getmypid() . '.' . bin2hex(random_bytes(6));
             $hasBak = xn_copy($filepath, $bak);
             $r = file_put_contents_try($filepath, $s);
             if ($r != strlen($s)) {
@@ -86,52 +91,6 @@ function file_replace_var($filepath, $replace = array(), $pretty = FALSE)
             @fclose($lockFp);
         }
     }
-}
-
-/**
- * 推导备份文件路径：`file_pre(原路径) . '.backup.' . file_ext(原路径)`，即同目录同名加 .backup 后缀。
- * file_ext() 会把后缀小写、xn_urlencode 清洗、限长 16 并做 `^\w+$` 白名单（不合法落 'attach'）⇒ 备份名不含原始大写/特殊后缀。
- * ⚠ 边界（实测）：路径里没有 `.` 时 file_pre() 的 substr(0, strrpos=FALSE) 归 0 回 ''，
- *   file_ext() 回 'attach' ⇒ 结果退化成当前目录下的 `.backup.attach`（会丢目录与文件名）。
- *   调用方（file_backup 系列）都是带扩展名的配置/数据文件，故未暴露；新增用法注意。
- * @param string $filepath 原文件路径
- * @return string 备份文件路径（纯字符串拼接，不检查文件是否存在）
- */
-function file_backname($filepath)
-{
-    $filepre = file_pre($filepath);
-    $fileext = file_ext($filepath);
-    $s = "$filepre.backup.$fileext";
-    return $s;
-}
-
-
-// 备份文件
-function file_backup($filepath)
-{
-    $backfile = file_backname($filepath);
-    if (is_file($backfile)) return TRUE; // 备份已经存在
-    $r = xn_copy($filepath, $backfile);
-    clearstatcache();
-    return $r && filesize($backfile) == filesize($filepath);
-}
-
-// 还原备份
-function file_backup_restore($filepath)
-{
-    $backfile = file_backname($filepath);
-    $r = xn_copy($backfile, $filepath);
-    clearstatcache();
-    $r && filesize($backfile) == filesize($filepath) && xn_unlink($backfile);
-    return $r;
-}
-
-// 删除备份
-function file_backup_unlink($filepath)
-{
-    $backfile = file_backname($filepath);
-    $r = xn_unlink($backfile);
-    return $r;
 }
 
 /**
@@ -178,7 +137,7 @@ function file_put_contents_try($file, $s, $times = 3)
     while ($times-- > 0) {
         $dir = dirname($file);
         if (!is_dir($dir)) @mkdir($dir, 0755, true);
-        $tmp = $file . '.tmp.' . getmypid() . '.' . mt_rand(100000, 999999);
+        $tmp = $file . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(6));
         $fp = fopen($tmp, 'wb');
         if ($fp && flock($fp, LOCK_EX)) {
             $n = fwrite($fp, $s);
@@ -212,16 +171,12 @@ function file_ext($filename, $max = 16)
     return $ext;
 }
 
-// 文件的前缀，不包含最后一个 .
-function file_pre($filename, $max = 32)
-{
-    return substr($filename, 0, strrpos($filename, '.'));
-}
-
-// 获取路径中的文件名
+// 获取路径中的文件名（兼容无斜杠裸文件名与反斜杠路径）
 function file_name($path)
 {
-    return substr($path, strrpos($path, '/') + 1);
+    $norm = str_replace('\\', '/', (string)$path);
+    $pos = strrpos($norm, '/');
+    return $pos === false ? $norm : substr($norm, $pos + 1);
 }
 
 // 递归遍历目录
@@ -369,6 +324,49 @@ function copy_recusive($src, $dst, &$errors = NULL)
     closedir($dir);
 }
 
+/**
+ * 搬移目录（目标不得已存在，其父目录必须存在）。优先 rename()；
+ * rename() 不能跨文件系统搬目录（Docker 中 runtime/plugins/template 是各自独立的卷），此时改为
+ * 「复制到目标同级临时目录 → 源目录改名让位 → 临时目录就位 → 删除源」。
+ * 任一步失败都清掉临时目录并保留源目录；源目录自身或内部含符号链接时不做复制，直接失败。
+ * @param string $src 源目录
+ * @param string $dst 目标目录
+ * @return bool 成功=TRUE；失败=FALSE（源目录保持原样）
+ */
+function xn_move_dir($src, $dst)
+{
+    $src = rtrim((string)$src, '/');
+    $dst = rtrim((string)$dst, '/');
+    if ('' === $src || '' === $dst || !is_dir($src)) return FALSE;
+    if (file_exists($dst) || is_link($dst) || !is_dir(dirname($dst))) return FALSE;
+    if (@rename($src, $dst)) return TRUE;
+    if (is_link($src)) return FALSE;
+    $iter = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($src, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::SELF_FIRST
+    );
+    foreach ($iter as $f) {
+        if ($f->isLink()) return FALSE;
+    }
+    // 点开头：插件、模板列表都用 glob('*') 扫描，搬移途中不会被当成插件或模板
+    $rand = bin2hex(random_bytes(4));
+    $tmp = dirname($dst) . '/.' . basename($dst) . '.' . $rand . '.new';
+    $old = dirname($src) . '/.' . basename($src) . '.' . $rand . '.old';
+    $errors = array();
+    copy_recusive($src, $tmp, $errors);
+    if (!empty($errors) || !is_dir($tmp) || !@rename($src, $old)) {
+        rmdir_recusive($tmp);
+        return FALSE;
+    }
+    if (!@rename($tmp, $dst)) {
+        @rename($old, $src);
+        rmdir_recusive($tmp);
+        return FALSE;
+    }
+    rmdir_recusive($old);
+    return TRUE;
+}
+
 // 随机字符
 function xn_rand($n = 16)
 {
@@ -425,64 +423,19 @@ function base64_decode_file_data($data)
     return $data;
 }
 
-// 逐行读取
-function bull_import($file)
-{
-    if ($handle = fopen($file, 'r')) {
-        while (!feof($handle)) {
-            yield trim(fgets($handle));
-        }
-        fclose($handle);
-    }
-}
-
-// 计算总行数
-function bull_import_total($file, $key = 'bull_import_total')
-{
-    static $cache = array();
-    if (isset($cache[$key])) return $cache[$key];
-    $count = cache_get($key);
-    if (NULL === $count) {
-        $count = 0;
-        $globs = bull_import($file);
-        while ($globs->valid()) {
-            ++$count;
-            $globs->next(); // 指向下一个
-        }
-        $count and cache_set($key, $count, 300);
-    }
-    return $cache[$key] = $count;
-}
-
 /**
- * 递归收集目录下文件路径到全局 $g_dir_file（深度优先，跳过 . / ..，遇目录继续下钻）。
- * ⚠ 实测行为与「收集全部文件」不符：递归内层调用会在开头把**同一个全局**重新置空
- * （构造 目录A/1.txt + 子目录B/2.txt 时实测只返回 B/2.txt），于是每进入一个子目录，
- * 之前已收集的路径就被丢弃 ⇒ 返回值只含「最后一个被访问的子树」以及其后追加的文件。
- * 需要可靠的全量清单请改用 glob_recursive() 或 PHP 内置 RecursiveDirectoryIterator。
- * 不做符号链接判定、不限制深度与文件数 ⇒ 大目录/软链环有耗时与循环风险。
- * 仓内当前无调用点（仅自身递归），但函数名带 bull_ 前缀、可能被插件按名调用，勿轻易改签名。
- * @param string $path 目录路径；不是目录时返回空数组（全局仍会被重置为 array()）
- * @return array 文件路径列表（形如 path/sub/file.php，键为 0..n）
+ * 确保指定目录内存在 Apache 禁止直接 Web 访问的 .htaccess（幂等，不覆盖已有文件）
  */
-function bull_search_dir($path)
+function ensure_dir_deny_htaccess(string $dir): void
 {
-    global $g_dir_file;
-    // Always reset to empty on each call to prevent stale data from prior calls
-    $g_dir_file = array();
-    if (is_dir($path)) {
-        $paths = scandir($path);
-        foreach ($paths as $val) {
-            $sub_path = $path . '/' . $val;
-            if ('.' == $val || '..' == $val) {
-                continue;
-            } else if (is_dir($sub_path)) {
-                bull_search_dir($sub_path);
-            } else {
-                $g_dir_file[] = $sub_path;
-            }
-        }
-    }
-    return $g_dir_file;
+    $dir = rtrim($dir, "/\\");
+    if ($dir === '' || !is_dir($dir)) return;
+    $ht = $dir . '/.htaccess';
+    if (is_file($ht)) return;
+    $body = "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+        . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n";
+    @file_put_contents($ht, $body, LOCK_EX);
 }
+
+
 

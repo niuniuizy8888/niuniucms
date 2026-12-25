@@ -27,6 +27,14 @@ class ListService
         if (!$cate) {
             return array('found' => false, 'reason' => 'cate_not_found');
         }
+        $visible = \App\Service\Content\ContentVisibilityService::categoryIds();
+        if (!in_array(intval($cid), $visible, true)) {
+            return array('found' => false, 'reason' => 'forbidden', 'cid' => intval($cid), 'cate' => $cate);
+        }
+        // 单页栏目没有列表内容，跳到它自己的 page-<标识> 地址（同 CategoryService::build）
+        if (2 === intval($cate['category'] ?? 0) && '' !== ($pageKey = trim((string)($cate['seo_des'] ?? '')))) {
+            return array('found' => false, 'reason' => 'redirect', 'url' => url('page-' . $pageKey, array(), FALSE));
+        }
 
         $cup = $cate['cup'];
         $sonlist = $cup != 0 ? ($cate_nav[$cup]['sonlist'] ?? null) : null;
@@ -66,7 +74,7 @@ class ListService
             return array(
                 'found' => true, 'type' => 'art', 'cid' => $cid, 'cate' => $cate,
                 'num' => 0, 'page' => 1, 'pagesize' => $pagesize, 'page_url' => $page_url,
-                'items' => array(), 'extra' => array('adlist' => array(), 'sonlist' => $sonlist, 'cup' => $cup),
+                'items' => array(), 'extra' => array('adlist' => AdService::forArea('art'), 'sonlist' => $sonlist, 'cup' => $cup),
             );
         }
         if ($safeHit !== '') {
@@ -80,6 +88,7 @@ class ListService
             $acc = \App\Service\Content\ArtService::countByCid($cid);
             $num = $acc > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $acc;
         }
+        if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
 
         return array(
             'found' => true,
@@ -92,7 +101,7 @@ class ListService
             'page_url' => $page_url,
             'items' => $artlist,
             'extra' => array(
-                'adlist' => array(),
+                'adlist' => AdService::forArea('art'),
                 'sonlist' => $sonlist,
                 'cup' => $cup,
             ),
@@ -148,7 +157,7 @@ class ListService
                 'page_url' => $page_url,
                 'items' => array(),
                 'extra' => array(
-                    'adlist' => array(),
+                    'adlist' => AdService::forArea('list'),
                     'type_urls' => $type_urls,
                     'type_reset' => $type_reset,
                     'sonlist' => $sonlist,
@@ -163,19 +172,14 @@ class ListService
             $page_url = self::listPageUrl($route_list, $cid, $cate, $extra, $conf, $safeHit);
             $ranked = \App\Service\Content\QueryService::rankVideoByHit($safeHit, $cid, $page, $pagesize);
             $num = $ranked['total'];
-            $maxPage = max(1, (int)ceil($num / max(1, $pagesize)));
-            if ($page > $maxPage) {
-                // 越界页钳制到末页（同 CategoryService 口径）
-                $page = $maxPage;
-                $ranked = \App\Service\Content\QueryService::rankVideoByHit($safeHit, $cid, $page, $pagesize);
-            }
+            if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
             $videolist = $ranked['items'];
         } else {
             $page_url = self::listPageUrl($route_list, $cid, $cate, $extra, $conf);
             $vcc = \App\Service\Content\VideoService::countByCid($cid);
             $num = $vcc > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $vcc;
-            // 越界页钳制到末页（同 CategoryService 口径）
-            $page = min(max(1, intval($page)), max(1, (int)ceil($num / max(1, $pagesize))));
+            // 越界页回 404：钳制到末页会让搜索引擎收录无限多个内容相同的页码
+            if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
             $videolist = \App\Service\Content\QueryService::listVideoByCid($cid, $page, $pagesize);
         }
 
@@ -190,7 +194,7 @@ class ListService
             'page_url' => $page_url,
             'items' => $videolist,
             'extra' => array(
-                'adlist' => array(),
+                'adlist' => AdService::forArea('list'),
                 'type_urls' => $type_urls,
                 'type_reset' => $type_reset,
                 'sonlist' => $sonlist,

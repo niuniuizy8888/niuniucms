@@ -15,8 +15,15 @@ class ArticleTagSchema
 
     public static function sql(string $sql, array $args = []): \PDOStatement
     {
-        $stmt = _SERVER('db')->connect()->prepare($sql);
+        $db = _SERVER('db');
+        foreach ($args as $ak => $av) {
+            if (is_bool($av)) $args[$ak] = $av ? 1 : 0;
+        }
+        $stmt = $db->connect()->prepare($sql);
         $stmt->execute($args);
+        if (!preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql) && method_exists($db, 'notifyWrite')) {
+            $db->notifyWrite();
+        }
         return $stmt;
     }
 
@@ -57,11 +64,13 @@ class ArticleTagSchema
         try {
             $state = self::state();
             if (!empty($state['done'])) { self::$ready = true; return $state; }
-            $pdo->exec('CREATE TABLE IF NOT EXISTS ' . self::table('tag_art') . ' (
-                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                tagid INT UNSIGNED NOT NULL, aid INT UNSIGNED NOT NULL,
-                UNIQUE KEY tagid_aid(tagid,aid), KEY aid(aid)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+            if (!function_exists('db_find_table') || !db_find_table($db->tablepre . 'tag_art')) {
+                $pdo->exec('CREATE TABLE IF NOT EXISTS ' . self::table('tag_art') . ' (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    tagid INT UNSIGNED NOT NULL, aid INT UNSIGNED NOT NULL,
+                    UNIQUE KEY tagid_aid(tagid,aid), KEY aid(aid)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+            }
             $deadline = microtime(true) + 2;
             for ($batch = 0; $batch < max(1, min(50, $maxBatches)); ++$batch) {
                 $pdo->beginTransaction();

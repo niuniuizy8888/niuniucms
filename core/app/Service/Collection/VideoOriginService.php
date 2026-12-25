@@ -94,21 +94,22 @@ class VideoOriginService
             $remoteId=self::remoteId($item['vod_id'] ?? 0);
             if ($remoteId) $ids[$remoteId] = $remoteId;
         }
-        $known = $pending = $excluded = $evidence = $rows = $byName = [];
+        $known = $pending = $review = $excluded = $evidence = $rows = $byName = [];
         $v = self::table('vod'); $o = self::table('vod_origin'); $g = self::table('vod_category_guard');
         $fields=array_unique(array_merge(['vid','alias','cid','name','year','douban_id','remarks','play_from','play_url','play_server','play_note'],array_keys(ApiImportService::fastDbDiffLabels())));
         $columns=implode(',',array_map(static fn($field)=>'v.'._SERVER('db')->qi($field),$fields));
         $select = "SELECT $columns,IF(BINARY g.alias=BINARY v.alias AND g.cid=v.cid,g.cid,0) AS _manual_cid FROM $v v LEFT JOIN $g g ON g.vid=v.vid ";
         foreach (array_chunk(array_values($ids), 500) as $chunk) {
             $marks = implode(',', array_fill(0,count($chunk),'?'));
-            $awaiting = self::pendingCondition();
-            $origins = self::sql("SELECT o.remote_id,o.vid,o.verified,o.excluded,o.source_year,o.source_douban_id,$awaiting AS pending FROM $o o JOIN $v v ON v.vid=o.vid AND BINARY v.alias=BINARY o.alias LEFT JOIN $g g ON g.vid=v.vid WHERE o.source=? AND o.remote_id IN ($marks) ORDER BY o.checked_at,o.vid", array_merge([$code],$chunk))->fetchAll(\PDO::FETCH_ASSOC);
+            $awaiting = self::pendingCondition(); $category = self::categoryCondition();
+            $origins = self::sql("SELECT o.remote_id,o.vid,o.verified,o.excluded,o.source_year,o.source_douban_id,$awaiting AS pending,$category AS review FROM $o o JOIN $v v ON v.vid=o.vid AND BINARY v.alias=BINARY o.alias LEFT JOIN $g g ON g.vid=v.vid WHERE o.source=? AND o.remote_id IN ($marks) ORDER BY o.checked_at,o.vid", array_merge([$code],$chunk))->fetchAll(\PDO::FETCH_ASSOC);
             foreach ($origins as $r) {
                 $id=(int)$r['remote_id']; $vid=(int)$r['vid'];
                 if ($r['source_year']!==null) $evidence[$id]=['vod_year'=>$r['source_year'],'vod_douban_id'=>$r['source_douban_id']];
                 if ($r['excluded']) { $excluded[$id][$vid]=$vid; continue; }
                 if ($r['verified']) $known[$id][$vid]=$vid;
                 if ($r['pending']) $pending[$id][$vid]=$vid;
+                if ($r['review']) $review[$id][$vid]=$vid;
             }
         }
         foreach (array_chunk(array_values($names), 250) as $chunk) {
@@ -125,7 +126,7 @@ class VideoOriginService
             $marks=implode(',',array_fill(0,count($chunk),'?'));
             foreach (self::sql($select . "WHERE v.vid IN ($marks)",$chunk)->fetchAll(\PDO::FETCH_ASSOC) as $r) $rows[(int)$r['vid']]=$r;
         }
-        return compact('known','pending','excluded','evidence','rows','byName');
+        return compact('known','pending','review','excluded','evidence','rows','byName');
     }
 
     /** 增量详情有时省略作品资料。只有新旧依据相容时才沿用同一来源编号的上次资料。 */
@@ -145,7 +146,13 @@ class VideoOriginService
     {
         $conflict='CASE WHEN o.source_douban_id>0 AND v.douban_id>0 THEN o.source_douban_id<>v.douban_id
             ELSE CAST(o.source_year AS UNSIGNED)>0 AND CAST(v.year AS UNSIGNED)>0 AND CAST(o.source_year AS UNSIGNED)<>CAST(v.year AS UNSIGNED) END';
-        return "(o.verified=0 OR COALESCE(($conflict),0) OR ((o.mismatch=1 OR (o.suggested_cid>0 AND o.suggested_cid<>v.cid)) AND NOT COALESCE(BINARY g.alias=BINARY v.alias AND g.cid=v.cid,0)))";
+        return "(o.verified=0 OR COALESCE(($conflict),0) OR " . self::categoryCondition() . ')';
+    }
+
+    /** 其中只与分类有关的部分：目录显示的分类和本地不一致，且没有人工确认过。 */
+    private static function categoryCondition(): string
+    {
+        return '((o.mismatch=1 OR (o.suggested_cid>0 AND o.suggested_cid<>v.cid)) AND NOT COALESCE(BINARY g.alias=BINARY v.alias AND g.cid=v.cid,0))';
     }
 
     /** 相同有效豆瓣编号可解释年份差异；无此依据时不把已知的不同年份当成同一部影片。 */
@@ -168,6 +175,13 @@ class VideoOriginService
         return $out;
     }
 
+    private static function sharesAddress(array $item, array $row): bool
+    {
+        $incoming=self::addresses($item,'vod_');
+        foreach (self::addresses($row,'') as $line=>$urls) if (array_intersect_key($urls,$incoming[$line] ?? [])) return true;
+        return false;
+    }
+
     public static function resolve(array $item, array $context): array
     {
         $item=self::withEvidence($item,$context);
@@ -176,20 +190,24 @@ class VideoOriginService
         $pending=!empty($context['pending'][$id]);
         $year=(int)($item['vod_year'] ?? 0); $douban=(int)($item['vod_douban_id'] ?? 0);
         if (count($known)===1) {
-            $row=$context['rows'][reset($known)];
+            $vid=(int)reset($known); $row=$context['rows'][$vid];
+            // 同一来源编号，且片名相同或有相同的播放地址（站长改过片名时）：源站后来更正年份或豆瓣编号
+            // 不代表换了影片，继续更新；两样都对不上才可能是编号被挪作他用，仍须人工确认。
+            if (self::name(htmlspecialchars_decode((string)$row['name'],ENT_QUOTES))===self::name((string)($item['vod_name'] ?? '')) || self::sharesAddress($item,$row)) {
+                $others=array_diff_key($context['pending'][$id] ?? [],[$vid=>$vid]);
+                return ['row'=>$row,'blocked'=>$others || !empty($context['review'][$id])];
+            }
             if (self::compatible($year,$douban,$row)) return ['row'=>$row,'blocked'=>$pending];
         }
         if ($known || $pending) return ['row'=>null,'blocked'=>true];
         foreach ($context['excluded'][$id] ?? [] as $vid) {
             if (self::compatible($year,$douban,$context['rows'][$vid])) return ['row'=>null,'blocked'=>true];
         }
-        $exact=$protected=[]; $incoming=self::addresses($item,'vod_');
+        $exact=$protected=[];
         foreach ($context['byName'][self::name((string)($item['vod_name'] ?? ''))] ?? [] as $vid) {
             $row=$context['rows'][$vid];
             if (!self::compatible($year,$douban,$row)) continue;
-            $same=false;
-            foreach (self::addresses($row,'') as $line=>$urls) if (array_intersect_key($urls,$incoming[$line] ?? [])) { $same=true; break; }
-            if ($same) $exact[$vid]=$row;
+            if (self::sharesAddress($item,$row)) $exact[$vid]=$row;
             if (!empty($row['_manual_cid'])) $protected[$vid]=$row;
         }
         if (count($exact)===1) return ['row'=>reset($exact),'blocked'=>false];
@@ -218,12 +236,94 @@ class VideoOriginService
                 $type['path'] ?? '',$type['cid'] ?? 0,$type['mismatch'] ?? 0,(int)$verified,time(),$year,$douban,(int)($type['excluded'] ?? false)]);
     }
 
+    /**
+     * 批量保存来源身份（与 remember() 逐字段同语义，将整页 200 次单行 DELETE+UPSERT 合并为 2 次批量 SQL）。
+     * 每项元素格式：['item'=>array, 'row'=>array, 'verified'=>bool, 'type'=>?array]。
+     */
+    public static function rememberBatch(string $code, array $records): void
+    {
+        if (empty($records)) return;
+        if (!_SERVER('db')->inTransaction()) throw new \LogicException('来源身份必须与影片同事务保存');
+        $table = self::table('vod_origin');
+        $now = time();
+
+        // 同批同 remote_id 合并为最后一次写入（与逐行 remember 顺序执行一致）；分有/无 $type 两组保持 ON DUPLICATE KEY 字段保护语义
+        $verifiedKeep = array(); // remote_id => vid
+        $noTypeRows = array();   // "remote_id:vid" => row params
+        $withTypeRows = array();
+        foreach ($records as $rec) {
+            $item = (array)($rec['item'] ?? array());
+            $row = (array)($rec['row'] ?? array());
+            $verified = !empty($rec['verified']);
+            $type = isset($rec['type']) && is_array($rec['type']) ? $rec['type'] : null;
+            $id = self::remoteId($item['vod_id'] ?? 0);
+            $vid = (int)($row['vid'] ?? 0);
+            if ($id < 1 || $vid < 1) continue;
+            if ($verified) {
+                $verifiedKeep[$id] = $vid;
+            }
+            $year = VideoService::fitColumns(['year' => (string)($item['vod_year'] ?? '')])['year'];
+            $douban = max(0, min(4294967295, (int)($item['vod_douban_id'] ?? 0)));
+            $params = array(
+                $code, $id, $vid, (string)($row['alias'] ?? ''),
+                max(0, min(4294967295, (int)($item['type_id'] ?? 0))),
+                VideoService::fitText((string)($item['type_name'] ?? ''), 255),
+                $type['path'] ?? '', (int)($type['cid'] ?? 0), (int)($type['mismatch'] ?? 0),
+                (int)$verified, $now, $year, $douban, (int)($type['excluded'] ?? false),
+            );
+            $pkKey = $id . ':' . $vid;
+            if ($type !== null) {
+                unset($noTypeRows[$pkKey]);
+                $withTypeRows[$pkKey] = $params;
+            } else {
+                unset($withTypeRows[$pkKey]);
+                $noTypeRows[$pkKey] = $params;
+            }
+        }
+
+        // 1. 仅删 verified 记录指向旧 vid 的历史错绑，保留同 (source, remote_id, vid) 行以维持 type_path/mismatch 等字段
+        if (!empty($verifiedKeep)) {
+            $pairs = array();
+            foreach ($verifiedKeep as $rid => $vid) {
+                $pairs[] = array($rid, $vid);
+            }
+            foreach (array_chunk($pairs, 200) as $chunk) {
+                $rids = array_column($chunk, 0);
+                $inMarks = implode(',', array_fill(0, count($rids), '?'));
+                $pairMarks = implode(',', array_fill(0, count($chunk), '(?,?)'));
+                $args = array_merge(array($code), $rids);
+                foreach ($chunk as $p) { $args[] = $p[0]; $args[] = $p[1]; }
+                self::sql("DELETE FROM $table WHERE source=? AND remote_id IN ($inMarks) AND (remote_id, vid) NOT IN ($pairMarks)", $args);
+            }
+        }
+
+        // 2. 分块批量 INSERT ... ON DUPLICATE KEY UPDATE
+        $upsert = static function (array $rows, bool $includeType) use ($table): void {
+            if (empty($rows)) return;
+            $suffix = $includeType ? ',type_path=VALUES(type_path),suggested_cid=VALUES(suggested_cid),mismatch=VALUES(mismatch)' : '';
+            foreach (array_chunk(array_values($rows), 200) as $chunk) {
+                $ph = implode(',', array_fill(0, count($chunk), '(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'));
+                $flat = array();
+                foreach ($chunk as $r) foreach ($r as $v) $flat[] = $v;
+                self::sql(
+                    "INSERT INTO $table (source,remote_id,vid,alias,type_id,type_name,type_path,suggested_cid,mismatch,verified,checked_at,source_year,source_douban_id,excluded)
+                     VALUES $ph ON DUPLICATE KEY UPDATE
+                     verified=IF(VALUES(excluded)=1,0,IF(BINARY alias=BINARY VALUES(alias),GREATEST(verified,VALUES(verified)),VALUES(verified))),alias=VALUES(alias),excluded=VALUES(excluded),
+                     type_id=VALUES(type_id),type_name=VALUES(type_name),checked_at=VALUES(checked_at),source_year=VALUES(source_year),source_douban_id=VALUES(source_douban_id)$suffix",
+                    $flat
+                );
+            }
+        };
+        $upsert($noTypeRows, false);
+        $upsert($withTypeRows, true);
+    }
+
     public static function rememberContext(array &$context, array $item, array $row): void
     {
         $vid=(int)$row['vid']; $context['rows'][$vid]=$row;
         $context['byName'][self::name(htmlspecialchars_decode($row['name'],ENT_QUOTES))][$vid]=$vid;
         if ($id=self::remoteId($item['vod_id'] ?? 0)) {
-            unset($context['pending'][$id],$context['excluded'][$id]);
+            unset($context['pending'][$id],$context['review'][$id],$context['excluded'][$id]);
             $context['known'][$id]=[$vid=>$vid];
             $context['evidence'][$id]=['vod_year'=>$item['vod_year'] ?? '', 'vod_douban_id'=>$item['vod_douban_id'] ?? 0];
         }
@@ -243,12 +343,14 @@ class VideoOriginService
     {
         $result=self::locked(static function() use ($vid,$update,$confirm,$after) {
             $v=self::table('vod'); $g=self::table('vod_category_guard');
-            $old=self::sql("SELECT v.vid,v.alias,v.cid,v.year,v.douban_id,IF(BINARY g.alias=BINARY v.alias AND g.cid=v.cid,g.cid,0) AS _manual_cid FROM $v v LEFT JOIN $g g ON g.vid=v.vid WHERE v.vid=? FOR UPDATE",[$vid])->fetch(\PDO::FETCH_ASSOC);
+            $old=self::sql("SELECT v.vid,v.alias,v.cid,v.status,v.year,v.douban_id,IF(BINARY g.alias=BINARY v.alias AND g.cid=v.cid,g.cid,0) AS _manual_cid FROM $v v LEFT JOIN $g g ON g.vid=v.vid WHERE v.vid=? FOR UPDATE",[$vid])->fetch(\PDO::FETCH_ASSOC);
             if (!$old) throw new \RuntimeException('影片不存在，请刷新后重试');
             $cid=(int)($update['cid'] ?? $old['cid']);
             if (!isset(CollectionCategoryService::targets(0,[$cid])[$cid])) throw new \RuntimeException('请选择有效的视频分类');
             if (VideoService::update($vid,$update)===false) throw new \RuntimeException('影片保存失败');
-            if (RepositoryFactory::vodVid()->replace(['vid'=>$vid,'cid'=>$cid])===false) throw new \RuntimeException('分类索引保存失败');
+            // 索引只收录已发布影片，前台列表、首页和计数都按它取数
+            $published=(int)($update['status'] ?? $old['status'])===0;
+            if (($published ? RepositoryFactory::vodVid()->replace(['vid'=>$vid,'cid'=>$cid]) : RepositoryFactory::vodVid()->delete(['vid'=>$vid]))===false) throw new \RuntimeException('分类索引保存失败');
             if (RepositoryFactory::table('vod_sticky','vid')->update(['vid'=>$vid],['cid'=>$cid])===false) throw new \RuntimeException('推荐分类保存失败');
             $alias=(string)($update['alias'] ?? $old['alias']);
             if ($confirm || $cid!==(int)$old['cid'] || !empty($old['_manual_cid'])) {
@@ -260,9 +362,39 @@ class VideoOriginService
             if ($after!==null) $after(array_merge($old,$update));
             return true;
         });
-        content_cache_delete('vod_',$vid); page_cache_bump(); cate_list_cache_delete();
+        self::dropVideoCaches($vid);
+        return $result;
+    }
+
+    /** @param int|array $vids */
+    private static function dropVideoCaches($vids): void
+    {
+        content_cache_delete('vod_',$vids); page_cache_bump(); \App\Service\Content\CateService::deleteCache();
         cache_delete('sticky_video_list'); cache_set('sticky_video_ver',time(),86400);
         \App\Service\Front\TypeService::bumpFacets();
-        return $result;
+    }
+
+    /**
+     * 批量改发布状态，索引与分类计数同一事务内跟上。
+     * @return array vid=>name，实际存在的影片
+     */
+    public static function saveStatus(array $vids, int $status): array
+    {
+        $vids=array_values(array_unique(array_filter(array_map('intval',$vids),static fn($id)=>$id>0)));
+        if (!$vids) return [];
+        $names=self::locked(static function() use ($vids,$status) {
+            $v=self::table('vod'); $index=self::table('vod_vid'); $cate=self::table('cate');
+            $rows=self::sql("SELECT vid,cid,name FROM $v WHERE vid IN (".implode(',',array_fill(0,count($vids),'?')).') FOR UPDATE',$vids)->fetchAll(\PDO::FETCH_ASSOC);
+            if (!$rows) return [];
+            $ids=array_column($rows,'vid'); $marks=implode(',',array_fill(0,count($ids),'?'));
+            self::sql("UPDATE $v SET status=? WHERE vid IN ($marks)",array_merge([$status],$ids));
+            if ($status===0) self::sql("INSERT INTO $index (vid,cid) SELECT vid,cid FROM $v WHERE vid IN ($marks) ON DUPLICATE KEY UPDATE cid=VALUES(cid)",$ids);
+            else self::sql("DELETE FROM $index WHERE vid IN ($marks)",$ids);
+            $cids=array_values(array_unique(array_column($rows,'cid')));
+            self::sql("UPDATE $cate c SET c.videos=(SELECT COUNT(*) FROM $index i WHERE i.cid=c.cid) WHERE c.cid IN (".implode(',',array_fill(0,count($cids),'?')).')',$cids);
+            return array_column($rows,'name','vid');
+        });
+        if ($names) self::dropVideoCaches(array_keys($names));
+        return $names;
     }
 }

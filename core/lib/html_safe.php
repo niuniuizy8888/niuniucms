@@ -1770,6 +1770,9 @@ class HTML_White
                 //$this->_xhtml .= ' ' . $name . '="' . $value . '"';
             } else {
                 $this->_xhtml .= ' ' . $name . '="' . $value . '"';
+                if ($tagname === 'a' && $name === 'target' && strtolower($value) === '_blank') {
+                    $this->_xhtml .= ' rel="noopener noreferrer"';
+                }
             }
         }
         return true;

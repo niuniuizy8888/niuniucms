@@ -61,35 +61,41 @@ class UserService
     public static function handleLogin($conf, $longip)
     {
         $safe_token = param('safe_token');
-        FALSE === bull_token_verify(0, $safe_token, 'user_login') and message(-1, lang('illegal_operation'));
+        $nextToken = bull_token_verify(0, $safe_token, 'user_login');
+        FALSE === $nextToken and message(-1, lang('illegal_operation'));
+        $tokExtra = array('safe_token' => (string)$nextToken);
+        $ipBucket = ip_rate_bucket();
         list($rateMax, $rateWindow) = login_rate_limits(5, 300); // 「限速设置」登录次数，未配置沿用 5/300
-        login_rate_check(ip(), $rateMax, $rateWindow) or message(-1, lang('login_too_frequent'));
+        login_rate_check($ipBucket, $rateMax, $rateWindow) or message(-1, lang('login_too_frequent'), $tokExtra);
 
         $email = filter_all_html(param('email'));
         $password = param('password');
-        empty($email) and message(-1, lang('email_is_empty'));
-        // 按账户限流（防轮换 IP 绕过全局限流爆破单账户；与后台登录同口径 10/300，审计修复）
-        // 审计修复（F-06）：DB email 列为 utf8mb4_general_ci（大小写不敏感），
-        // 而限流键此前保留大小写——大小写轮换即可给同一账号换桶。归一为小写。
-        // L-2（R4）：账户桶改为「账号+IP 组合」键，消除纯账号锁定 DoS（换 IP 猛打某邮箱不再能全局锁死受害者账号）；无验证码体系故仅 账号+IP + 每IP 两桶。
-        login_rate_check('uip_' . mb_strtolower($email, 'UTF-8') . '|' . ip(), 10, 300) or message(-1, lang('login_too_frequent'));
+        empty($email) and message(-1, lang('email_is_empty'), $tokExtra);
+        // 限流三层：IPv6 已按 /64 归并；账号+IP 防单源爆破；跨 IP 单账号总上限（50/600s）仅统计失败尝试且豁免该用户上次成功登录的同 /24 常用网段，防恶意锁号。
+        $acctKey = mb_strtolower($email, 'UTF-8');
+        login_rate_check('uip_' . $acctKey . '|' . $ipBucket, 10, 300) or message(-1, lang('login_too_frequent'), $tokExtra);
 
-        if (is_email($email, $err)) {
-            $_user = \App\Service\Account\UserService::readByEmail($email);
-            // 枚举防护：与后台登录同口径——不存在账户与密码错误统一文案 + 哑 bcrypt 拉平时序
-            if (empty($_user)) {
+        $_user = is_email($email, $err)
+            ? \App\Service\Account\UserService::readByEmail($email)
+            : \App\Service\Account\UserService::readByUsername($email);
+        if (empty($_user)) {
+            $allowed = \App\Service\System\ThrottleService::peek('login', login_account_key('', $acctKey), 50, 600);
+            if ($allowed) {
+                login_rate_check(login_account_key('', $acctKey), 50, 600);
                 password_verify($password, '$2y$12$qjmeqFrQYlWr7xeVfBY7ZOXeHzhCyOA7I6beMFOxnbLzDlM9QtdMe');
                 self::memberAudit('login_failed', array('account' => $email, 'reason' => 'no_such_account'));
-                message(-1, lang('password_incorrect'));
             }
-        } else {
-            $_user = \App\Service\Account\UserService::readByUsername($email);
-            if (empty($_user)) {
-                password_verify($password, '$2y$12$qjmeqFrQYlWr7xeVfBY7ZOXeHzhCyOA7I6beMFOxnbLzDlM9QtdMe');
-                self::memberAudit('login_failed', array('account' => $email, 'reason' => 'no_such_account'));
-                message(-1, lang('password_incorrect'));
-            }
+            message(-1, $allowed ? lang('password_incorrect') : lang('login_too_frequent'), $tokExtra);
         }
+        $curIp = (string)ip();
+        $lastLong = intval($_user['login_ip'] ?? 0);
+        $familiarSubnet = ($lastLong > 0
+            && false !== filter_var($curIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+            && ip_bind_subnet($curIp, false) === ip_bind_subnet(safe_long2ip($lastLong), false));
+        $familiarSubnet
+            || (\App\Service\System\ThrottleService::peek('login', login_account_key('', $acctKey), 50, 600)
+                && \App\Service\System\ThrottleService::peek('login', login_uid_key('', intval($_user['uid'])), 50, 600))
+            or message(-1, lang('login_too_frequent'), $tokExtra);
 
         $stored_hash = $_user['password'];
         $stored_salt = $_user['salt'];
@@ -100,18 +106,21 @@ class UserService
             \App\Service\Account\UserService::update($_user['uid'], array('password' => $new_hash, 'salt' => ''));
         }
         if (empty($check)) {
+            login_rate_check(login_account_key('', $acctKey), 50, 600);
+            login_rate_check(login_uid_key('', intval($_user['uid'])), 50, 600);
             self::memberAudit('login_failed', array('account' => $email, 'reason' => 'bad_password'));
-            message(-1, lang('password_incorrect'));
+            message(-1, lang('password_incorrect'), $tokExtra);
         }
 
         $update = array('login_ip' => $longip, 'login_date' => _SERVER('time'), 'logins+' => 1);
         \App\Service\Account\UserService::update($_user['uid'], $update);
         session_regenerate_id(true);
         $_SESSION['uid'] = $_user['uid'];
-        $token = \App\Service\Account\UserAuthService::tokenSet($_user['uid']);
+        \App\Service\Account\UserAuthService::tokenSet($_user['uid']);
         $_user = \App\Service\Account\UserService::safeInfo($_user);
         self::memberAudit('login_success', array('account' => $email));
-        $extra = array('user' => $_user, 'token_key' => $conf['cookie_pre'] . 'token', 'token' => $token);
+        // 免登录令牌仅经 HttpOnly Cookie 下发，不在 JSON 响应体中回传，防前端脚本/日志截获
+        $extra = array('user' => $_user);
         message(0, lang('login_successfully'), $extra);
     }
 
@@ -155,39 +164,41 @@ class UserService
         $throttle = is_file($throttleFile) ? include $throttleFile : array();
         $regMax = is_array($throttle) ? intval($throttle['register_max'] ?? 10) : 10;
         $regWindow = is_array($throttle) ? intval($throttle['register_window'] ?? 3600) : 3600;
-        if (!\App\Service\System\ThrottleService::check('register', ip(), $regMax, $regWindow)) {
+        if (!\App\Service\System\ThrottleService::check('register', ip_rate_bucket(), $regMax, $regWindow)) {
             message(-1, lang('login_too_frequent'));
         }
         $safe_token = param('safe_token');
-        FALSE === bull_token_verify(0, $safe_token, 'user_create') and message(-1, lang('illegal_operation'));
+        $nextToken = bull_token_verify(0, $safe_token, 'user_create');
+        FALSE === $nextToken and message(-1, lang('illegal_operation'));
+        $tokExtra = array('safe_token' => (string)$nextToken);
         $email = filter_all_html(param('email'));
         $username = filter_all_html(param('username'));
         $passwordRaw = (string)param('password', '', FALSE);
         $password = param('password');
         $code = param('code');
-        empty($email) and message('email', lang('please_input_email'));
-        empty($username) and message('username', lang('please_input_username'));
-        $passwordRaw === '' and message('password', lang('please_input_password'));
+        empty($email) and message('email', lang('please_input_email'), $tokExtra);
+        empty($username) and message('username', lang('please_input_username'), $tokExtra);
+        $passwordRaw === '' and message('password', lang('please_input_password'), $tokExtra);
 
         if ($conf['user_create_email_on']) {
             $sess_email = _SESSION('user_create_email');
             $sess_code = _SESSION('user_create_code');
-            empty($sess_code) and message('code', lang('click_to_get_verify_code'));
-            empty($sess_email) and message('code', lang('click_to_get_verify_code'));
+            empty($sess_code) and message('code', lang('click_to_get_verify_code'), $tokExtra);
+            empty($sess_email) and message('code', lang('click_to_get_verify_code'), $tokExtra);
             // 上线前安全审计修复（F-21）：严格比较——松散 == 下纯数字验证码存在
             // "047562"=="47562e0" 类数值等价绕过面（该特性当前为休眠死代码，加固防未来启用）。
-            $email !== $sess_email and message('code', lang('verify_code_incorrect'));
-            $code !== $sess_code and message('code', lang('verify_code_incorrect'));
+            $email !== $sess_email and message('code', lang('verify_code_incorrect'), $tokExtra);
+            $code !== $sess_code and message('code', lang('verify_code_incorrect'), $tokExtra);
         }
 
-        is_email($email, $err) || message('email', $err);
+        is_email($email, $err) || message('email', $err, $tokExtra);
         $_user = \App\Service\Account\UserService::readByEmail($email);
-        $_user and message('email', lang('email_is_in_use'));
-        is_username($username, $err) || message('username', $err);
+        $_user and message('email', lang('email_is_in_use'), $tokExtra);
+        is_username($username, $err) || message('username', $err, $tokExtra);
         $_user = \App\Service\Account\UserService::readByUsername($username);
-        $_user and message('username', lang('username_is_in_use'));
-        is_password($passwordRaw, $err) || message('password', $err);
-        strlen((string)$password) > 4096 and message('password', '密码长度不能超过4096个字符');
+        $_user and message('username', lang('username_is_in_use'), $tokExtra);
+        is_password($passwordRaw, $err) || message('password', $err, $tokExtra);
+        strlen((string)$password) > 4096 and message('password', '密码长度不能超过4096个字符', $tokExtra);
 
         $_user = array(
             'username' => $username,
@@ -206,17 +217,17 @@ class UserService
             // 审查修复轮 C11：并发同 email/username 双注册撞唯一键与真写失败在此都是 FALSE，
             // 预查挡不住竞态——留痕账号串以便区分定位（email/username 经 param() 已转义）。
             xn_log('register create failed: email=' . $email . ' username=' . $username, 'register_error');
-            message(-1, lang('user_create_failed'));
+            message(-1, lang('user_create_failed'), $tokExtra);
         }
 
         $user = \App\Service\Account\UserService::read($uid);
         unset($_SESSION['user_create_email'], $_SESSION['user_create_code']);
         session_regenerate_id(true);
         $_SESSION['uid'] = $uid;
-        $token = \App\Service\Account\UserAuthService::tokenSet($uid);
+        \App\Service\Account\UserAuthService::tokenSet($uid);
         $user = \App\Service\Account\UserService::safeInfo($user);
         self::memberAudit('register_success', array('account' => isset($user['email']) ? $user['email'] : '', 'new_uid' => $uid));
-        $extra = array('user' => $user, 'token_key' => $conf['cookie_pre'] . 'token', 'token' => $token);
+        $extra = array('user' => $user);
         message(0, lang('user_create_successfully'), $extra);
     }
 
@@ -231,26 +242,19 @@ class UserService
      */
     public static function handleLogout($uid)
     {
-        $safe_token = param('safe_token');
+        $safe_token = (string)_POST('safe_token', '');
         user_bull_token_guard($uid, 'user_logout', $safe_token);
 
         self::memberAudit('logout', array('uid' => $uid));
         $_SESSION['uid'] = 0;
         // 显式置 0 清除后台会话态（SessionService::write() 键合并语义要求显式覆写而非仅 unset）
         $_SESSION['admin_ok'] = 0;
+        \App\Service\Account\UserAuthService::revokeTokens(intval($uid));
         \App\Service\Account\UserAuthService::tokenClear();
         // 安全修复：前台登出须同时吊销后台 admin_token（保持与 admin_cookie_opt 同口径，含 cookie_domain）
         $conf = _SERVER('conf');
         if (isset($_COOKIE[$conf['cookie_pre'] . 'admin_token'])) {
-            $https = function_exists('http_is_https') ? http_is_https($conf, FALSE) : (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off' && (string)$_SERVER['HTTPS'] !== '0');
-            $opt = array(
-                'expires' => time() - 86400,
-                'path' => $conf['cookie_path'],
-                'secure' => $https,
-                'httponly' => true,
-                'samesite' => 'Lax',
-            );
-            if (!empty($conf['cookie_domain'])) $opt['domain'] = $conf['cookie_domain'];
+            $opt = \App\Service\Account\SessionService::cookieOptions(time() - 86400, is_array($conf) ? $conf : null);
             setcookie($conf['cookie_pre'] . 'admin_token', '', $opt);
             unset($_COOKIE[$conf['cookie_pre'] . 'admin_token']);
         }
@@ -273,47 +277,67 @@ class UserService
     }
 
     /**
-     * 处理前台会员改密（route/user.php case 'passwd' POST）。
-     * 全链 fail-closed：user_passwd 场景令牌 → 新密码非空 + is_password 强度 + 二次确认一致 →
-     * password_verify_custom 验旧密 → bcrypt 更新（salt 置空）。
-     * 成功后敏感处理两项：memberAudit('password_changed') 留痕（VULN-L08）；
-     * 轮换会话 id（VULN-005）——旧 sid 作废，且因 safe_token 指纹环与免登录令牌签名均含密码哈希，
-     * 全部历史令牌随新哈希生效一并失效。
+     * 处理前台会员改密（route/user.php case 'passwd' POST 与 member-password 共用）。
+     * 全链 fail-closed：场景令牌 → 新密码强度 + 二次确认一致 → 统一限流桶（passwd_change，5次/300s）→
+     * password_verify_custom 验旧密 → bcrypt 更新（salt 置空）→ 审计留痕 + 清免登录令牌 + 会话轮换。
      *
-     * @param int   $uid  当前登录会员 uid
-     * @param array $user 当前用户整行（读 password/salt 验旧密）
-     * @return void 不返回：以 message() 终止请求
+     * @param int    $uid        当前登录会员 uid
+     * @param array  $user       当前用户整行（读 password/salt 验旧密）
+     * @param string $tokenScene CSRF 令牌场景（默认 user_passwd）
+     * @return array{code:int|string, message:string}
      */
-    public static function handlePasswd($uid, $user)
+    public static function handlePasswd($uid, $user, string $tokenScene = 'user_passwd'): array
     {
         $safe_token = param('safe_token');
-        user_bull_token_guard($uid, 'user_passwd', $safe_token);
+        $nextToken = (string)user_bull_token_guard($uid, $tokenScene, $safe_token);
+        $fail = static function ($code, string $msg) use ($nextToken): array {
+            return array('code' => $code, 'message' => $msg, 'safe_token' => $nextToken);
+        };
         $password_old = param('password_old');
         $passwordNewRaw = (string)param('password_new', '', FALSE);
         $passwordRepeatRaw = (string)param('password_new_repeat', '', FALSE);
         $password_new = param('password_new');
         // 按未转义原文校验长度与确认密码严格恒等，入库仍按 param() 口径兼容全站验密
-        $passwordNewRaw === '' and message('password_new', lang('please_input_password'));
-        if (TRUE === group_access(intval($user['gid'] ?? 0), 'intoadmin')) {
-            $len = strlen($passwordNewRaw);
-            $len < 12 and message('password_new', '可进入后台的用户组密码至少 12 位');
-            ($len > 4096 || strlen((string)$password_new) > 4096) and message('password_new', '密码长度不能超过4096个字符');
-        } else {
-            is_password($passwordNewRaw, $err) or message('password_new', $err);
-            strlen((string)$password_new) > 4096 and message('password_new', '密码长度不能超过4096个字符');
+        if ($passwordNewRaw === '') {
+            return $fail('password_new', lang('please_input_password'));
         }
-        $passwordRepeatRaw !== $passwordNewRaw and message(-1, lang('repeat_password_incorrect'));
-        password_verify_custom($password_old, $user['password'], (string)($user['salt'] ?? '')) or message(-1, lang('old_password_incorrect'));
+        if (TRUE === \App\Service\Account\GroupService::access(intval($user['gid'] ?? 0), 'intoadmin')) {
+            $len = strlen($passwordNewRaw);
+            if ($len < 12) {
+                return $fail('password_new', '可进入后台的用户组密码至少 12 位');
+            }
+            if ($len > 4096 || strlen((string)$password_new) > 4096) {
+                return $fail('password_new', '密码长度不能超过4096个字符');
+            }
+        } else {
+            if (!is_password($passwordNewRaw, $err)) {
+                return $fail('password_new', (string)$err);
+            }
+            if (strlen((string)$password_new) > 4096) {
+                return $fail('password_new', '密码长度不能超过4096个字符');
+            }
+        }
+        if ($passwordRepeatRaw !== $passwordNewRaw) {
+            return $fail(-1, lang('repeat_password_incorrect'));
+        }
+        // 前台 user-passwd 与 member-password 共用同一限流桶，防止跨入口双倍试探旧密码
+        $pwThrottleKey = intval($uid) . '|' . ip_rate_bucket((string)(_SERVER('ip') ?: ip()));
+        if (!\App\Service\System\ThrottleService::check('passwd_change', $pwThrottleKey, 5, 300)) {
+            return $fail(-1, lang('login_too_frequent'));
+        }
+        if (!password_verify_custom($password_old, $user['password'], (string)($user['salt'] ?? ''))) {
+            self::memberAudit('password_change_failed', array('uid' => intval($uid), 'scene' => $tokenScene));
+            return $fail(-1, lang('old_password_incorrect'));
+        }
         $password_new_hash = password_hash($password_new, PASSWORD_BCRYPT);
-        FALSE === \App\Service\Account\UserService::update($uid, array('password' => $password_new_hash, 'salt' => '')) and message(-1, lang('password_modify_failed'));
-        // 上线前审计修复（VULN-L08）：改密是敏感凭据事件，必须留痕（原零审计）
-        self::memberAudit('password_changed', array('uid' => $uid));
-        // 上线前审计 AUTH-02：清 remember-me Cookie；其它会话已在 UserService::update 内按 uid 销毁
+        if (FALSE === \App\Service\Account\UserService::update($uid, array('password' => $password_new_hash, 'salt' => ''))) {
+            return $fail(-1, lang('password_modify_failed'));
+        }
+        self::memberAudit('password_changed', array('uid' => intval($uid), 'scene' => $tokenScene));
+        \App\Service\Account\UserAuthService::revokeTokens(intval($uid));
         \App\Service\Account\UserAuthService::tokenClear();
-        // 上线前安全审计修复（VULN-005）：改密成功后轮换会话 ID。
-        // 旧 sid 即刻作废；历史会话里的 bull_token 指纹因绑定密码哈希（md5(password)）
-        // 在新哈希生效后一并失效，remember-me 亦因令牌签名含密码哈希而作废。
         session_regenerate_id(true);
-        message(0, lang('password_modify_successfully'));
+        $_SESSION['uid'] = intval($uid); // 换号会重置会话快照，须像登录一样重新写入，否则改密后掉登录
+        return array('code' => 0, 'message' => lang('password_modify_successfully'), 'safe_token' => (string)bull_token_set($uid, $tokenScene));
     }
 }

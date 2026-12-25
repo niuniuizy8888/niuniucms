@@ -13,8 +13,9 @@
                 <div class="container mx-auto px-4 py-4">
                     <h1 class="text-2xl font-bold text-[var(--text-primary)] mb-4">{h:$cate.name}</h1>
                     <article class="prose-article mt-4 text-[var(--text-secondary)] leading-relaxed">
-                        {if:isset($cate['content']) && !empty($cate['content'])}{$cate.content}{else}<p>{$cate.seo_des}</p>{/if}
+                        {if:isset($cate['content']) && !empty($cate['content'])}{$cate.content}{else}<p class="text-[var(--text-tertiary)]">暂无内容</p>{/if}
                     </article>
+                    {inc:public/ad.html}
                 </div>
             </div>
         </div>

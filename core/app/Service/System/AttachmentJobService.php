@@ -27,7 +27,12 @@ class AttachmentJobService
         $pk = $kind==='vod'?'vid':'aid';
         $sql = "`$pk` > ? AND `$pk` <= ?";
         $args = [$cursor,$max];
-        if ($o['cid']) { $sql .= ' AND cid=?'; $args[]=$o['cid']; }
+        if ($o['cid']) {
+            // 内容挂在子分类上，选父级时要覆盖全部下级。
+            $cids = \App\Service\Content\CateService::withDescendants((int)$o['cid'], (array)\App\Service\Content\CateService::listCache());
+            $sql .= ' AND cid IN (' . implode(',',array_fill(0,count($cids),'?')) . ')';
+            $args = array_merge($args,$cids);
+        }
         if ($o['since']) { $sql .= ' AND create_date>=?'; $args[]=$o['since']; }
         if ($o['ids']) { $sql .= " AND `$pk` IN (" . implode(',',array_fill(0,count($o['ids']),'?')) . ')'; $args = array_merge($args,$o['ids']); }
         return [$sql,$args];
@@ -75,10 +80,19 @@ class AttachmentJobService
         $preview=self::preview($input);
         $o=$preview['options'];
         $o['work_version']=2;
-        $c=AttachmentStorage::settings(true);
         if ($o['target']==='ftp') {
+            $c=AttachmentStorage::settings(true);
             $c['backend']='ftp';
             $c=AttachmentStorage::normalize($c);
+        } else {
+            // 非 FTP 任务只携带本地存储配置，避免 auth_key 轮换后旧 FTP 密码阻断本地任务，也杜绝非超管任务封装 FTP 凭据
+            $pub=AttachmentStorage::settings(false);
+            $c=[
+                'backend'=>'local',
+                'local_url'=>(string)($pub['local_url']??''),
+                'local_aliases'=>is_array($pub['local_aliases']??null)?$pub['local_aliases']:[],
+                'keep_local'=>!empty($pub['keep_local'])?1:0,
+            ];
         }
         $signatureOptions=$o['assets'] ? self::options($input) : $o;
         $sig=hash('sha256',json_encode([$signatureOptions,$c]));

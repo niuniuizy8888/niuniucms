@@ -289,7 +289,7 @@ class CollectionSetupService
         } finally {
             $s=$pdo->prepare('SELECT RELEASE_LOCK(?)'); $s->execute([$lock]);
         }
-        cate_list_cache_delete();
+        \App\Service\Content\CateService::deleteCache();
         page_cache_bump();
         if ($kind === 'source') {
             $memo =& kv_request_cache();
@@ -298,6 +298,7 @@ class CollectionSetupService
         unset($_SESSION['collection_plans'][$id]);
         admin_audit_log('collection_setup', ['kind'=>$kind,'key'=>$key,'created'=>$created,'bound'=>$bound,'player'=>$player,'run'=>$run]);
         $next = '';
+        $nextPost = null;
         if ($kind === 'source' && $run !== 'save') {
             $async = $run === 'async_all';
             if ($async) {
@@ -306,9 +307,12 @@ class CollectionSetupService
             } else {
                 $collectRoute = $plan['model'] === 1 ? 'api-art_api' : 'api-api';
                 $jobId = ApiExecutionService::issueCollectJob((int)_SESSION('uid'), $collectRoute, (string)$key, (string)$run);
-                $next = url($collectRoute, ['code'=>$key, 'type'=>$run, 'job'=>$jobId], true);
+                $nextPost = [
+                    'action' => url($collectRoute, [], true),
+                    'fields' => ['code' => (string)$key, 'type' => (string)$run, 'job' => (string)$jobId],
+                ];
             }
         }
-        return ['created'=>$created,'parents_created'=>$implicitCreated,'bound'=>$bound,'skipped'=>count($rows)-count($selected), 'next'=>$next];
+        return ['created'=>$created,'parents_created'=>$implicitCreated,'bound'=>$bound,'skipped'=>count($rows)-count($selected), 'next'=>$next, 'next_post'=>$nextPost];
     }
 }

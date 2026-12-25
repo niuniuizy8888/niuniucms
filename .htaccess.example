@@ -1,0 +1,56 @@
+# NiuNiuCMS Apache 根目录安全加固与伪静态示例
+# 使用方式：Apache 部署时请将本文件复制为根目录 `.htaccess`（需要开启 AllowOverride All 与 mod_rewrite）
+
+Options -Indexes -MultiViews
+
+# 1. 拒绝点文件与敏感扩展名（.git / .env / .sql / .bak / .log / .json 等）
+<FilesMatch "(^\.|^Dockerfile$|^docker-compose\.ya?ml$|\.(bak|old|tmp|swp|sql|log|lock|md|rdb|tar|gz|zip|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf)$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<FilesMatch "(?i)\.svgz?$">
+    <IfModule mod_headers.c>
+        Header always set Content-Security-Policy "default-src 'none'; sandbox"
+    </IfModule>
+</FilesMatch>
+
+# 2. 安全响应头
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "same-origin"
+</IfModule>
+
+# 3. 路由与敏感目录阻断
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # 阻断内部与隐藏目录（兼容未单独启用子目录 .htaccess 的场景）
+    RewriteRule ^(?:\.|core/|data/|runtime/|tools/|docker/|route/|vendor/|install/|tests/|task/) - [F,L,NC]
+
+    # 阻断 PATH_INFO 混淆（如 /upload/x.jpg/index.php 或 /index.php/foo.js）
+    RewriteRule \.php/ - [F,L,NC]
+
+    # 阻断上传/模板/插件目录下的 PHP 脚本与原始模板文件直接访问
+    RewriteRule ^(?:upload|template|plugins)/.*\.(?:php\d*|phtml|phar|pht|phps)(?:/|$) - [F,L,NC]
+    RewriteRule ^template/.*\.(?:html?|xhtml|xml)$ - [F,L,NC]
+    RewriteRule ^plugins/[^/]+/template/ - [F,L,NC]
+    RewriteRule ^upload/.*\.(?:html?|xhtml|shtml)$ - [F,L,NC]
+
+    # 站点已安装（存在 install.lock）时隐藏 install.php
+    RewriteCond %{DOCUMENT_ROOT}/data/install.lock -f [OR]
+    RewriteCond %{DOCUMENT_ROOT}/core/config/install.lock -f [OR]
+    RewriteCond %{DOCUMENT_ROOT}/core/install.lock -f
+    RewriteRule ^install\.php(?:/|$) - [R=404,L,NC]
+
+    # 伪静态入口分发（开启伪静态模式 1/2/3 时生效，由 REQUEST_URI 解析路由）
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ index.php [L]
+</IfModule>

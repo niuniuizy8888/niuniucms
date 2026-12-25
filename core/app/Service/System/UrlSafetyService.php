@@ -14,22 +14,30 @@ class UrlSafetyService
     {
         $url = trim((string)preg_replace('/[\x00-\x1F\x7F]/', '', (string)$url));
         if ('' === $url) return false;
-        $httpsNow = function_exists('http_is_https')
-            ? http_is_https()
-            : (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off');
+        $httpsNow = http_is_https();
         // 浏览器会将 /\host、\\host 与 //host 同样视为协议相对外链
         if (preg_match('#^[/\\\\]{2}#', $url)) {
             $url = ($httpsNow ? 'https:' : 'http:') . '//' . ltrim(str_replace('\\', '/', $url), '/');
         }
-        $scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+        $parts = @parse_url($url);
+        if (!is_array($parts)) return true;
+        $scheme = strtolower((string)($parts['scheme'] ?? ''));
         if (!in_array($scheme, array('http', 'https'), true)) return false;
-        $host = strtolower(trim((string)parse_url($url, PHP_URL_HOST), '[]'));
-        if ('' === $host) return false;
-        $targetPort = parse_url($url, PHP_URL_PORT);
-        $targetPort = $targetPort !== null ? (int)$targetPort : ($scheme === 'https' ? 443 : 80);
+        // 含反斜杠（如 https://evil.com\@site.com、https:/\evil.com）、userinfo 或缺 // 与 host（http:evil.com）一律视为外链
+        if (str_contains($url, '\\')
+            || isset($parts['user'])
+            || isset($parts['pass'])
+            || !preg_match('#^https?://#i', $url)
+        ) {
+            return true;
+        }
+        $host = strtolower(trim((string)($parts['host'] ?? ''), '[]'));
+        if ('' === $host) return true;
+        $targetPort = isset($parts['port']) ? (int)$parts['port'] : ($scheme === 'https' ? 443 : 80);
 
         $selfRaw = (string)_SERVER('HTTP_HOST');
         if ('' === $selfRaw) return true;
+        if (function_exists('http_host_allowed') && !http_host_allowed($selfRaw)) return true;
         $selfParsed = @parse_url(($httpsNow ? 'https://' : 'http://') . $selfRaw);
         $selfHost = is_array($selfParsed) ? strtolower(trim((string)($selfParsed['host'] ?? ''), '[]')) : '';
         $selfPort = (is_array($selfParsed) && isset($selfParsed['port'])) ? (int)$selfParsed['port'] : ($httpsNow ? 443 : 80);

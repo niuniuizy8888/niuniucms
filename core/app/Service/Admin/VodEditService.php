@@ -28,16 +28,29 @@ class VodEditService
         // 旧实现直接 `array_column($hbarr,'douban_id')` 入条件 ⇒ 条件里含 ''，把**所有 douban_id 为空
         // 的视频**（本站 90 条）全部匹配上，并统一刷成"最后一条空 douban_id 条目的海报"——实测一次点
         // 「更新海报」把 90 条无关视频刷了同一张错图。现**先滤掉 douban_id 为空/无海报的条目**。
-        $hbarr = array_values(array_filter($hbarr, function ($row) {
-            return is_array($row)
-                && '' !== trim((string)($row['douban_id'] ?? ''))
-                && '' !== trim((string)($row['pic_slide'] ?? ''));
-        }));
-        if (empty($hbarr)) return 0;
-        $douban_ids = array_values(array_unique(array_column($hbarr, 'douban_id')));
+        // 过滤空 douban_id 并对远端 pic_slide 施加与手工编辑一致的协议/字符/长度白名单校验
+        $cleanRows = array();
+        foreach ($hbarr as $row) {
+            if (!is_array($row)) continue;
+            $did = trim((string)($row['douban_id'] ?? ''));
+            $pic = trim((string)($row['pic_slide'] ?? ''));
+            if ('' === $did || !ctype_digit($did) || '' === $pic) continue;
+            $pic = xn_url_strip($pic);
+            if ('' === $pic || (!preg_match('#^https?://#i', $pic) && !preg_match('#^/(?![/\\\\])#', $pic))) continue;
+            $pic = \App\Service\Content\VideoService::fitText($pic, 255);
+            if ('' === $pic) continue;
+            $cleanRows[] = array('douban_id' => $did, 'pic_slide' => $pic);
+        }
+        if (empty($cleanRows)) return 0;
+        $douban_ids = array_values(array_unique(array_column($cleanRows, 'douban_id')));
         $cond = array('douban_id' => $douban_ids);
-        $update = array_reindex_by($hbarr, 'douban_id', 'pic_slide');
-        return intval(\App\Repository\RepositoryFactory::vod()->bigUpdate($cond, $update, NULL));
+        $update = array_reindex_by($cleanRows, 'douban_id', 'pic_slide');
+        $affected = intval(\App\Repository\RepositoryFactory::vod()->bigUpdate($cond, $update, NULL));
+        if ($affected > 0) {
+            function_exists('cache_shared_set') and cache_shared_set('vod_read_ver', sprintf('%.6f', microtime(true)), 0);
+            function_exists('page_cache_bump') and page_cache_bump(true);
+        }
+        return $affected;
     }
 
     /**
@@ -46,12 +59,18 @@ class VodEditService
      * @param mixed $d 连接选择器（现网调用点均缺省；无连接时返回 0，fail-closed）
      * @return int 计数；连接缺失或查询失败为 0
      */
-    public static function posterCount($d = NULL): int
+    public static function posterCount($d = NULL, string $keyword = ''): int
     {
         $db = _SERVER('db') ?? NULL;
         $d = $d ?: $db;
         if (!$d) return 0;
-        $rows = \App\Repository\RepositoryFactory::vod()->builder()->select(array('COUNT(*) AS n'))->where('pic_slide', '!=', '')->first();
+        $qb = \App\Repository\RepositoryFactory::vod()->builder()->select(array('COUNT(*) AS n'))->where('pic_slide', '!=', '');
+        $kw = trim($keyword);
+        if ($kw !== '') {
+            $esc = function_exists('like_escape') ? like_escape(htmlspecialchars($kw, ENT_QUOTES, 'UTF-8')) : str_replace(array('\\', '%', '_'), array('\\\\', '\\%', '\\_'), htmlspecialchars($kw, ENT_QUOTES, 'UTF-8'));
+            $qb->where('name', 'LIKE', '%' . $esc . '%');
+        }
+        $rows = $qb->first();
         return $rows ? intval($rows['n']) : 0;
     }
 
@@ -63,7 +82,7 @@ class VodEditService
      * @param mixed $d 连接选择器（仅作存在性守卫，builder() 未透传，同 posterCount）
      * @return array|false 已格式化的 vid => 行列表（键由 arrlist_multisort 按 vid 重建）；无连接返回 FALSE；无命中返回 get() 的空数组
      */
-    public static function posterList(int $page, int $pagesize, $d = NULL)
+    public static function posterList(int $page, int $pagesize, $d = NULL, string $keyword = '')
     {
         $db = _SERVER('db') ?? NULL;
         $d = $d ?: $db;
@@ -71,7 +90,22 @@ class VodEditService
         $page = max(1, intval($page));
         $pagesize = intval($pagesize);
         $start = ($page - 1) * $pagesize;
-        $videolist = \App\Repository\RepositoryFactory::vod()->builder()->where('pic_slide', '!=', '')->orderBy('vid', 'DESC')->limit($pagesize, $start)->get();
+        $qb = \App\Repository\RepositoryFactory::vod()->builder()->where('pic_slide', '!=', '');
+        $kw = trim($keyword);
+        if ($kw !== '') {
+            $esc = function_exists('like_escape') ? like_escape(htmlspecialchars($kw, ENT_QUOTES, 'UTF-8')) : str_replace(array('\\', '%', '_'), array('\\\\', '\\%', '\\_'), htmlspecialchars($kw, ENT_QUOTES, 'UTF-8'));
+            $qb->where('name', 'LIKE', '%' . $esc . '%');
+        }
+        // 先只取 vid 再按主键回表：「有海报」条件用不上索引要扫全表，扫描时只读 vid 比读整行（含 play_url 大字段）快一倍多
+        $idRows = $qb->select(array('vid'))->orderBy('vid', 'DESC')->limit($pagesize, $start)->get();
+        if (!is_array($idRows)) return $idRows;
+        $ids = array_map('intval', array_column($idRows, 'vid'));
+        $videolist = $ids ? \App\Repository\RepositoryFactory::vod()->builder()->whereIn('vid', $ids)->get() : array();
+        // 纯数字既可能是片名（如《1917》）也可能是影片 ID：首页额外带上 ID 精确命中的那一部
+        if (1 === $page && ctype_digit($kw) && is_array($videolist) && !in_array(intval($kw), array_map('intval', array_column($videolist, 'vid')), TRUE)) {
+            $exact = \App\Repository\RepositoryFactory::vod()->builder()->where('pic_slide', '!=', '')->where('vid', '=', intval($kw))->first();
+            $exact and $videolist[] = $exact;
+        }
         if ($videolist) {
             $videolist = arrlist_multisort($videolist, 'vid', FALSE);
             foreach ($videolist as &$video) {
@@ -91,10 +125,14 @@ class VodEditService
      * @param int $uid 当前管理员 uid
      * @return array 模板变量表（header/videolist/pagination/safe_token/...）
      */
-    public static function posterListPage(int $page, int $pagesize, int $uid): array
+    public static function posterListPage(int $page, int $pagesize, int $uid, string $keyword = ''): array
     {
-        $n = self::posterCount();
-        $videolist = self::posterList($page, $pagesize);
+        $kw = trim($keyword);
+        $n = self::posterCount(NULL, $kw);
+        // 没有带海报的影片时不再扫第二遍表；纯数字关键词还要按影片 ID 精确查，照常取列表
+        $videolist = ($n > 0 || ctype_digit($kw)) ? self::posterList($page, $pagesize, NULL, $kw) : array();
+        $pageParams = array('page' => '{page}');
+        if ($kw !== '') $pageParams['keyword'] = $kw;
 
         return array(
             'header' => array(
@@ -102,9 +140,9 @@ class VodEditService
             ),
             'cid' => 0,
             'videolist' => $videolist ?: NULL,
-            'pagination' => pagination(url('vod-posterlist', array('page' => '{page}'), TRUE), $n, $page, $pagesize),
+            'pagination' => pagination(url('vod-posterlist', $pageParams, TRUE), $n, $page, $pagesize),
             'safe_token' => bull_token_set($uid, 'admin_vod_batch'),
-            'keyword' => '',
+            'keyword' => $kw,
         );
     }
 
@@ -209,7 +247,7 @@ class VodEditService
             }
         }
 
-        bull_token_set($uid, 'admin_vod_uploadposter');
+        $uploadPosterToken = bull_token_set($uid, 'admin_vod_uploadposter');
         return array(
             'header' => array(
                 'title' => lang('edit'),
@@ -219,11 +257,11 @@ class VodEditService
             'page' => $page,
             'video' => $video,
             'cid' => $video['cid'],
-            // 修复：vod_update.html 分类下拉遍历 $columnlist，此前 editPage 未下发致下拉恒空无法选分类
-            'columnlist' => category_list(cate_list_cache()),
+            'columnlist' => \App\Service\Content\CateService::contentOptions((array)\App\Service\Content\CateService::listCache(), 0),
             'extra' => array('vid' => $vid, 'page' => $page),
             'referer' => http_referer(),
             'safe_token' => bull_token_set($uid, 'admin_vod_update'),
+            'upload_poster_token' => $uploadPosterToken,
         );
     }
 
@@ -250,7 +288,7 @@ class VodEditService
             $v = trim(admin_param_text($key, '', 1024));
             if ($v === '') return '';
             $probe = preg_replace('/[\x00-\x20\x7F]/', '', $v);
-            if (!preg_match('#^(https?://|/)#i', (string)$probe) || preg_match('#^//#', (string)$probe)) {
+            if (!preg_match('#^(https?://|/)#i', (string)$probe) || preg_match('#^[/\\\\]{2}#', (string)$probe) || str_contains((string)$probe, '\\')) {
                 message(-1, '图片地址仅支持 http://、https:// 或站内 / 相对路径');
             }
             return xn_url_strip($v);
@@ -259,8 +297,8 @@ class VodEditService
             // 纯文本展示字段入库转义（与采集导入面同口径，防管理端输入 → 前台存储型 XSS；审计修复）
             'name' => htmlspecialchars(admin_param_text('name', '', 255), ENT_QUOTES, 'UTF-8'),
             'sub' => htmlspecialchars(admin_param_text('sub', '', 255), ENT_QUOTES, 'UTF-8'),
-            'alias' => admin_param_text('alias', '', 32),
-            'cid' => admin_param_int('cid', 0),
+            'alias' => xn_url_strip(admin_param_text('alias', '', 32)),
+            'cid' => admin_param_int('cid', 0, 0, 4294967295),
             'sticky' => admin_param_int('sticky', 0, 0, 1),
             'status' => admin_param_int('status', 0, 0, 9),
             'area' => htmlspecialchars(admin_param_text('area', '', 20), ENT_QUOTES, 'UTF-8'),
@@ -268,11 +306,11 @@ class VodEditService
             'year' => htmlspecialchars(admin_param_text('year', '', 10), ENT_QUOTES, 'UTF-8'),
             'version' => htmlspecialchars(admin_param_text('version', '', 30), ENT_QUOTES, 'UTF-8'),
             'en' => htmlspecialchars(admin_param_text('en', '', 255), ENT_QUOTES, 'UTF-8'),
-            'letter' => admin_param_text('letter', '', 1),
-            'views' => admin_param_int('views', 0, 0),
-            'favorites' => admin_param_int('favorites', 0, 0),
-            'likes' => admin_param_int('likes', 0, 0),
-            'douban_id' => admin_param_int('douban_id', 0, 0),
+            'letter' => xn_url_strip(admin_param_text('letter', '', 1)),
+            'views' => admin_param_int('views', 0, 0, 2147483647),
+            'favorites' => admin_param_int('favorites', 0, 0, 4294967295),
+            'likes' => admin_param_int('likes', 0, 0, 4294967295),
+            'douban_id' => admin_param_int('douban_id', 0, 0, 4294967295),
             'douban_score' => min(9.9, max(0, floatval(param('douban_score', 0)))),
             'actor' => htmlspecialchars(admin_param_text('actor', '', 255), ENT_QUOTES, 'UTF-8'),
             'director' => htmlspecialchars(admin_param_text('director', '', 255), ENT_QUOTES, 'UTF-8'),
@@ -280,7 +318,7 @@ class VodEditService
             'behind' => htmlspecialchars(admin_param_text('behind', '', 100), ENT_QUOTES, 'UTF-8'),
             'pic' => $cleanPic('pic'),
             'pic_slide' => $cleanPic('pic_slide'),
-            'play_from' => admin_param_text('play_from', '', 255),
+            'play_from' => xn_url_strip(admin_param_text('play_from', '', 255)),
             'blurb' => htmlspecialchars(admin_param_text('blurb', '', 255), ENT_QUOTES, 'UTF-8'),
             'remarks' => htmlspecialchars(admin_param_text('remarks', '', 100), ENT_QUOTES, 'UTF-8'),
             'content' => ($content = param('content', '', FALSE)) ? xn_html_safe($content) : '',
@@ -302,6 +340,13 @@ class VodEditService
         } else {
             \App\Service\Content\VideoService::stickyDelete($vid);
         }
+        if (!empty(_SERVER('conf')['es_on']) && \App\Service\System\ElasticService::available()) {
+            if (0 === intval($update['status'])) {
+                \App\Service\System\ElasticService::insertOne($vid, (string)$update['name']);
+            } else {
+                \App\Service\System\ElasticService::deleteOne($vid);
+            }
+        }
         return TRUE;
     }
 
@@ -316,7 +361,7 @@ class VodEditService
         try {
             $result = self::update($vid, $uid);
         } catch (\RuntimeException $e) {
-            message(-1, xn_h($e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage()));
+            message(-1, $e instanceof \PDOException ? '保存失败，请重试；本次修改已回滚' : $e->getMessage());
         }
         FALSE === $result and message(-1, lang('update_failed'));
         admin_audit_log('vod_update', array('vid' => $vid));

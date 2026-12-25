@@ -289,19 +289,121 @@ class AdminMenuService
             'visible' => ($repn > 0),
         );
 
-        // 退出登录
+        // 退出登录（POST 表单提交，避免 safe_token 暴露在 URL / Referer / 日志中）
         $items[] = array(
             'blank' => true,
             'comment' => '<!-- 退出登录 -->',
-            'blank' => true,
             'li_class' => 'slide',
             'li_style' => ' style="margin-top:auto;"',
-            'anchor_open' => '<a class="side-menu__item has-link" href="' . url('index-logout', array('safe_token' => bull_token_set($uid, 'admin_logout')), TRUE) . '" data-label="' . lang('logout') . '">',
+            'post_action' => url('index-logout', array(), TRUE),
+            'post_fields' => array('safe_token' => bull_token_set($uid, 'admin_logout')),
+            'data_label' => lang('logout'),
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>',
             'label' => lang('logout'),
         );
 
+        $items = self::filterItemsByAccess($items, $uid);
         return \App::fire('admin.menu.items', $items);
+    }
+
+    /**
+     * 按当前管理员所属用户组权限过滤侧栏菜单项（超级管理员 gid=1 原样返回，保持逐字节输出兼容；子管理员隐藏无权限项与超管专属子项）。
+     */
+    private static function filterItemsByAccess(array $items, $uid): array
+    {
+        $curGid = intval($GLOBALS['gid'] ?? 0);
+        if ($curGid <= 0 && intval($uid) > 0 && class_exists(\App\Service\Account\UserService::class)) {
+            $uRow = \App\Service\Account\UserService::read(intval($uid));
+            $curGid = intval($uRow['gid'] ?? 0);
+        }
+        if ($curGid <= 0 || $curGid === 1) {
+            return $items;
+        }
+        $can = static function (string $perm) use ($curGid): bool {
+            return class_exists(\App\Service\Account\GroupService::class) && FALSE !== \App\Service\Account\GroupService::access($curGid, $perm);
+        };
+        $routePerms = array(
+            'vod-list' => 'managevod',
+            'art-list' => 'manageart',
+            'cate-list' => 'managecate',
+            'api-list' => 'manageapi',
+            'api-fastapi' => 'manageapi',
+            'attachment-list' => 'manageset',
+            'user-list' => 'manageuser',
+            'link' => 'managelink',
+            'ad-list' => 'managead',
+            'tmpl-cloud' => 'managetmpl',
+            'set-set' => 'manageset',
+            'hot-search' => 'managehot',
+            'task-list' => 'manageset',
+            'addon-list' => 'manageplugin',
+        );
+        $superOnlySubRoutes = array(
+            'tmpl-file', 'set-domain', 'set-rw', 'set-throttle', 'set-es', 'set-rm', 'set-upgrade', 'set-rep',
+        );
+        // 只认链接地址：整段标签里的 class="has-link" 等字样会误中路由名
+        $hasRoute = static fn(string $hay, string $rk): bool => str_contains($hay, 'href="' . url($rk, '', TRUE) . '"');
+        $filtered = array();
+        foreach ($items as $it) {
+            if (($it['type'] ?? 'item') === 'label' || !empty($it['post_action'])) {
+                $filtered[] = $it;
+                continue;
+            }
+            $haystack = (string)($it['anchor_open'] ?? '');
+            if (!empty($it['children']) && is_array($it['children'])) {
+                foreach ($it['children'] as $c0) {
+                    $haystack .= ' ' . (string)($c0['anchor_open'] ?? '');
+                }
+            }
+            if ($hasRoute($haystack, 'recycle-list')) {
+                if (!$can('managevod') && !$can('manageart')) continue;
+            } elseif ($hasRoute($haystack, 'set-upgrade') || $hasRoute($haystack, 'set-rep')) {
+                $it['visible'] = false;
+                $filtered[] = $it;
+                continue;
+            } else {
+                $allowed = true;
+                foreach ($routePerms as $needle => $permKey) {
+                    if ($hasRoute($haystack, $needle)) {
+                        $allowed = $can($permKey);
+                        break;
+                    }
+                }
+                if (!$allowed) {
+                    if (array_key_exists('visible', $it)) {
+                        $it['visible'] = false;
+                        $filtered[] = $it;
+                    }
+                    continue;
+                }
+            }
+            if (!empty($it['children']) && is_array($it['children'])) {
+                $newChildren = array();
+                foreach ($it['children'] as $ch) {
+                    $chHref = (string)($ch['anchor_open'] ?? '');
+                    $skipChild = false;
+                    foreach ($superOnlySubRoutes as $sr) {
+                        if ($hasRoute($chHref, $sr)) {
+                            $skipChild = true;
+                            break;
+                        }
+                    }
+                    if (!$skipChild && $hasRoute($chHref, 'user-create') && !$can('managecreateuser')) {
+                        $skipChild = true;
+                    }
+                    if (!$skipChild && $hasRoute($chHref, 'user-group_list') && !$can('managegroup') && !$can('manageupdategroup')) {
+                        $skipChild = true;
+                    }
+                    if (!$skipChild) {
+                        $newChildren[] = $ch;
+                    }
+                }
+                if (empty($newChildren)) continue;
+                $it['children'] = $newChildren;
+            }
+            $filtered[] = $it;
+        }
+        return $filtered;
     }
 
     /**
@@ -335,14 +437,28 @@ class AdminMenuService
             $html .= isset($it['li_pre']) ? $it['li_pre'] : ''; // 条件项 if 行前导 12 空格（换行被 PHP 吞掉）
             $style = isset($it['li_style']) ? $it['li_style'] : '';
             $html .= '            <li class="' . $it['li_class'] . '"' . $style . ">\n";
-            $html .= '                ' . $it['anchor_open'] . "\n";
-            $html .= "                    <span class=\"side-menu__icon\">\n";
-            $html .= '                        ' . $it['icon'] . "\n";
-            $html .= "                    </span>\n";
-            $html .= '                    <span class="side-menu__label">' . $it['label'] . "</span>\n";
-            if (!empty($it['badge'])) $html .= '                    ' . $it['badge'] . "\n";
-            if (!empty($it['angle'])) $html .= '                    ' . self::$angle . "\n";
-            $html .= "                </a>\n";
+            if (!empty($it['post_action'])) {
+                $html .= '                <form method="post" action="' . htmlspecialchars((string)$it['post_action'], ENT_QUOTES, 'UTF-8') . "\" class=\"m-0\">\n";
+                foreach ((array)($it['post_fields'] ?? array()) as $fk => $fv) {
+                    $html .= '                    <input type="hidden" name="' . htmlspecialchars((string)$fk, ENT_QUOTES, 'UTF-8') . '" value="' . htmlspecialchars((string)$fv, ENT_QUOTES, 'UTF-8') . "\">\n";
+                }
+                $html .= '                    <button type="submit" class="side-menu__item has-link" data-label="' . htmlspecialchars((string)($it['data_label'] ?? ''), ENT_QUOTES, 'UTF-8') . "\">\n";
+                $html .= "                        <span class=\"side-menu__icon\">\n";
+                $html .= '                            ' . $it['icon'] . "\n";
+                $html .= "                        </span>\n";
+                $html .= '                        <span class="side-menu__label">' . $it['label'] . "</span>\n";
+                $html .= "                    </button>\n";
+                $html .= "                </form>\n";
+            } else {
+                $html .= '                ' . $it['anchor_open'] . "\n";
+                $html .= "                    <span class=\"side-menu__icon\">\n";
+                $html .= '                        ' . $it['icon'] . "\n";
+                $html .= "                    </span>\n";
+                $html .= '                    <span class="side-menu__label">' . $it['label'] . "</span>\n";
+                if (!empty($it['badge'])) $html .= '                    ' . $it['badge'] . "\n";
+                if (!empty($it['angle'])) $html .= '                    ' . self::$angle . "\n";
+                $html .= "                </a>\n";
+            }
             if (!empty($it['children'])) {
                 $html .= "                <ul class=\"slide-menu\">\n";
                 foreach ($it['children'] as $ch) {

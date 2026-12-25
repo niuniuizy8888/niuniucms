@@ -19,10 +19,12 @@ if ('GET' == $method) {
 if ('POST' == $method) {
     $type = admin_param_int('type');
     if (1 == $type) {
-        \App\Service\Admin\HotManageService::delete($uid);
+        $deleted = \App\Service\Admin\HotManageService::delete($uid);
+        FALSE === $deleted and message(-1, lang('delete_failed'));
+        0 === $deleted and message(-1, '该热门搜索不存在或已被删除，请刷新列表');
         message(0, lang('delete_successfully'));
     } elseif (2 == $type) {
-        \App\Service\Admin\HotManageService::truncate($uid);
+        FALSE === \App\Service\Admin\HotManageService::truncate($uid) and message(-1, lang('delete_failed'));
         message(0, '已清空');
     } else {
         message(-1, lang('parameter_error'));

@@ -3,12 +3,15 @@ namespace App\Service\Admin;
 
 class ConfigRuntimeService
 {
+    /** 站点根下的实体目录：Web 服务器会先于 PHP 拦截或命中它们，不能作为分类/路由别名。 */
+    public const RESERVED_DIRS = array('config', 'core', 'data', 'tools', 'docker', 'lang', 'model', 'route', 'runtime', 'deploy', 'dev', 'install', 'tests', 'task', 'static', 'template', 'upload', 'plugins');
+
     /**
      * 保存「站点设置」表单：双通道落库——基础键走 config_runtime_set_values()（KV 运行时层深合并，不改物理 config.php，§三.5），
      * website_mode/tpl_mode 合进 $config['setting'] 后 setting_set('conf')（⚠ 整档 REPLACE、非原子，并发保存会互相覆盖，见 kv.php setting_set 注释）。
      * 转义口径（VULN-002 存储型 XSS 修复，红线 §二.4「输出前上下文转义在入库处兜住」）：
      * sitename/area/lang/year = xn_html_safe+filter_all_html 后再 htmlspecialchars(ENT_QUOTES)（它们渲染进模板属性位）；
-     * logo/tg/email 剥 <>"'` 与控制字符（URL/邮箱口径）；agg（站点统计代码）先 html_entity_decode 还原、再 xn_html_safe 白名单过滤。
+     * logo/tg/email 剥 <>"'` 与控制字符（URL/邮箱口径）；agg（站点统计代码）原样保存到物理 config.php，仅超级管理员可改。
      * 末尾写 admin_audit_log('set_save')。调用前提：路由层权限位 + admin_bull_token_guard 已过（本方法不做鉴权）。
      * @param array $payload 表单原始值（应已经 param() 默认转义链）
      * @param array $config  当前完整配置树（setting 节点在其上合并）
@@ -31,12 +34,11 @@ class ConfigRuntimeService
         // <meta content="{$nncms.site_name}"/>、ld+json），filter_all_html/xn_html_safe 均不处理引号，
         // 与 saveSeo() 对 seo_* 的口径对齐，统一补 ENT_QUOTES；logo/tg/email 为 URL/邮箱，
         // 剥除引号/尖括号/反引号/控制字符（同 xn_url_strip 口径）。
-        // agg 为站点统计代码（设计上原样输出），保持不动（模板当前未渲染，见审计报告）。
+        // 去字符之外还要看协议：主题会把 logo/tg 放进 href/src，`javascript:` 不含任何被剥的字符。
+        // agg（站点统计代码）由页脚原样输出，等同全站脚本：不进 runtime_conf，与下方 cdn_* 一起只由超级管理员写物理 config.php。
         $replace = array(
-            'sitename' => htmlspecialchars(xn_html_safe(filter_all_html($payload['sitename'] ?? '')), ENT_QUOTES, 'UTF-8'),
-            'logo' => preg_replace('/[\x00-\x1F\x7F<>"\'`]/', '', (string)($payload['logo'] ?? '')),
+            'sitename' => htmlspecialchars(xn_html_safe(filter_all_html($payload['sitename'] ?? '', true)), ENT_QUOTES, 'UTF-8'),
             'pagesize' => intval($payload['pagesize'] ?? 20),
-            'postlist_pagesize' => intval($payload['postlist_pagesize'] ?? 20),
             'listsize' => intval($payload['listsize'] ?? 20),
             'linksize' => intval($payload['linksize'] ?? 20),
             'tagsize' => intval($payload['tagsize'] ?? 20),
@@ -50,19 +52,34 @@ class ConfigRuntimeService
             'area' => htmlspecialchars(xn_html_safe(filter_all_html($payload['area'] ?? '')), ENT_QUOTES, 'UTF-8'),
             'lang' => htmlspecialchars(xn_html_safe(filter_all_html($payload['lang'] ?? '')), ENT_QUOTES, 'UTF-8'),
             'year' => htmlspecialchars(xn_html_safe(filter_all_html($payload['year'] ?? '')), ENT_QUOTES, 'UTF-8'),
-            'agg' => xn_html_safe(html_entity_decode($payload['agg'] ?? '', ENT_QUOTES | ENT_HTML5, 'UTF-8')),
-            'tg' => preg_replace('/[\x00-\x1F\x7F<>"\'`]/', '', (string)($payload['tg'] ?? '')),
-            'email' => preg_replace('/[\x00-\x1F\x7F<>"\'`]/', '', (string)($payload['email'] ?? '')),
+            'tg' => trim((string)xn_url_strip($payload['tg'] ?? '')),
+            'email' => trim((string)xn_url_strip($payload['email'] ?? '')),
         );
+        if (array_key_exists('logo', $payload)) {
+            $replace['logo'] = trim((string)xn_url_strip($payload['logo']));
+            if (!xn_url_scheme_ok($replace['logo'])) {
+                return array('success' => false, 'msg' => 'Logo 地址只能是 http(s) 链接或站内路径');
+            }
+        }
+        // tg 可以只填账号名，也可以填链接
+        if (!xn_url_scheme_ok($replace['tg'], array('http', 'https', 'tg'))) {
+            return array('success' => false, 'msg' => 'Telegram 请填写账号名或 http(s)、tg 链接');
+        }
+        if ('' !== $replace['email'] && !filter_var($replace['email'], FILTER_VALIDATE_EMAIL)) {
+            return array('success' => false, 'msg' => '联系邮箱格式不正确');
+        }
         // ⚠ 写失败如实上报（审查修复）：旧实现无视 kv REPLACE 返回值，库写失败仍回「保存成功」。
         if (FALSE === config_runtime_set_values(array_merge($replace, $matchSettings))) {
             return array('success' => false, 'msg' => lang('save_failed'));
         }
-        // cdn_on / admin_bind_ip / cdn_trusted_ips 属于启动期安全边界配置（禁止进入 runtime_conf KV），仅超级管理员变更时写入物理 config.php
+        // cdn_on / admin_bind_ip / cdn_trusted_ips / agg 禁止进入 runtime_conf KV，仅超级管理员变更时写入物理 config.php
         if (intval($GLOBALS['gid'] ?? 0) === 1 && function_exists('nncms_runtime_path_w') && function_exists('file_replace_var')) {
             $curConf = _SERVER('conf');
             $curConf = is_array($curConf) ? $curConf : array();
             $bootDiff = array();
+            if (array_key_exists('agg', $payload) && (string)$payload['agg'] !== (string)($curConf['agg'] ?? '')) {
+                $bootDiff['agg'] = (string)$payload['agg'];
+            }
             if (array_key_exists('cdn_on', $payload)) {
                 $cdnOn = intval($payload['cdn_on']) ? 1 : 0;
                 if ($cdnOn !== intval($curConf['cdn_on'] ?? 0)) {
@@ -85,8 +102,30 @@ class ConfigRuntimeService
                 }
             }
             if (!empty($bootDiff)) {
-                if (FALSE === file_replace_var(\nncms_runtime_path_w('config.php'), $bootDiff)) {
-                    return array('success' => false, 'msg' => '保存失败：配置文件不可写（CDN / 安全设置未更新）');
+                $cfgPath = \nncms_runtime_path_w('config.php');
+                if (FALSE === file_replace_var($cfgPath, $bootDiff)) {
+                    return array('success' => false, 'msg' => '保存失败：配置文件不可写（CDN / 安全设置 / 统计代码未更新）');
+                }
+                if (function_exists('opcache_invalidate')) {
+                    @opcache_invalidate($cfgPath, true);
+                }
+                $mergedConf = array_merge($curConf, $bootDiff);
+                $_SERVER['conf'] = $mergedConf;
+                $GLOBALS['conf'] = $mergedConf;
+                if (class_exists('App', false)) {
+                    \App::set('conf', $mergedConf);
+                }
+                if (function_exists('ip')) {
+                    $freshIp = (string)ip();
+                    $_SERVER['ip'] = $freshIp;
+                    $GLOBALS['ip'] = $freshIp;
+                    if (class_exists('App', false)) {
+                        \App::set('ip', $freshIp);
+                    }
+                }
+                $curUid = intval($GLOBALS['uid'] ?? (_SESSION('uid') ?: 0));
+                if ($curUid > 0 && function_exists('admin_token_set')) {
+                    admin_token_set($curUid, intval($mergedConf['admin_bind_ip'] ?? 0));
                 }
             }
         }
@@ -94,10 +133,15 @@ class ConfigRuntimeService
         $setting = array_value($config, 'setting');
         // 首次保存时 config.php 可能无 setting 键（或为标量），兑底数组避免 Cannot use a scalar value as an array
         if (!is_array($setting)) $setting = array();
-        $setting['website_mode'] = intval($payload['website_mode'] ?? 0);
+        if (array_key_exists('website_mode', $payload)) {
+            $setting['website_mode'] = intval($payload['website_mode']);
+        }
         $setting['tpl_mode'] = intval($payload['tpl_mode'] ?? 0);
         $config['setting'] = $setting;
-        setting_set('conf', $config);
+        if (FALSE === setting_set('conf', $config)) {
+            return array('success' => false, 'msg' => lang('save_failed'));
+        }
+        function_exists('page_cache_bump') and page_cache_bump(true);
 
         admin_audit_log('set_save', array());
         return array('success' => true, 'msg' => lang('modify_successfully'));
@@ -122,7 +166,9 @@ class ConfigRuntimeService
      */
     public static function saveRoutes(array $rows): array
     {
-        empty($rows) && message(1, lang('data_is_empty'));
+        if (empty($rows)) {
+            return array('success' => false, 'msg' => lang('data_is_empty'));
+        }
         $conf = _SERVER('conf');
         $current = (isset($conf['route']) && is_array($conf['route'])) ? $conf['route'] : array();
         $route = $current;
@@ -149,7 +195,7 @@ class ConfigRuntimeService
         $seen = array();
         foreach ($route as $key => $alias) {
             if (!is_string($alias) || '' === $alias) continue;
-            if (in_array($alias, $reserved, true)) {
+            if (in_array($alias, $reserved, true) || in_array(strtolower($alias), self::RESERVED_DIRS, true)) {
                 // 提示带键名（复核修正）：旧文案恒为「别名冲突」不带键，冲突存在期间任何路由保存都被拒，
                 // 管理员不知道改哪个键 ⇒ 自解困难。
                 return array('success' => false, 'msg' => lang('route_alias_conflict') . ' [' . $key . '=' . $alias . ']');
@@ -189,9 +235,6 @@ class ConfigRuntimeService
         $replace = array();
         $replace['danmu'] = array(
             'on' => intval($payload['on'] ?? 0),
-            // 'cdn' 键已停用：前台模板固定用本站 /static/ 资源，不再读该键。
-            // 仍写入仅为兼容既有配置键位（缺省值取 1 = 原「本地资源」语义），新代码不要使用。
-            'cdn' => intval($payload['cdn'] ?? 1),
             'start_ad' => intval($payload['start_ad'] ?? 0),
             'danmu_toggle' => intval($payload['danmu_toggle'] ?? 0),
             'pause_ad' => intval($payload['pause_ad'] ?? 0),
@@ -209,6 +252,7 @@ class ConfigRuntimeService
         if (FALSE === config_runtime_set_values($replace)) {
             return array('success' => false, 'msg' => lang('save_failed'));
         }
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('danmu_update', array('on' => intval($payload['on'] ?? 0)));
         return array('success' => true, 'msg' => lang('modify_successfully'));
     }
@@ -234,14 +278,15 @@ class ConfigRuntimeService
         $old = isset($conf['seo']) && is_array($conf['seo']) ? $conf['seo'] : array();
         // filter_all_html/xn_html_safe 均不处理引号，前台 <title>/meta content 属性上下文会逃逸——入库统一补 ENT_QUOTES
         $old[$page] = array(
-            'seo_title' => htmlspecialchars(filter_all_html($seo_title), ENT_QUOTES, 'UTF-8'),
-            'seo_des' => htmlspecialchars(xn_html_safe($seo_des), ENT_QUOTES, 'UTF-8'),
-            'seo_key' => htmlspecialchars(filter_all_html($seo_key), ENT_QUOTES, 'UTF-8'),
+            'seo_title' => htmlspecialchars(filter_all_html($seo_title, true), ENT_QUOTES, 'UTF-8'),
+            'seo_des' => htmlspecialchars(filter_all_html($seo_des, true), ENT_QUOTES, 'UTF-8'),
+            'seo_key' => htmlspecialchars(filter_all_html($seo_key, true), ENT_QUOTES, 'UTF-8'),
         );
         // ⚠ 写失败如实上报（审查修复）：KV 写失败不再回「保存成功」。
         if (FALSE === config_runtime_set_values(array('seo' => $old))) {
             return array('success' => false, 'msg' => lang('save_failed'));
         }
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('seo_update', array('page' => $page));
         return array('success' => true, 'msg' => lang('modify_successfully'));
     }
@@ -296,6 +341,6 @@ class ConfigRuntimeService
             return array('success' => false, 'msg' => lang('save_failed'));
         }
         admin_audit_log('set_es_toggle', array('es_on' => $es_on));
-        return array('success' => true, 'msg' => '搜索将使用elasticsearch 记得开启搜索功能');
+        return array('success' => true, 'msg' => $es_on ? '搜索将使用 Elasticsearch，记得开启搜索功能' : '已关闭 Elasticsearch，搜索改用数据库');
     }
 }

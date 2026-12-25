@@ -3,6 +3,10 @@
     <div class="side-app">
 
                 <?php include _include(ADMIN_PATH.'html/partials/set_tabs.html');?>
+                <?php $_gateConf = _SERVER('conf'); if (!empty($site) && '' === trim((string)($_gateConf['site_host'] ?? '')) && empty($_gateConf['allowed_hosts'])) { ?>
+                <?php /* 常驻提示：保存后的提示条不到 1 秒就随页面刷新消失。不自动把当前后台域名写成 site_host——主站往往还有 www、裸域等其他域名，只写一个会让其余域名被拒绝 */ ?>
+                <div class="alert alert-warning" role="alert">主站域名尚未登记，域名白名单没有启用。如需启用，请在站点配置文件中填写 site_host，并把主站其余域名写入 allowed_hosts。</div>
+                <?php } ?>
 <div class="card">
             <div class="card-header">
                 <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/></svg></div>
@@ -65,7 +69,7 @@
                     <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
                 </form>
                 <form id="del_<?php echo xn_h($item['site_domain']);;?>" method="post" action="<?php echo url('set-domain_del',array(),TRUE);?>" class="d-none ajaxform" data-reload="1">
-                    <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
+                    <input type="hidden" name="safe_token" value="<?php echo xn_h($safe_token_del ?? ''); ?>">
                     <input type="hidden" name="site_domain" value="<?php echo xn_h($item['site_domain']);;?>">
                 </form>
                 <?php } ?>
@@ -83,10 +87,10 @@
                 </div>
                 <div class="modal-body">
                     <form action="<?php echo url('set-domain_add', '', TRUE);?>" method="post" class="ajaxform" data-reload="1" id="batchForm">
-                    <input type="hidden" name="safe_token" value="<?php echo $safe_token??''; ?>">
+                    <input type="hidden" name="safe_token" value="<?php echo xn_h($safe_token_add ?? ''); ?>">
                         <div class="mb-3">
                             <label class="form-label fw-bold">请输入站点数据（每行一条，用 <code>|</code> 分隔）</label>
-                            <p class="text-muted small">格式：<strong>site_domain|site_name|path|site_rewrite</strong>（后三项可留空，留空 = 跟随主站）。填 a.com 作用于 a.com 及其所有未单独登记的子域名；填 m.a.com、www.a.com 只作用于该主机，可分别配置。</p>
+                            <p class="text-muted small">格式：<strong>site_domain|site_name|path|site_rewrite</strong>（后三项可留空，留空 = 跟随主站）。填 a.com 作用于 a.com 及其所有未单独登记的子域名；填 m.a.com、www.a.com 只作用于该主机，可分别配置；只登记 a.com 时 www.a.com 共用它的配置；只登记 www.a.com 时，a.com 要共用它的配置，需先在站点配置文件中填写主站域名 site_host。</p>
                             <textarea class="form-control" name="batch_sites" rows="12" placeholder="示例：
 a.com|牛牛CMS影院||
 b.com|神策影院|default|1"><?php echo xn_h(isset($batch_sites) ? $batch_sites : '');?></textarea>
@@ -123,7 +127,7 @@ b.com|神策影院|default|1"><?php echo xn_h(isset($batch_sites) ? $batch_sites
                         <div class="mb-3">
                             <label class="form-label">域名</label>
                             <input type="text" class="form-control" name="site_domain" placeholder="a.com" required>
-                            <div class="form-text">填 a.com 作用于 a.com 及其所有未单独登记的子域名；填 m.a.com / www.a.com 只作用于该主机（优先于 a.com）</div>
+                            <div class="form-text">填 a.com 作用于 a.com 及其所有未单独登记的子域名；填 m.a.com / www.a.com 只作用于该主机（优先于 a.com）；只登记 www.a.com 时，a.com 要共用它的配置，需先在站点配置文件中填写主站域名 site_host</div>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">网站名称</label>

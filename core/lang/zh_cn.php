@@ -577,8 +577,8 @@ return array(
                 <br>
                 牛牛Cms 主程序为免费提供使用，不提供任何形式的免费服务。使用者不得将本系统应用于任何形式的非法用途，由此产生的一切法律风险，需由使用者自行承担，与本程序和开发者无关。<br>一旦下载、安装、使用牛牛，表示您即承认您已阅读、理解并同意受此条款的约束，并遵守所有相应法律和法规。如果您不同意此类条款，请不要使用本程序。
                ',
-    'already_installed' => '请删除网站 core/config 目录里的 install.lock（旧版本还可能在 core 目录里有一份，一并删除）再继续安装',
-    'installed_tips' => '程序已经安装过了，如需重新安装，请删除 config/config.php 再次安装',
+    'already_installed' => '程序已经安装过了，如需重新安装，请先删除 data/install.lock（旧版本可能在 core/config/install.lock 或 core/install.lock，存在的一并删除）',
+    'installed_tips' => '程序已经安装过了，如需重新安装，请先删除 data/config.php（旧版本在 core/config/config.php，存在的一并删除）',
     'evn_not_support_php_mysql' => '当前 PHP 环境不支持 mysql 和 pdo_mysql，无法继续安装。',
     'dbhost_is_empty' => '数据库主机不能为空',
     'dbname_is_empty' => '数据库名不能为空',

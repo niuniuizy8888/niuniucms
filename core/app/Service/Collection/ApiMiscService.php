@@ -73,7 +73,7 @@ class ApiMiscService
         CollectionCategoryService::updateKvKeys(array('bind'), static function () {
             return array('bind' => array());
         });
-        cate_list_cache_delete();
+        \App\Service\Content\CateService::deleteCache();
         if (function_exists('page_cache_bump')) {
             try { \page_cache_bump(); } catch (\Throwable $e) {}
         }
@@ -112,7 +112,7 @@ class ApiMiscService
         if (!is_array($first)) return '';
         $cols = array();
         foreach ($first as $k => $v) {
-            if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#', (string)$k)) $cols[] = (string)$k;
+            if (preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', (string)$k)) $cols[] = (string)$k;
         }
         if (empty($cols)) return '';
 
@@ -139,7 +139,10 @@ class ApiMiscService
         }
         $sql[] = 'INSERT INTO `' . $table . '` (' . implode(',', $ticks) . ') VALUES' . "\n" . implode(",\n", $values) . ';';
 
-        $name = 'cate_' . date('Ymd_His') . '_' . mt_rand(1000, 9999) . '.sql';
+        if (function_exists('ensure_dir_deny_htaccess')) {
+            ensure_dir_deny_htaccess($dir);
+        }
+        $name = 'cate_' . date('Ymd_His') . '_' . bin2hex(random_bytes(6)) . '.sql';
         $path = rtrim($dir, '/') . '/' . $name;
         $bytes = @file_put_contents($path, implode("\n", $sql) . "\n", LOCK_EX);
         if (!is_int($bytes) || $bytes < 1 || !is_file($path) || filesize($path) < 1) {
@@ -207,17 +210,7 @@ class ApiMiscService
         ];
     }
 
-    /**
-     * 一键绑定采集源：从 CloudOpsService::cloudPayload()（商店 api.php 顶层数组，自适应加密）
-     * 按 $code 取采集 API 配置——键优先 api、兼容历史 apilist（原实现只读 apilist 恒 miss，已修）。
-     * 未命中 ⇒ FALSE；命中则先按类型 autoInto 导入默认分类（'影视资源'→v，其余→x；宽松 == 比较），
-     * 再把播放器条目写入 conf['vodplayer'] 并 kv_set('vodplayer') 持久化到 KV 运行时层
-     * （历史上写物理 conf/conf.php 属失效写点，已废）。
-     * ⚠ $arr 为外部商店数据：name/player 等未再转义即入库，出口消费点须按上下文转义（§二.4）。
-     * @param string $code 采集源编码
-     * @return array|false 成功返回该采集源配置行（$arr）；未命中返回 FALSE
-     */
-    /**
+/**
      * 从商店 API 拉取默认分类模板：读取 `index.php?api=cate&cate=<v|x|av|art>`，
      * 用于把出厂分类模板集中维护在 `.domian/config/cate*.php`。
      * 请求失败/商店未配置/响应结构不符时返回空数组。

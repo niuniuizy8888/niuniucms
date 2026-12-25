@@ -35,9 +35,11 @@
   toastManager.toastClose && toastManager.toastClose.addEventListener('click', () => toastManager.hide());
 
   // 通用操作按钮类
+  const actionInstances = [];
   class ActionButton {
     constructor(btn) {
       this.btn = btn;
+      actionInstances.push(this);
       this.countEl = btn.querySelector('.action-count');
       this.aid = btn.dataset.aid || '';
       this.uid = parseInt(btn.dataset.uid, 10) || 0;
@@ -108,12 +110,20 @@
       try {
         const res = await fetch(this.api, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', 'Accept': 'application/json' },
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
           body: body.toString(),
           credentials: 'same-origin'
         });
         const text = await res.text();
-        try { data = text ? JSON.parse(text) : {}; }
+        try {
+          data = text ? JSON.parse(text) : {};
+          if (data && typeof data.safe_token === 'string' && data.safe_token) {
+            actionInstances.forEach((inst) => {
+              inst.token = data.safe_token;
+              if (inst.btn) inst.btn.dataset.token = data.safe_token;
+            });
+          }
+        }
         catch (e) { toastManager.show('服务器返回格式不正确', { duration: 2500 }); }
       } catch (err) {
         console.error('网络错误', err);

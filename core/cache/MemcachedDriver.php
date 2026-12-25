@@ -90,7 +90,7 @@ class MemcachedDriver implements CacheInterface
             $ns = $this->genNamespace();
             $map[$ns] = max(0, (int)($map[$ns] ?? 0)) + 1;
             $json = json_encode($map);
-            $tmp = $file . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
+            $tmp = $file . '.' . getmypid() . '.' . bin2hex(random_bytes(6)) . '.tmp';
             $ok = false;
             if ($json !== false && @file_put_contents($tmp, $json, LOCK_EX) !== false) {
                 $ok = @rename($tmp, $file);

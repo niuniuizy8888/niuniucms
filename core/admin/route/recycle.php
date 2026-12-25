@@ -37,8 +37,9 @@ if ('GET' == $method) {
             and message(1, lang('user_group_insufficient_privilege'));
     }
     if (1 == $type) {
-        \App\Service\Admin\RecycleManageService::restore($uid);
+        $result = \App\Service\Admin\RecycleManageService::restore($uid, true);
     } else {
-        \App\Service\Admin\RecycleManageService::purge($uid);
+        $result = \App\Service\Admin\RecycleManageService::purge($uid, true);
     }
+    message($result['code'], $result['message']);
 }

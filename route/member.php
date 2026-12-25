@@ -84,7 +84,9 @@ switch ($action) {
             $safe_token = $data['safe_token'];
             include _include(\App\Service\System\TemplateService::userHtmlFile('password.html'));
         } elseif ('POST' == $method) {
-            \App\Service\Front\MemberService::handlePassword($uid, $user);
+            $res = \App\Service\Front\MemberService::handlePassword($uid, $user);
+            $extra = !empty($res['safe_token']) ? array('safe_token' => $res['safe_token']) : array();
+            message($res['code'], $res['message'], $extra);
         }
 
         break;

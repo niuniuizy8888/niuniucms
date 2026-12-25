@@ -16,7 +16,7 @@ trait SetManageEsTrait
      * @return array summary 的固定骨架（health/es_stats/es_count/doc_count/cluster_name/cluster_status/
      *         indices_count/node_count）再叠加 header 与 safe_token（string|FALSE）
      *         ⚠ 面板值来自 ES 集群响应（cluster_name 等由远端决定）：现有消费点 core/admin/html/set_es.html
-     *           用 xn_h() 转义、计数走 intval()，新增展示位必须同样显式转义（模板层本身不转义，CLAUDE.md「安全红线·转义分层」）
+     *           用 xn_h() 转义、计数走 intval()，新增展示位必须同样显式转义（模板层本身不自动转义）
      */
     public static function esPage(array $conf, int $uid): array
     {
@@ -25,6 +25,7 @@ trait SetManageEsTrait
             'title' => 'ES设置',
         );
         $summary['safe_token'] = bull_token_set($uid, 'admin_set_es');
+        $summary['es_blocked_hint'] = \App\Service\System\ElasticService::blockedHint($conf);
         return $summary;
     }
 
@@ -67,7 +68,7 @@ trait SetManageEsTrait
     /**
      * 开/关 ES 搜索（POST）：verifyToken(**admin_set_es_on**，与保存配置的场景令牌不同)
      * → ConfigRuntimeService::setEsSwitch(intval(param('es_on',0))) 写 KV 运行时层单键 es_on。
-     * es_on=0 时前台检索回退 MySQL 前导通配 LIKE（CLAUDE.md「开发约定·N+1 红线」的性能口径）。
+     * es_on=0 时前台检索回退 MySQL 前导通配 LIKE。
      * @param int $uid 当前管理员 uid
      * @return array {code: 0, message: string}（底层恒 success=true）
      */
@@ -75,7 +76,8 @@ trait SetManageEsTrait
     {
         self::verifyToken($uid, 'admin_set_es_on');
         $result = ConfigRuntimeService::setEsSwitch(intval(param('es_on', 0)));
-        return array('code' => 0, 'message' => jump($result['msg'], url('set-es', array(), TRUE), 3));
+        $ok = !empty($result['success']);
+        return array('code' => $ok ? 0 : -1, 'message' => $ok ? jump($result['msg'], url('set-es', array(), TRUE), 3) : (string)$result['msg']);
     }
 
     public static function createEs(int $uid): array
@@ -131,12 +133,15 @@ trait SetManageEsTrait
      * 载入站群域名配置：include APP_PATH . 'core/config/domain.php' 取其 return 数组。
      * 该文件属启动期配置（index.php 在 KV 注入前读取覆盖 $conf），写侧由 SetManageDomainTrait
      * 经 ConfigBootstrapService 物理改写，**不走 KV 运行时层**。
-     * ⚠ 每次调用都重新 include（无 static 缓存），domain.php 缺失/语法坏会直接抛错。
+     * 每次调用都重新 include（无 static 缓存）；文件缺失或返回值不是数组时按空站群处理（与 index.php 入口一致），
+     * 保存时由 nncms_runtime_path_w() 在 data/ 下新建。
      * @return array domain.php 返回的配置数组（键含 site 站群映射等）
      */
     private static function domainConfig(): array
     {
-        return include \nncms_runtime_path('domain.php');
+        $file = \nncms_runtime_path('domain.php');
+        $domain = is_file($file) ? include $file : null;
+        return is_array($domain) ? $domain : array('site' => array());
     }
 
     /**

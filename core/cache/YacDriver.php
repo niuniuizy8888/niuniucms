@@ -33,19 +33,38 @@ class YacDriver implements CacheInterface
         return true;
     }
 
+    private const PAYLOAD_PREFIX = 'NNS1:';
+
+    private function packValue($value)
+    {
+        if (is_int($value)) return $value;
+        return self::PAYLOAD_PREFIX . serialize($value);
+    }
+
+    private function unpackValue($raw)
+    {
+        if (is_string($raw) && 0 === strncmp($raw, self::PAYLOAD_PREFIX, 5)) {
+            $body = substr($raw, 5);
+            $val = @unserialize($body, ['allowed_classes' => false]);
+            if ($val === false && $body !== 'b:0;') return null;
+            return $val;
+        }
+        return is_object($raw) ? null : $raw;
+    }
+
     /** @return mixed */
     public function get(string $key)
     {
         if (!$this->connect()) return null;
         $val = $this->yac->get($key);
-        return $val === false ? null : $val;
+        return $val === false ? null : $this->unpackValue($val);
     }
 
     /** @return bool */
     public function set(string $key, $value, int $ttl = 0)
     {
         if (!$this->connect()) return false;
-        return $this->yac->set($key, $value, $ttl ?: 0);
+        return $this->yac->set($key, $this->packValue($value), $ttl ?: 0);
     }
 
     /**
@@ -93,7 +112,13 @@ class YacDriver implements CacheInterface
     {
         if (!$this->connect()) return array_fill_keys($keys, null);
         $result = $this->yac->get($keys);
-        return is_array($result) ? $result : array_fill_keys($keys, null);
+        if (!is_array($result)) return array_fill_keys($keys, null);
+        $out = array();
+        foreach ($keys as $k) {
+            $val = $result[$k] ?? false;
+            $out[$k] = ($val === false) ? null : $this->unpackValue($val);
+        }
+        return $out;
     }
 
     /**

@@ -8,7 +8,6 @@ namespace App\Service\Front;
  *  - 选项值来自库内真实数据（facets），同义词/多值字段在 PHP 侧展开成「原始值 IN 列表」，
  *    查询仍走等值索引（不做 LIKE 全表扫）。
  *  - 非法选项值 / 不存在的 cid ⇒ not_found=1（路由回 404）；越界页 ⇒ redirect（302 末页）。
- * 2026-10-19 筛选审计 14 项改造（备份 /home/www/nncms_bak/filter-20261019/）。
  */
 class TypeService
 {
@@ -41,6 +40,8 @@ class TypeService
     private const OPT_SHOW = 12;     // 地区/语言主行最多 N 项，其余进「更多」
     private const AUTO_MIN = 10;     // 配置未列的库内值，条数 ≥ 此值才自动补入
     private const FACET_TTL = 1800;  // 统计缓存（另有版本键主动失效，见 bumpFacets）
+    private static array $facetMemo = array();
+    private static int $bumpSeq = 0;
 
     /** 兼容旧调用（原 core.php type_urls 下沉）：按配置列表出链接（不再被 build 使用）。 */
     public static function typeUrls($cid, $conf, $areaarray, $yeararray, $langarray, $req_area, $req_lang, $req_year)
@@ -61,7 +62,7 @@ class TypeService
     {
         $out = array();
         foreach ((array)$arr as $v) {
-            $v = trim((string)$v);
+            $v = htmlspecialchars(trim((string)$v), ENT_QUOTES, 'UTF-8', false);
             if ('' === $v || in_array($v, $out, TRUE)) continue;
             $out[] = $v;
         }
@@ -71,8 +72,11 @@ class TypeService
     /** 统一 URL 构造：空 sort 省略第 5 段（兼容旧 4 段链接）；page>1 追加 -page；page='{page}' 出模板。 */
     public static function url($route_type, $cid, $area, $year, $lang, $sort, $page = 1)
     {
-        $seg = intval($cid) . '_' . rawurlencode((string)$area) . '_' . rawurlencode((string)$year) . '_' . rawurlencode((string)$lang);
-        if ((string)$sort !== '') $seg .= '_' . rawurlencode((string)$sort);
+        $dec = static function ($v): string {
+            return html_entity_decode((string)$v, ENT_QUOTES, 'UTF-8');
+        };
+        $seg = intval($cid) . '_' . rawurlencode($dec($area)) . '_' . rawurlencode($dec($year)) . '_' . rawurlencode($dec($lang));
+        if ((string)$sort !== '') $seg .= '_' . rawurlencode($dec($sort));
         if ($page === '{page}') return url($route_type . '-' . $seg . '-{page}', '', FALSE);
         $page = intval($page);
         return url($route_type . '-' . $seg . ($page > 1 ? '-' . $page : ''), '', FALSE);
@@ -83,6 +87,7 @@ class TypeService
     {
         $out = array();
         foreach (preg_split('#\s*[,，/、|]\s*#u', trim((string)$raw)) as $part) {
+            $part = htmlspecialchars($part, ENT_QUOTES, 'UTF-8', false);
             if ($part === '' || $part === '0' || $part === '暂无' || $part === '未知') continue;
             $hit = FALSE;
             foreach (self::SYN[$field] ?? array() as $name => $list) {
@@ -93,39 +98,86 @@ class TypeService
         return array_keys($out);
     }
 
-    /** 统计缓存版本键：分类缓存清理 / 视频导入 / 删除 / 回收站还原时调用，下次请求重算。 */
-    public static function bumpFacets()
+    /** 统计缓存版本键：分类缓存清理 / 视频导入 / 删除 / 回收站还原时调用，下次查询即重算（支持同进程多次失效）。 */
+    public static function bumpFacets(): void
     {
-        static $done = FALSE;
-        if ($done || !function_exists('cache_set')) return;
-        $done = TRUE;
-        cache_shared_set('nn_type_facet_ver', strval(microtime(TRUE)), 0);
+        self::$facetMemo = array();
+        if (!function_exists('cache_shared_set')) return;
+        ++self::$bumpSeq;
+        cache_shared_set('nn_type_facet_ver', sprintf('%.6f_%d', microtime(TRUE), self::$bumpSeq), 0);
     }
 
-    /** 栏目树内三字段原始值分布：['area'=>[raw=>n],'year'=>..,'lang'=>..]。 */
+    /**
+     * 栏目树内三字段原始值分布：['area'=>[raw=>n],'year'=>..,'lang'=>..,'rows'=>[[area,lang,year,n],...]]。
+     * 单次 GROUP BY(area,lang,year) 贴合 idx_filter 顺序（实测比 3 次扫快 5.2x）。
+     * rows 保留三字段的组合条数，筛选页的结果总数直接由它求和（见 countFromFacets），不再每次 COUNT(*)。
+     */
     private static function rawFacets(array $cids)
     {
-        static $memo = array();
         $cids = array_values(array_filter(array_map('intval', $cids)));
         sort($cids);
         $ver = function_exists('cache_shared_get') ? strval(cache_shared_get('nn_type_facet_ver')) : '';
         $vis = \App\Service\Content\ContentVisibilityService::fingerprint();
         $key = 'nn_type_facets_' . md5(implode(',', $cids) . '|' . $ver . '|' . $vis);
-        if (isset($memo[$key])) return $memo[$key];
-        $c = function_exists('cache_get') ? cache_get($key) : NULL;
-        if (is_array($c) && isset($c['lang'])) return $memo[$key] = $c;
-        $out = array('area' => array(), 'year' => array(), 'lang' => array());
-        if (empty($cids)) return $memo[$key] = $out;
-        $db = $_SERVER['db'];
-        $tb = (isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod';
-        $cond = ' WHERE cid IN (' . implode(',', $cids) . ')';
-        foreach (array('area', 'year', 'lang') as $f) {
-            foreach ((array)$db->sql_find("SELECT `$f` AS v, COUNT(*) AS n FROM `$tb`$cond GROUP BY `$f`") as $r) {
-                $out[$f][(string)$r['v']] = intval($r['n']);
+        if (isset(self::$facetMemo[$key])) return self::$facetMemo[$key];
+        $emptyOut = array('area' => array(), 'year' => array(), 'lang' => array(), 'rows' => array());
+        if (empty($cids)) return self::$facetMemo[$key] = $emptyOut;
+        $loader = static function () use ($cids, $emptyOut): array {
+            $out = $emptyOut;
+            $db = $_SERVER['db'];
+            $tb = (isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod';
+            $cond = ' WHERE cid IN (' . implode(',', $cids) . ') AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`');
+            foreach ((array)$db->sql_find("SELECT `area`, `lang`, `year`, COUNT(*) AS n FROM `$tb`$cond GROUP BY `area`, `lang`, `year`") as $r) {
+                $n = intval($r['n']);
+                $a = (string)$r['area'];
+                $l = (string)$r['lang'];
+                $y = (string)$r['year'];
+                $out['rows'][] = array($a, $l, $y, $n);
+                $out['area'][$a] = ($out['area'][$a] ?? 0) + $n;
+                $out['lang'][$l] = ($out['lang'][$l] ?? 0) + $n;
+                $out['year'][$y] = ($out['year'][$y] ?? 0) + $n;
+            }
+            return $out;
+        };
+        if (function_exists('cache_remember')) {
+            $c = cache_remember($key, self::FACET_TTL, $loader);
+        } else {
+            $c = function_exists('cache_get') ? cache_get($key) : NULL;
+            if (!is_array($c) || !isset($c['lang'])) {
+                $c = $loader();
+                function_exists('cache_set') && cache_set($key, $c, self::FACET_TTL);
             }
         }
-        function_exists('cache_set') && cache_set($key, $out, self::FACET_TTL);
-        return $memo[$key] = $out;
+        if (!is_array($c) || !isset($c['lang'])) {
+            $c = $loader();
+            function_exists('cache_set') && cache_set($key, $c, self::FACET_TTL);
+        }
+        return self::$facetMemo[$key] = $c;
+    }
+
+    /**
+     * 由 rawFacets 的组合条数求筛选结果总数，与 `COUNT(*) WHERE cid IN 本栏目树 AND 状态可见 AND area/lang/year IN (原始值)` 口径一致。
+     * 31.5 万部实测：地区筛选的 COUNT(*) 要 1.4 秒（status 不在任何索引里，只能逐行回表），求和不查库。
+     * 统计缓存与列表同样在导入/删除/还原时经 bumpFacets 失效，最长滞后 FACET_TTL。
+     * @param array $raw rawFacets 结果（旧缓存没有 rows 时返回 NULL，调用方回退 COUNT）
+     * @param array $where 列表查询条件（只看 area/lang/year 三个 IN 列表）
+     * @return int|null
+     */
+    private static function countFromFacets(array $raw, array $where)
+    {
+        if (!isset($raw['rows']) || !is_array($raw['rows'])) return NULL;
+        $sets = array();
+        foreach (array('area' => 0, 'lang' => 1, 'year' => 2) as $f => $i) {
+            if (isset($where[$f])) $sets[$i] = array_flip(array_map('strval', (array)$where[$f]));
+        }
+        $n = 0;
+        foreach ($raw['rows'] as $r) {
+            foreach ($sets as $i => $set) {
+                if (!isset($set[(string)$r[$i]])) continue 2;
+            }
+            $n += intval($r[3]);
+        }
+        return $n;
     }
 
     /** 归一名 => 条数（多值记录对每个归一名各计一次）。 */
@@ -166,11 +218,31 @@ class TypeService
         $tb = (isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod';
         $ver = function_exists('cache_shared_get') ? strval(cache_shared_get('nn_type_facet_ver')) : '';
         $key = 'nn_type_cidnum_' . md5($ver);
-        $cnt = function_exists('cache_get') ? cache_get($key) : NULL;
-        if (!is_array($cnt)) {
-            $cnt = array();
-            foreach ((array)$db->sql_find("SELECT cid, COUNT(*) AS n FROM `$tb` GROUP BY cid") as $r) $cnt[intval($r['cid'])] = intval($r['n']);
-            function_exists('cache_set') && cache_set($key, $cnt, self::FACET_TTL);
+        $cntLoader = static function () use ($db, $tb): array {
+            $rows = array();
+            foreach ((array)$db->sql_find("SELECT cid, COUNT(*) AS n FROM `$tb` WHERE " . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') . " GROUP BY cid") as $r) {
+                $rows[intval($r['cid'])] = intval($r['n']);
+            }
+            return $rows;
+        };
+        // 每个前台页面的底部导航「片库」链接都会走到这里。统计缓存随每次采集入库/删除失效，
+        // 失效后第一个访客要等一次全表 GROUP BY（31.5 万部实测 3.7～7 秒，并发时多个请求同时扫）。
+        // 只是挑影片最多的频道，分类表维护的 videos 计数足够（$catelist 自带，零查询）；
+        // 计数全为 0（从未维护计数的旧库）时才退回实时统计。
+        $cnt = array();
+        foreach ($catelist as $v) {
+            $cnt[intval($v['cid'] ?? 0)] = intval($v['videos'] ?? 0);
+        }
+        if (!array_filter($cnt)) {
+            if (function_exists('cache_remember')) {
+                $cnt = cache_remember($key, self::FACET_TTL, $cntLoader);
+            } else {
+                $cnt = function_exists('cache_get') ? cache_get($key) : NULL;
+            }
+            if (!is_array($cnt)) {
+                $cnt = $cntLoader();
+                function_exists('cache_set') && cache_set($key, $cnt, self::FACET_TTL);
+            }
         }
         // 仅在模型为视频（model===0）且当前用户组可读的分类中选取默认片库频道
         $visible = \App\Service\Content\ContentVisibilityService::categoryIds();
@@ -203,7 +275,7 @@ class TypeService
             $d = rawurldecode($v);
             $v = $d !== $v ? $d : xn_urldecode($v);
         }
-        return htmlspecialchars(trim($v), ENT_QUOTES, 'UTF-8');
+        return htmlspecialchars(trim($v), ENT_QUOTES, 'UTF-8', false);
     }
 
     /**
@@ -221,10 +293,15 @@ class TypeService
         $req_lang = self::seg($parts[3]);
         $req_sort = self::seg($parts[4]);
         $page = max(1, intval($page));
-        $base = array('cid' => $cid, 'not_found' => 0, 'redirect' => '');
+        $base = array('cid' => $cid, 'not_found' => 0, 'forbidden' => 0, 'redirect' => '');
 
         $cate = ($cid && isset($catelist[$cid])) ? \App\Service\Content\CateService::read($cid) : array();
         if (empty($cate)) { $base['not_found'] = 1; return $base; }
+        $visibleCids = \App\Service\Content\ContentVisibilityService::categoryIds();
+        if (!in_array(intval($cid), $visibleCids, TRUE)) {
+            $base['forbidden'] = 1;
+            return $base;
+        }
 
         // 频道 = 自身 + 直属子栏目；子栏目 = 自身
         $parent = intval($cate['cup'] ?? 0) ?: $cid;
@@ -234,17 +311,18 @@ class TypeService
         }
         $cids = array_values(array_unique(array_filter($cids)));
         // 与当前用户组可读分类求交集，禁止通过筛选面统计或结果泄漏受限分类影片
-        $visibleCids = \App\Service\Content\ContentVisibilityService::categoryIds();
         $cids = array_values(array_intersect($cids, $visibleCids));
 
         // ---- 参数校验（非法 ⇒ 404，避免无限组合被收录） ----
         $raw = self::rawFacets($cids);
         $cnt = array('area' => self::canonCounts('area', $raw['area']), 'year' => self::canonCounts('year', $raw['year']), 'lang' => self::canonCounts('lang', $raw['lang']));
-        $okVal = function ($f, $v) use ($cnt, $areaarray, $langarray) {
+        $okVal = function ($f, $v) use ($cnt, $areaarray, $langarray, $visibleCids) {
             if ($v === '') return TRUE;
             if ($f === 'year') return (bool)preg_match('/^~?(19|20)\d\d$/', $v);
             $conf_list = $f === 'area' ? self::cleanList($areaarray) : self::cleanList($langarray);
-            return isset($cnt[$f][$v]) || in_array($v, $conf_list, TRUE) || isset(self::SYN[$f][$v]);
+            if (isset($cnt[$f][$v]) || in_array($v, $conf_list, TRUE) || isset(self::SYN[$f][$v])) return TRUE;
+            // 带着筛选条件切换栏目时，本栏目可能没有这个值；全站存在即合法，显示「没有符合条件的影片」而不是 404
+            return isset(self::canonCounts($f, self::rawFacets($visibleCids)[$f])[$v]);
         };
         if (!$okVal('area', $req_area) || !$okVal('year', $req_year) || !$okVal('lang', $req_lang) || !isset(self::SORTS[$req_sort])) {
             $base['not_found'] = 1;
@@ -253,7 +331,7 @@ class TypeService
 
         // ---- 查询条件：选中值展开为原始值 IN 列表（同义 + 多值 + 年份区间），仍走等值索引 ----
         $empty = empty($cids);
-        $where = $empty ? array() : array('cid' => count($cids) > 1 ? $cids : $cids[0]);
+        $where = $empty ? array() : array('cid' => count($cids) > 1 ? $cids : $cids[0], 'status' => \App\Service\Content\ContentVisibilityService::videoStatuses());
         foreach (array('area' => $req_area, 'year' => $req_year, 'lang' => $req_lang) as $f => $v) {
             if ($v === '') continue;
             $m = self::matchRaw($f, $v, $raw[$f]);
@@ -261,7 +339,7 @@ class TypeService
         }
         $pagesize = max(1, intval($conf['pagesize'] ?? 20));
         $listsize = max(1, intval($conf['listsize'] ?? 100));
-        $num = $empty ? 0 : intval(\App\Service\Content\VideoService::count($where));
+        $num = $empty ? 0 : (self::countFromFacets($raw, $where) ?? intval(\App\Service\Content\VideoService::count($where)));
         $totalpage = min($listsize, max(1, (int)ceil($num / $pagesize)));
         if ($page > $totalpage) {
             $base['totalpage'] = $totalpage;
@@ -273,7 +351,44 @@ class TypeService
             global $gid;
             $order = array(self::SORTS[$req_sort][1] => -1);
             $order['vid'] = -1;
-            $videolist = \App\Repository\RepositoryFactory::vod()->find($where, $order, $page, $pagesize, 'vid', \App\Service\Content\VideoService::findColsLight());
+            $vodRepo = \App\Repository\RepositoryFactory::vod();
+            $lightCols = \App\Service\Content\VideoService::findColsLight();
+            $sortCol = self::SORTS[$req_sort][1];
+            $offset = ($page - 1) * $pagesize;
+            // 多个栏目按热度排序：`cid IN (...) ORDER BY views` 用不上 (cid, views) 索引，只能全表扫描再排序
+            // （31.5 万部实测 0.55~1 秒）。改为每个栏目各取前「偏移 + 一页」条（走 cid_views 索引，单栏目 1~11 毫秒）
+            // 再合并排序；栏目太多或翻得太深时仍用原查询。
+            $mergeSort = $sortCol !== 'vid' && is_array($where['cid']) && count($where['cid']) <= 30 && $offset + $pagesize <= 2000;
+            if ($mergeSort) {
+                $cand = array();
+                foreach ($where['cid'] as $oneCid) {
+                    $w = $where;
+                    $w['cid'] = $oneCid;
+                    foreach ((array)$vodRepo->find($w, $order, 1, $offset + $pagesize, '', array('vid', $sortCol)) as $r) {
+                        $cand[] = array(intval($r['vid']), intval($r[$sortCol] ?? 0));
+                    }
+                }
+                usort($cand, static function ($a, $b) { return $b[1] <=> $a[1] ?: $b[0] <=> $a[0]; });
+                $vids = array_column(array_slice($cand, $offset, $pagesize), 0);
+                if ($vids) {
+                    $fetched = $vodRepo->find(array('vid' => $vids), array(), 1, count($vids), 'vid', $lightCols);
+                    foreach ($vids as $_vid) {
+                        if (isset($fetched[$_vid])) $videolist[$_vid] = $fetched[$_vid];
+                    }
+                }
+            } elseif ($page > 1) {
+                // 延迟回表（两阶段 ID 查）：先在窄索引上跳过深分页偏移，再按主键批量回表 20 行（实测提速 5x~7x）
+                $idRows = $vodRepo->find($where, $order, $page, $pagesize, '', array('vid'));
+                $vids = array_values(array_filter(array_map('intval', array_column((array)$idRows, 'vid'))));
+                if ($vids) {
+                    $fetched = $vodRepo->find(array('vid' => $vids), array(), 1, count($vids), 'vid', $lightCols);
+                    foreach ($vids as $_vid) {
+                        if (isset($fetched[$_vid])) $videolist[$_vid] = $fetched[$_vid];
+                    }
+                }
+            } else {
+                $videolist = $vodRepo->find($where, $order, $page, $pagesize, 'vid', $lightCols);
+            }
             foreach ($videolist as &$video) \App\Service\Content\VideoService::format($video, TRUE);
             unset($video);
             \App\Service\Content\VideoService::listAccessFilter($videolist, $gid);
@@ -285,9 +400,12 @@ class TypeService
         };
         $type_urls = array('cate' => array(), 'area' => array(), 'year' => array(), 'lang' => array(), 'sort' => array());
         $type_more = array('area' => array(), 'lang' => array());
+        $visibleMap = array_flip($visibleCids);
         foreach ($catelist as $v) {
+            $vcid = intval($v['cid'] ?? 0);
+            if (!isset($visibleMap[$vcid])) continue;
             if (intval($v['cup'] ?? 0) != $parent || intval($v['category'] ?? 0) != 0 || empty($v['name'])) continue;
-            $type_urls['cate'][] = array('id' => strval($v['cid']), 'name' => $v['name'], 'url' => $u($req_area, $req_year, $req_lang, NULL, intval($v['cid'])));
+            $type_urls['cate'][] = array('id' => strval($vcid), 'name' => $v['name'], 'url' => $u($req_area, $req_year, $req_lang, NULL, $vcid));
         }
         usort($type_urls['cate'], function ($a, $b) { return intval($a['id']) <=> intval($b['id']); });
 
@@ -305,7 +423,7 @@ class TypeService
             foreach ($opts as $name => $n) {
                 $p = array('area' => $req_area, 'year' => $req_year, 'lang' => $req_lang);
                 $p[$f] = $name;
-                $item = array('name' => htmlspecialchars($name, ENT_QUOTES, 'UTF-8'), 'num' => $n, 'url' => $u($p['area'], $p['year'], $p['lang']));
+                $item = array('name' => htmlspecialchars($name, ENT_QUOTES, 'UTF-8', false), 'num' => $n, 'url' => $u($p['area'], $p['year'], $p['lang']));
                 if (++$i <= self::OPT_SHOW || $name === $sel) $type_urls[$f][] = $item; else $type_more[$f][] = $item;
             }
             if (in_array('其它', $conf_list, TRUE) && (($cnt[$f]['其它'] ?? 0) > 0 || $sel === '其它')) {
@@ -369,7 +487,7 @@ class TypeService
             'year_is_range' => $year_is_range, 'year_early' => $year_early,
             'chips' => $chips, 'chip_n' => count($chips), 'filter_noindex' => $noindex, 'filter_canonical' => $canonical,
             'sonlist' => array(), 'num' => $num, 'page' => $page, 'pagesize' => $pagesize, 'totalpage' => $totalpage,
-            'page_url' => $page_url, 'videolist' => $videolist, 'index_page' => $index_page, 'adlist' => array(),
+            'page_url' => $page_url, 'videolist' => $videolist, 'index_page' => $index_page, 'adlist' => AdService::forArea('list'),
         );
     }
 }

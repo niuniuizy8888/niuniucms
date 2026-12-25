@@ -20,12 +20,6 @@ function config_runtime_all()
 }
 
 /**
- * 按顶层键取单项运行时配置。
- * @param string $key     配置键（顶层精确匹配，不做点号路径下钻）
- * @param mixed  $default 键缺失时的回退值
- * @return mixed 存的什么类型就返回什么类型（kv JSON 解码产物），故为 mixed
- */
-/**
  * 写单键运行时配置：整表读-改-写（读全量、覆一个键、kv_cache_set 回写），非原子，并发写会互相覆盖。
  * 敏感键的最后防线在读侧：config_runtime_apply() 每次装配都会按禁覆盖黑名单剥除（正常后台表单不在可保存白名单内，写不到这里）。
  * @param string $key   配置键
@@ -57,16 +51,6 @@ function config_runtime_set_values($values)
 }
 
 /**
- * 删除单键运行时配置：整表读-改-写（键不存在也照常回写整表，非静默跳过）。
- * @param string $key 配置键
- * @return int|FALSE kv_cache_set→kv_set REPLACE 写 kv 表的结果
- */
-/**
- * 批量删除运行时配置键：逐 unset 后整表回写（config_runtime_delete() 的多键版本）。
- * @param array $keys 待删的顶层键列表
- * @return int|FALSE 非数组或空数组直接 FALSE；否则 kv_cache_set→kv_set REPLACE 写入结果
- */
-/**
  * 把运行时 KV 配置叠加到基础配置之上：array_replace_recursive($conf, $runtime_conf)，运行时值优先。
  * 安全（S8）：叠加前先过 config_runtime_strip_forbidden() 黑名单——缓存层（尤其无认证 Redis）
  * 被写入即等价全站配置注入，auth_key/tpl_allow_php/cloud_api 等 RCE/凭据级键永远进不来。
@@ -77,6 +61,9 @@ function config_runtime_apply($conf)
 {
     $runtime_conf = config_runtime_all();
     if (empty($runtime_conf)) return $conf;
+    // agg 是后来才列入黑名单的：升级前在后台保存过统计代码的站点，库里还留着旧值。
+    // 这里先静默丢掉，否则在超管下次保存设置之前，每个请求都会记一条拦截日志。
+    unset($runtime_conf['agg']);
     // 安全修复（S8）：runtime_conf 是缓存键值（kv），缓存层（尤其无认证 Redis/共享 Memcached）
     // 被写入即等价全站配置注入。此处按黑名单剥除敏感键，任何注入值不进入 array_replace_recursive。
     $runtime_conf = config_runtime_strip_forbidden($runtime_conf);
@@ -104,10 +91,12 @@ function config_runtime_strip_forbidden($values, $audit = TRUE)
         'cookie_pre', 'cookie_domain', 'cookie_path', 'ssl_verify', 'url_rewrite_on', 'cloud_api',
         'install', 'path', 'theme', 'template', 'path_tpl', 'debug',
         // 安全边界/出网/认证/主机白名单键禁止经缓存/KV 覆盖
-        'outbound_block_private', 'outbound_allow_private_override', 'store_report_token',
+        'outbound_block_private', 'outbound_allow_private_override', 'es_private_origin', 'store_report_token',
         'store_push_on', 'api_legacy_token', 'cdn_on', 'cdn_trusted_ips', 'cdn_ip_header',
         'admin_bind_ip', 'login_ip', 'login_ua', 'login_only', 'allowed_hosts', 'site_host',
         'disabled_addons', 'cloud_host', 'upload_url', 'view_url', 'log_max_size',
+        // 统计代码由页脚原样输出（等同全站脚本），只认物理 config.php
+        'agg',
     );
     // 嵌套键仅对「无合法运行时写入方」的组生效（es.* 由后台 saveEsConfig 合法写入，不能在读侧拦截；
     // 其出网安全由 ElasticService 统一过 outbound_url_safe 兜底——见 VULN-H03 修复）

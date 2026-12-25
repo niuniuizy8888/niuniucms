@@ -12,15 +12,36 @@ $page = intval(param(2, 1));
 // `$page = min(max(1, $page), max(1, intval($conf['listsize'] ?? 50)))` 同口径（用符号锚点，勿写行号）。
 // 本文件此前漏加（list/index/type/tag 均已加），`/cates-1-999999999` 会生成 OFFSET≈2×10^10
 // 的超深分页并把结果缓存 1800s，未认证即可驱动深度索引扫描（资源耗尽）。
-$page = min(max(1, $page), max(1, intval($conf['listsize'] ?? 50)));
+$page = max(1, $page);
+// 超过上限的页码直接 404（不查库）：钳到末页会让无数个页码都返回同一页内容
+if ($page > max(1, intval($conf['listsize'] ?? 50))) {
+    http_response_code(404);
+    include _include(APP_PATH . '404.html');
+    return;
+}
 $hit = param(3);
 $data = \App\Service\Front\CategoryService::build($cid, $page, $hit, $conf, $catelist, $cate_nav, $route_cate);
 
 
 // hook route_category_data_after.php
 if (!($data['found'] ?? false)) {
+    if (($data['reason'] ?? '') === 'redirect' && '' !== ($data['url'] ?? '')) {
+        http_location($data['url']);
+        return;
+    }
     if (($data['reason'] ?? '') === 'data_malformation') {
         message(1, lang('data_malformation'));
+    }
+    if (($data['reason'] ?? '') === 'forbidden') {
+        http_response_code(403);
+        if ($json) {
+            message(-1, lang('forbidden'));
+        }
+        $header['title'] = '无权限';
+        \App\Service\Front\SeoService::apply(array('seo_title' => '无权限 - ' . $conf['sitename']));
+        $msg = $message = '您无权访问此栏目，请登录或升级会员';
+        include _file(view_load('message'));
+        return;
     }
     http_response_code(404);
     include _include(APP_PATH . '404.html');

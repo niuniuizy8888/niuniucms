@@ -191,7 +191,19 @@ switch ($route) {
         $strA = implode('|', (array)$resA);
         $vFailed = '' !== $errText && str_contains($strV, $errText);
         $aFailed = '' !== $errText && str_contains($strA, $errText);
-        if ($vFailed && $aFailed) {
+        // 未标注类型的旧源：记住哪条链路曾经成功过。曾成功的链路这次失败就是漏页，必须报错让云端重试；
+        // 从未成功过的链路视为该源没有这类内容，不影响结果。
+        $missed = false;
+        if ($model !== 0 && $model !== 1) {
+            $seenKey = 'rsync_kind_' . md5($fromCode . '|' . $encodeurl);
+            $seen = (array)(cache_get($seenKey) ?: array());
+            $now = $seen;
+            $vFailed or $now['v'] = 1;
+            $aFailed or $now['a'] = 1;
+            $missed = ($vFailed && !empty($seen['v'])) || ($aFailed && !empty($seen['a']));
+            $now !== $seen and cache_set($seenKey, $now, 30 * 86400);
+        }
+        if (($vFailed && $aFailed) || $missed) {
             http_response_code(500);
             exit('rsync fetch error');
         }
@@ -204,11 +216,17 @@ switch ($route) {
     // 单次替换可单独放宽 PHP 执行时限（timeout 秒，5–1800，默认 300）。
     case 'replace':
         header('Content-Type: application/json; charset=utf-8');
+        if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? '')) !== 'POST') {
+            http_response_code(405);
+            header('Allow: POST');
+            echo xn_json_encode(array('code' => -1, 'msg' => 'method_not_allowed'));
+            exit;
+        }
         $rr = \App\Service\Content\DomainReplaceService::run(array(
-            'type'       => isset($_REQUEST['type']) ? (string)$_REQUEST['type'] : 'play',
-            'old_domain' => isset($_REQUEST['old_domain']) ? (string)$_REQUEST['old_domain'] : '',
-            'new_domain' => isset($_REQUEST['new_domain']) ? (string)$_REQUEST['new_domain'] : '',
-            'timeout'    => isset($_REQUEST['timeout']) ? intval($_REQUEST['timeout']) : 0,
+            'type'       => isset($_POST['type']) ? (string)$_POST['type'] : 'play',
+            'old_domain' => isset($_POST['old_domain']) ? (string)$_POST['old_domain'] : '',
+            'new_domain' => isset($_POST['new_domain']) ? (string)$_POST['new_domain'] : '',
+            'timeout'    => isset($_POST['timeout']) ? intval($_POST['timeout']) : 0,
         ));
         if (0 !== $rr['code']) {
             http_response_code(400);
