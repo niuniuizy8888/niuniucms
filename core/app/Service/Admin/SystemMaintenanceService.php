@@ -114,8 +114,9 @@ class SystemMaintenanceService
     /**
      * 清空站点数据执行体——**破坏性最高**的维护入口（门禁在 SetManageService::clearData：
      * CSRF 场景 'admin_rm' + manageset）。必须显式勾选 $clear_data=1 才动作（防误触）。
-     * truncate 白名单 16 表（内容/分类/标签/会话/排行/缓存，逐表 RepositoryFactory::table()->truncate()）；
-     * **不动** user/group/config/audit 等账号与配置表。随后清空 vodplayer/api/bind 三组 KV、
+     * truncate 白名单 16 表（内容/分类/标签/会话/排行/缓存，逐表 RepositoryFactory::table()->truncate()），
+     * 以及 $optionalTables 里实际存在的关联表（弹幕/互动/回收站/采集批次/附件记录/任务队列/热搜/广告/邀请码）；
+     * **不动** user/group/config/audit 等账号与配置表。附件只清数据库记录，磁盘和远程存储上的文件不删。随后清空 vodplayer/api/bind 三组 KV、
      * 重置 tg/email/agg 运行时配置、全套缓存清理与编译产物删除，审计 data_clear。
      * @param int $clear_data 确认开关（0=拒绝执行）
      * @param string $cache_path 编译产物目录
@@ -140,6 +141,8 @@ class SystemMaintenanceService
             'tag_art' => 'id', 'danmu' => 'id', 'like' => 'id', 'favorites' => 'id',
             'recycle' => 'id', 'api_import_batch' => 'id', 'api_import_batch_item' => 'id',
             'vod_origin' => 'vid', 'vod_category_guard' => 'vid',
+            'scheduler_tasks' => 'id', 'search_hot' => 'id', 'ad' => 'id', 'invitation' => 'id',
+            'attachments' => 'id', 'attachment_jobs' => 'id', 'attachment_items' => 'id', 'attachment_transfers' => 'job_id',
         );
         $failed = array();
         foreach ($clearTables as $_table => $_pk) {

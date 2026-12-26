@@ -633,8 +633,8 @@ runProperty('P15', 'get_tag($text, $num) honors explicit $num cap & survives Emo
 // P16: ApiBatchItemService::matchesFilters 与 exportRows 语义不变量
 // =========================================================================
 runProperty('P16', 'ApiBatchItemService::matchesFilters status/group/keyword invariants', $trials, static function (PropRng $r, int $t) {
-    $status = $r->pick(array('create', 'update', 'unchanged', 'skipped_update', 'unbound'));
-    $isSkip = in_array($status, array('unchanged', 'skipped_update', 'unbound'), true);
+    $status = $r->pick(array('create', 'update', 'unchanged', 'skipped_update', 'unbound', 'skip'));
+    $isSkip = in_array($status, array('unchanged', 'skipped_update', 'unbound', 'skip'), true);
     $diffFields = $status === 'update' ? array($r->pick(array('播放地址', '封面', '地区'))) : array();
     $name = '测试片_' . $r->str(3, 8, 'AbCdEf0123');
     $item = array(
@@ -649,7 +649,7 @@ runProperty('P16', 'ApiBatchItemService::matchesFilters status/group/keyword inv
     );
     // all 必须恒命中
     propAssert(\App\Service\Collection\ApiBatchItemService::matchesFilters($item, array('action_type' => 'all', 'field_group' => 'all', 'keyword' => '')), 'all filter missed item');
-    // skip 聚合语义与三细分状态等价
+    // skip 聚合筛选等价于命中任意一种跳过状态
     $skipHit = \App\Service\Collection\ApiBatchItemService::matchesFilters($item, array('action_type' => 'skip'));
     propAssert($skipHit === $isSkip, "skip filter mismatch for status={$status}");
     // keyword 大小写无关自反性
@@ -2341,6 +2341,10 @@ runProperty('P61', 'The theme 404 page is compiled as a template and never runs 
     require_once APP_PATH . 'core/model/view.php';
     $page = sys_get_temp_dir() . '/p61_' . getmypid() . '_' . bin2hex(random_bytes(3)) . '.html';
     file_put_contents($page, "<h1>x404</h1><?php echo 'MARK-'.(6*7);?><a href=\"{h:\$nncms.path}\">home</a>");
+    // 查当前主题要读站点设置；这里不连数据库，先放一份空设置，结束后还原
+    $hadSetting = array_key_exists('g_setting', $GLOBALS);
+    $oldSetting = $GLOBALS['g_setting'] ?? null;
+    $GLOBALS['g_setting'] = array();
     try {
         $out = $withAddonManifest(array(), array('template/default/html/404.html' => $page), static function (): string {
             $nncms = array('path' => '/sub/');
@@ -2365,6 +2369,11 @@ runProperty('P61', 'The theme 404 page is compiled as a template and never runs 
         }
     } finally {
         @unlink($page);
+        if ($hadSetting) {
+            $GLOBALS['g_setting'] = $oldSetting;
+        } else {
+            unset($GLOBALS['g_setting']);
+        }
     }
 });
 
@@ -2671,6 +2680,7 @@ runProperty('P72', 'Bounded Zip extraction enforces real written bytes and DB he
 
         $repoNl = \App\Repository\RepositoryFactory::table("vod\n", 'id');
         $rp = new \ReflectionProperty($repoNl, 'table');
+        if (PHP_VERSION_ID < 80100) $rp->setAccessible(true);
         propAssert($rp->getValue($repoNl) === '', 'RepositoryFactory::table accepted table identifier with trailing newline');
         propAssert(_db_is_valid_ident("vod\n") === false, '_db_is_valid_ident accepted trailing newline');
         propAssert(db_column_type("vod\n", 'vod_name') === false, 'db_column_type accepted table identifier with trailing newline');
@@ -3423,6 +3433,66 @@ PHP;
     propAssert(is_array($res), 'child process failed: ' . substr($out, 0, 800));
     return $res;
 };
+// 接在 $runChildPhp 引导后面的数据库桩：主库和从库是两个 SQLite 文件，从库停在建库时的样子，看不到之后写进主库的数据，读错了库一查便知。
+// SQLite 不认的 MySQL 写法改写后照常执行；held 表里的锁名，当作正被别的进程持有
+$dbBoot = <<<'PHP'
+foreach (array('func/security', 'func/http', 'func/url', 'func/param', 'lib/encrypt', 'cache/CacheInterface', 'cache/StaticCache', 'cache/MultiLayerCache', 'cache/cache', 'db/PdoDriver', 'db/QueryBuilder', 'db/db', 'model/kv') as $f) require_once "$root/core/$f.php";
+$g_multi_cache = new MultiLayerCache(array(array('driver' => 'static')));
+$_SERVER['lang'] = array('api_db_ok' => 'OK', 'api_db_err' => 'ERR');
+function get_tag($text) { return ''; }
+function admin_audit_log(...$args) {}
+class Quiet { public static function __callStatic($name, $args) { return ''; } }
+class Link extends PDO
+{
+    public function __construct(string $file)
+    {
+        parent::__construct('sqlite:' . $file, null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC));
+        $this->exec('PRAGMA synchronous = OFF');
+    }
+    private static function portable(string $sql): string
+    {
+        return (string)preg_replace(
+            array('/ (?:FOR UPDATE|LOCK IN SHARE MODE)\b/', '/\bBINARY /', '/\bIF\(/', '/\bINSERT IGNORE\b/', '/\bSELECT DATABASE\(\)/', '/\bGET_LOCK\(\?, ?\d+\)/', '/\bRELEASE_LOCK\(\?\)/', '/\bIS_USED_LOCK\(\?\)/', '/^SHOW TABLES LIKE /', '/^SHOW COLUMNS FROM "(\w+)"$/',
+                '/\bON DUPLICATE KEY UPDATE\b/', '/\bVALUES\((\w+)\)/', '/\bGREATEST\(/', '/ NOT IN \((\(\?,\?\)(?:,\(\?,\?\))*)\)/', '/^UPDATE (\S+) (\w) SET \2\./', '/\bSHA2\(([^,()]+),256\)/'),
+            array('', '', 'IIF(', 'INSERT OR IGNORE', "SELECT 'site'", '(? NOT IN (SELECT name FROM held))', '(? IS NOT NULL)', '(SELECT 1 FROM held WHERE name = ?)', 'SELECT name FROM sqlite_master WHERE name LIKE ', "SELECT name FROM pragma_table_info('$1')",
+                'ON CONFLICT DO UPDATE SET', 'excluded.$1', 'MAX(', ' NOT IN (VALUES $1)', 'UPDATE $1 AS $2 SET ', '$1'),
+            $sql
+        );
+    }
+    public function prepare(string $query, array $options = array()): PDOStatement|false { return parent::prepare(self::portable($query), $options); }
+    public function query(string $query, ?int $fetchMode = null, mixed ...$args): PDOStatement|false { return parent::query(self::portable($query)); }
+}
+class Db extends PdoDriver
+{
+    public int $notified = 0;   // 收到几次「刚写过库」的通知
+    public int $beginFails = 0; // 接下来几次开事务失败
+    public $before = null;      // 每条预编译语句执行前调用，返回 false 表示这条执行失败
+    public function __construct(int $sticky)
+    {
+        parent::__construct(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_'), 'rw_split' => true, 'rw_sticky_seconds' => $sticky));
+    }
+    public function connect(): ?PDO { return $this->wlink ??= new Link($GLOBALS['site'] . '/master.db'); }
+    protected function getReadLink(): ?PDO { return $this->rlink ??= new Link($GLOBALS['site'] . '/replica.db'); }
+    public function beginTransaction(): bool { return $this->beginFails-- > 0 ? false : parent::beginTransaction(); }
+    public function prepare_execute(string $sql, array $params = array()) { return $this->before && false === ($this->before)($sql, $params) ? false : parent::prepare_execute($sql, $params); }
+    public function notifyWrite(): void { $this->notified++; parent::notifyWrite(); }
+}
+$setConf = static function (array $conf) use ($site): void {
+    App::set('conf', $GLOBALS['conf'] = $conf + array('log_path' => $site . '/log/', 'cache_path' => $site . '/cache/'));
+};
+// 重建两个库并换上新的驱动
+$fresh = static function (string $ddl) use ($site): Db {
+    foreach (array('master', 'replica') as $side) {
+        @unlink("$site/$side.db");
+        (new Link("$site/$side.db"))->exec("BEGIN; CREATE TABLE mark (side TEXT); INSERT INTO mark VALUES ('$side'); CREATE TABLE held (name TEXT); CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0); $ddl; COMMIT");
+    }
+    App::set('db', $db = new Db(0));
+    return $db;
+};
+$cateDdl = "CREATE TABLE nn_cate (cid INTEGER PRIMARY KEY, cup INTEGER NOT NULL DEFAULT 0, type INTEGER, model INTEGER, category INTEGER NOT NULL DEFAULT 0, name TEXT, create_date INTEGER, display INTEGER, nav_display INTEGER, alias TEXT, son INTEGER NOT NULL DEFAULT 0, arts INTEGER NOT NULL DEFAULT 0, videos INTEGER NOT NULL DEFAULT 0); INSERT INTO nn_cate (cid, name, model) VALUES (3, '电影', 0), (5, '资讯', 1)";
+$taskDdl = "CREATE TABLE nn_scheduler_tasks (id INTEGER PRIMARY KEY, type TEXT, param TEXT, status INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', create_date INTEGER NOT NULL DEFAULT 0, run_date INTEGER NOT NULL DEFAULT 0, finish_date INTEGER NOT NULL DEFAULT 0)";
+
+PHP;
 // 逐字节拼一个 zip：ZipArchive 自己写不出重名条目和 `data//config.php` 这类路径。$entries 每项为 [条目名, 内容, Unix 权限位]
 $rawZip = static function (string $file, array $entries): ZipArchive {
     $files = $central = '';
@@ -5672,6 +5742,4204 @@ ob_start(); // 导出时会先关掉一层缓冲
 \App\Service\Collection\ApiBatchService::exportCsv(1, array());
 PHP, sys_get_temp_dir());
         propAssert($csv === "\xEF\xBB\xBF" . $want, "the batch export wrote {$csv}");
+    }
+});
+
+// =========================================================================
+// P95: 列表页的登录入口与上级分类、播放器选集不依赖外部库、分页不超过 listsize、选集筛选与分组、旧主题缺失、分类成环、没有 User-Agent、调试与致命日志不带口令、PHP_VALUE 与镜像键守卫
+// =========================================================================
+runProperty('P95', 'List page variables, vanilla episode panel, capped pagination, episode filters, theme switch, category cycles, missing User-Agent, log redaction, PHP_VALUE and mirror keys', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    // 返回 [退出码, 输出]：致命错误和守卫不通过时退出码都不是 0
+    $php = static function (string ...$args): array {
+        $proc = proc_open(array_merge(array(PHP_BINARY), $args), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes);
+        propAssert(is_resource($proc), 'cannot start a child PHP process');
+        $out = (string)stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        return array(proc_close($proc), $out);
+    };
+    // JS 函数体（用到的几个函数里，字符串不含花括号）
+    $fn = static fn(string $js, string $name): string => preg_match('/\bfunction ' . $name . '\([^)]*\)\s*(\{(?:[^{}]++|(?1))*+\})/', $js, $m) === 1 ? $m[1] : '';
+    $themeJs = static function (int $n): string { // 商店主题不随公开仓库分发，没有时返回空串
+        $file = APP_PATH . "template/niuniucms_template{$n}/js/theme.js";
+        return is_file($file) ? (string)file_get_contents($file) : '';
+    };
+    $site = sys_get_temp_dir() . '/p95_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site, 0755);
+    try {
+        // 1、6. 列表页与频道页的模板在 route_list_page() 的作用域里渲染：模板读到的变量，要么由它导入或赋值，要么来自循环，要么先用 isset/empty 判断
+        $misc = (string)file_get_contents(APP_PATH . 'core/func/misc.php');
+        $at = (int)strpos($misc, 'function route_list_page(');
+        preg_match_all('/\$(\w+)/', substr($misc, $at, (int)strpos($misc, "\n}\n", $at) - $at), $m);
+        $known = array_flip($m[1]) + array('videolist' => 1, 'artlist' => 1);
+        foreach (glob(APP_PATH . 'template/*/html/list.html') as $list) {
+            foreach (array('list', 'category', 'art_list', 'art_category') as $view) {
+                $html = '';
+                for ($seen = array(), $queue = array($view . '.html'); $queue;) {
+                    $file = array_shift($queue);
+                    if (isset($seen[$file]) || !is_file(dirname($list) . '/' . $file)) continue;
+                    $seen[$file] = true;
+                    $html .= $part = (string)file_get_contents(dirname($list) . '/' . $file);
+                    preg_match_all('/\{inc:([^}]+)\}/', $part, $m);
+                    $queue = array_merge($queue, array_map('trim', $m[1]));
+                }
+                preg_match_all('/\{loop:\s*\S+\s+\$(\w+)(?:\s+\$(\w+))?/', $html, $m);
+                $loop = array_flip(array_merge($m[1], $m[2]));
+                preg_match_all('/\{[^{}\n]*\}/', $html, $m);
+                preg_match_all('/\$(\w+)/', implode(' ', $m[0]), $m);
+                foreach (array_diff_key(array_flip($m[1]), $known, $loop) as $name => $_) {
+                    propAssert(preg_match('/(?:isset|empty)\(\$' . $name . '\b/', $html) === 1, basename(dirname($list, 2)) . "/{$view}.html reads \${$name}, which route_list_page() never sets");
+                }
+            }
+        }
+        $got = $runChildPhp(<<<'PHP'
+class Seo { public static function apply(...$a) {} public static function canonicalUrl($u) { return $u; } }
+class_alias('Seo', 'App\Service\Front\SeoService');
+function view_load($view, $cid) { return $view; }
+function _file($view) { return $GLOBALS['site'] . '/view.php'; }
+file_put_contents($site . '/view.php', '<?php $GLOBALS["got"][] = array($user_login, $user_index, $user_create, $type_parent);');
+list($user_login, $user_index, $user_create, $got) = array('login', 'index', 'create', array());
+$conf = array('sitename' => 's', 'seo' => array('list' => array(), 'art_list' => array()));
+foreach (array(
+    array('vod', array('cup' => 3), array('cup' => 3, 'type_parent' => 9)),
+    array('vod', array('cup' => 3), array()),
+    array('vod', array('cup' => '0'), array('cup' => '0')),
+    array('vod', array(), array()),
+    array('art', array('cup' => 3), array('cup' => '4')),
+) as list($type, $cate, $extra)) route_list_page($type, 7, $cate + array('name' => 'n', 'url' => 'u'), 0, 1, 20, 'p-{page}', array(), $conf, $extra);
+echo json_encode($got);
+PHP, $site);
+        propAssert($got === array_map(static fn(int $parent): array => array('login', 'index', 'create', $parent), array(9, 3, 7, 7, 4)), 'the list page template got ' . json_encode($got));
+
+        // 2. 播放器选集面板：主题可能没有加载 jQuery，或用 defer 加载；集名来自采集数据，只当纯文本写入
+        $js = (string)preg_replace('#^\s*//.*$|\s//\s.*$#m', '', (string)file_get_contents(APP_PATH . 'static/js/danmu-player.js'));
+        propAssert(!preg_match('/(?<![\w$\\\\])\$(?=[\w(.\[])|\bjQuery\b/', $js, $m), 'danmu-player.js still uses ' . ($m[0] ?? '') . ' (jQuery)');
+        propAssert(preg_match_all('/addEventListener\(\'click\', function \((?:e)?\) \{(?:\s*e\.stopPropagation\(\);)?\s*showEpisodePanel\(\);/', $js) === 2 && str_contains($js, "closeBtn.addEventListener('click', hideEpisodePanel);"), 'the episode button or the close button lost its handler');
+        propAssert(str_contains($fn($js, 'loadEpisodes'), 'episodeBtn.textContent = episode.name;') && str_contains($fn($js, 'loadEpisodes'), 'switchEpisode(episodeId);'), 'the episode list no longer writes names as plain text');
+        propAssert(!preg_match('/innerHTML|insertAdjacentHTML/', $fn($js, 'loadEpisodes') . $fn($js, 'showEpisodePanel')) && str_contains($fn($js, 'switchEpisode'), 'hideEpisodePanel();'), 'the episode panel builds HTML from strings or stays open after switching');
+
+        // 3. 分页：排行页与筛选页的条数超过 listsize 上限时，不列出点开就是 404 或被 302 回来的页码；筛选页显示的结果数仍是真实值
+        $bad = $runChildPhp(<<<'PHP'
+class Stub {
+    public static function __callStatic($name, $args) {
+        if (str_starts_with($name, 'rank')) return array('total' => $GLOBALS['total'], 'items' => array());
+        if (str_starts_with($name, 'count')) return (int)$GLOBALS['total'];
+        $fixed = array('read' => $GLOBALS['cate'], 'categoryIds' => $GLOBALS['visible'], 'videoStatuses' => array(0), 'videoStatusSql' => '1', 'fingerprint' => (string)$GLOBALS['total'], 'vod' => new self);
+        return $fixed[$name] ?? array();
+    }
+    public function __call($name, $args) {
+        if ('qi' === $name) return '`' . (string)($args[0] ?? '') . '`';
+        return $name === 'sql_find' ? array(array('area' => '美国', 'lang' => '英语', 'year' => '2024', 'n' => $GLOBALS['total'])) : array();
+    }
+}
+foreach (array('Content\QueryService', 'Content\ContentVisibilityService', 'Content\CateService', 'Content\ArtService', 'Content\VideoService', 'Front\AdService') as $c) class_alias('Stub', 'App\Service\\' . $c);
+class_alias('Stub', 'App\Repository\RepositoryFactory');
+class Lists extends \App\Service\Front\ListService { public static function vod(...$a) { return self::buildVod(...$a); } }
+$bad = array();
+$_SERVER['db'] = new Stub;
+$visible = array(1);
+foreach (array(0, 1, 40, 1000, 1001, 5000, '5000') as $total) {
+    foreach (array(50, '50', 3, 0, null) as $listsize) {
+        $pages = max(1, (int)($listsize ?? 50));
+        $conf = array('pagesize' => '20', 'url_rewrite_on' => 0, 'route' => array('type' => 'types')) + ($listsize === null ? array() : array('listsize' => $listsize));
+        $_SERVER['conf'] = $conf;
+        foreach (array(0, 1) as $model) {
+            $cate = array('cid' => 1, 'cup' => 0, 'model' => $model, 'category' => 1, 'name' => 'c', 'alias' => '');
+            foreach (array('hits', 'hits_day', 'hits_week', 'hits_month') as $hit) {
+                foreach (array('ListService', 'CategoryService') as $svc) {
+                    if ($svc === 'CategoryService' && $hit === 'hits') continue; // 总点击榜按分类计数封顶，不走排行总数
+                    foreach (array(1, $pages, $pages + 1) as $page) {
+                        $res = $svc === 'ListService'
+                            ? \App\Service\Front\ListService::build(1, $page, $hit, $conf, array(1 => $cate), array(), 'lists', array(), array(), array())
+                            : \App\Service\Front\CategoryService::build(1, $page, $hit, $conf, array(1 => $cate), array(), 'cates');
+                        $want = min((int)$total, 20 * $pages);
+                        $ok = $page > 1 && $page > ceil($want / 20) ? ($res['reason'] ?? '') === 'page_not_found' : ($res['num'] ?? null) === $want;
+                        if (!$ok) $bad[] = array($svc, $model, $hit, $page, $total, $listsize, $res['num'] ?? $res['reason']);
+                    }
+                }
+            }
+        }
+        if (!$listsize) continue;
+        $last = max(1, min($pages, (int)ceil($total / 20)));
+        foreach (array_unique(array(1, (int)ceil($last / 2), $last)) as $page) {
+            $res = \App\Service\Front\TypeService::build('1', $page, 1, $conf, array(1 => $cate), array(), array(), array());
+            preg_match_all('/-(\d+)\.html"/', $res['index_page'], $m);
+            $max = $m[1] ? max(array_map('intval', $m[1])) : 1;
+            if ($res['num'] !== (int)$total || $res['totalpage'] !== $last || $max !== ($page < $last ? $last : max(1, $last - 1))) $bad[] = array('TypeService', $page, $total, $listsize, $res['num'], $max);
+        }
+    }
+}
+// 6. 视频列表页给模板的上级分类：有上级用上级，没有就是自己；分类不可见时也一样
+foreach (array(8 => 8, 0 => 1) as $cup => $want) {
+    foreach (array(array(1), array()) as $visible) {
+        $extra = Lists::vod(1, 1, '', 20, array('cup' => $cup), $conf + array('listsize' => 50), 'lists', array(), array(), array(), null, $cup)['extra'];
+        if (($extra['type_parent'] ?? null) !== $want) $bad[] = array('type_parent', $cup, $visible, $extra['type_parent'] ?? null);
+    }
+}
+echo json_encode($bad);
+PHP, $site);
+        propAssert($bad === array(), 'pagination or the parent category is wrong: ' . json_encode(array_slice($bad, 0, 5), JSON_UNESCAPED_UNICODE));
+
+        // 4. 主题 1、10 用 is-hidden 收起其它分组：筛选命中的剧集要去掉它，清空后按快照还原
+        foreach (array(1 => array('initEpisodeQuickFilter'), 10 => array('initEpisodeQuickFilter', 'initDetailEpisodeFilter')) as $n => $filters) {
+            if (($js = $themeJs($n)) === '') continue;
+            propAssert(str_contains($js, "el.classList.toggle('is-hidden', idx < start || idx >= end);"), "template{$n} no longer hides episode groups through is-hidden, update this test");
+            foreach ($filters as $name) {
+                $body = $fn($js, $name);
+                propAssert(str_contains($body, "el.dataset.nnPreIh = el.classList.contains('is-hidden') ? '1' : '0';") && str_contains($body, "'-ep-filter-miss', 'is-group-hidden', 'is-hidden');")
+                    && str_contains($body, "el.classList.toggle('is-hidden', el.dataset.nnPreIh === '1');"), "template{$n} {$name}() leaves a matched episode of another group invisible");
+            }
+        }
+        // 5. 主题 5 翻分组只切换 hidden，剧集始终留在页面里；详情页的正倒序按钮在选集面板外面，筛选框也要能找到它
+        if (($js = $themeJs(5)) !== '') {
+            foreach (array('renderPanelGroup' => 'state.grid', 'renderGroup' => 'epList') as $name => $grid) {
+                propAssert(preg_match('/ordered\.forEach\(function \(el, k\) \{\s*el\.hidden = \(k < start \|\| k >= end\);\s*' . preg_quote($grid, '/') . '\.appendChild\(el\);\s*\}\);/', $fn($js, $name)) === 1
+                    && !str_contains($fn($js, $name), 'innerHTML'), "template5 {$name}() takes the episodes of other groups out of the page");
+            }
+            propAssert(preg_match('/^\[hidden\] \{\s*display: none !important;/m', (string)file_get_contents(APP_PATH . 'template/niuniucms_template5/css/theme.css')) === 1, 'template5 shows hidden episodes, .t5-ep-item sets its own display');
+        }
+        foreach (array(5 => 'data-t5-detail-reverse', 10 => 'data-t10-detail-sort') as $n => $attr) {
+            if (($js = $themeJs($n)) === '') continue;
+            propAssert(preg_match('/\|\| document\.querySelector\(\'[^\']*\[' . $attr . '\]\'\);/', $fn($js, 'initDetailEpisodeFilter')) === 1
+                && preg_match('/<button[^>]* ' . $attr . '\b/', (string)file_get_contents(APP_PATH . "template/niuniucms_template{$n}/html/video.html")) === 1, "template{$n} sorts the detail page while the filter still holds the old order");
+        }
+
+        // 7. 换主题：旧主题的目录没了、坏了或不在模板目录之下，都跳过它并记一条日志（DEBUG=0 也要写），新主题照常启用；旧主题完好时仍先卸载
+        $got = $runChildPhp(<<<'PHP'
+eval('namespace App\Service\System; function message($code, $msg = "", $extra = array()) { throw new \RuntimeException("message " . $code); }');
+class Quiet { public static function __callStatic($name, $args) {} }
+class_alias('Quiet', 'App\Service\System\AddonService');
+function setting_set($k, $v) { $GLOBALS['saved'] = $v['theme']; return true; }
+$_SERVER['conf'] = array('cache_path' => $site . '/cache/', 'log_path' => $site . '/log/');
+$put = static function (string $dir, string $json): void { is_dir($dir) || mkdir($dir, 0755, true); file_put_contents($dir . '/conf.json', $json); };
+$on = static fn(string $dir) => json_decode((string)file_get_contents($dir . '/conf.json'), true)['installed'];
+$tpl = $site . '/template';
+$put($site . '/outside', '{"installed":1}');
+$put($tpl, '{"installed":1}');
+$put($tpl . '/broken', '{');
+mkdir($tpl . '/bare');
+symlink($site . '/outside', $tpl . '/linked');
+symlink($tpl, $tpl . '/self');
+$out = array();
+foreach (array('gone', 'bare', 'broken', 'linked', 'self', '../outside', 'old/../old', 'old') as $prev) {
+    $put($tpl . '/old', '{"installed":1}');
+    $put($tpl . '/fresh', '{"installed":0}');
+    $saved = null;
+    $config = array('theme' => $prev);
+    try { $ok = \App\Service\System\TemplateService::install('fresh'); } catch (\RuntimeException $e) { $ok = $e->getMessage(); }
+    $out[$prev] = array($ok, $saved, $on($tpl . '/fresh'), $on($tpl . '/old'), $on($site . '/outside'), $on($tpl));
+}
+unlink($tpl . '/linked');
+unlink($tpl . '/self');
+preg_match_all('/skipped missing previous theme: (\S+)/', (string)file_get_contents(glob($site . '/log/*/warning.php')[0] ?? '/dev/null'), $m);
+echo json_encode(array($out, $m[1]));
+PHP, $site);
+        $skipped = array('gone', 'bare', 'broken', 'linked', 'self', '../outside', 'old/../old');
+        propAssert($got[0] === array_fill_keys($skipped, array(true, 'fresh', 1, 1, 1, 1)) + array('old' => array(true, 'fresh', 1, 0, 1, 1)), 'switching away from a missing theme gave ' . json_encode($got[0]));
+        propAssert($got[1] === $skipped, 'the skipped themes were not logged: ' . json_encode($got[1]));
+
+        // 8. 分类的上级不能是单页、自己或自己的下级。预期结果从上级往根走一遍得出，与被测代码的查法无关
+        $bad = $runChildPhp(<<<'PHP'
+eval('namespace App\Service\Admin;
+    function message($code, $msg = "", $extra = array()) { throw new \RuntimeException((string)$code); }
+    function admin_bull_token_guard(...$args) { return "next"; }');
+$_SERVER['conf'] = $conf = array('cache' => array('enable' => 1));
+require $root . '/core/admin/admin.func.php';
+function cache_remember($key, $ttl, $load) { return $GLOBALS['catelist']; }
+function cache_get($key) { return array(); }
+$ups = array(1 => 0, 2 => 1, 3 => 2, 4 => 3, 5 => 2, 6 => 0, 7 => 6, 8 => 0); // 8 是单页
+foreach ($ups as $cid => $cup) $catelist[$cid] = array('cid' => $cid, 'cup' => $cup, 'category' => $cid === 8 ? 2 : (int)($cup === 0), 'alias' => '', 'name' => 'c' . $cid);
+$payload = new ReflectionMethod('App\Service\Admin\CategoryManageService', 'adminPayload');
+if (PHP_VERSION_ID < 80100) $payload->setAccessible(true);
+$bad = array();
+foreach (array_merge(array(0), array_keys($ups)) as $cur) {
+    foreach (array_merge(array_keys($ups), array(9)) as $parent) {
+        $want = $parent === 9 ? '-1' : ($parent === 8 ? '1' : $parent);
+        for ($up = $parent; $cur > 0 && $up > 0 && isset($ups[$up]); $up = $ups[$up]) if ($up === $cur) $want = '1';
+        $_REQUEST = array('name' => 'n', 'category' => (string)$parent, 'cate_type' => '1');
+        try { $res = $payload->invoke(null, 1, $cur)['cup']; } catch (\RuntimeException $e) { $res = $e->getMessage(); }
+        if ($res !== $want) $bad[] = "{$cur} under {$parent} gave " . json_encode($res);
+    }
+}
+echo json_encode($bad);
+PHP, $site);
+        propAssert($bad === array(), 'category parents: ' . implode('; ', $bad));
+
+        // 9. 请求没有 User-Agent：签发和校验登录令牌都不报弃用（子进程开着 E_ALL 和 display_errors，多一行输出就会失败）
+        $got = $runChildPhp(<<<'PHP'
+$_SERVER['conf'] = $conf = array('auth_key' => str_repeat('k', 32), 'cookie_pre' => 'ck_');
+require_once $root . '/core/lib/encrypt.php';
+require $root . '/core/admin/admin.func.php';
+function user_read($uid) { return array('uid' => $uid, 'password' => 'hash'); }
+function cache_get($key) { return 'g'; }
+class Users { public static function read($uid) { return user_read($uid); } }
+class_alias('Users', 'App\Service\Account\UserService');
+unset($_SERVER['HTTP_USER_AGENT']);
+$_SERVER['time'] = $time = time();
+$useragent = null;
+admin_token_check();
+admin_token_set(1);
+$fields = explode("\t", (string)xn_decrypt(\App\Service\Account\UserAuthService::tokenGen(1), md5(xn_key())));
+echo json_encode(array($_REQUEST[1] ?? '', $fields[4] ?? ''));
+PHP, $site);
+        propAssert($got === array('login', md5('')), 'tokens without a User-Agent: ' . json_encode($got));
+
+        // 10. PHP 8.0 的反射默认读不到私有成员：每个反射对象都先放开权限（8.5 起调用 setAccessible() 会报弃用，所以要带版本判断）
+        preg_match_all('/^[^\n\'"]*\$(\w+) = new \\\\?Reflection(?:Property|Method)\([^\n]*\n([^\n]*)/m', (string)file_get_contents(__FILE__), $m, PREG_SET_ORDER);
+        propAssert(count($m) > 10 && in_array('rp', array_column($m, 1), true), 'the reflection scan found nothing, update this test');
+        foreach ($m as $use) propAssert(str_contains($use[2], 'PHP_VERSION_ID < 80100') && str_contains($use[2], '$' . $use[1] . '->setAccessible(true)'), "\${$use[1]} fails on PHP 8.0: " . trim($use[0]));
+
+        // 11. 用真实的 core/core.php 启动：只有 DEBUG=1 把异常回显给访客；2 只写日志，日志里没有实参；@ 压制的错误不记录，但仍能用 error_get_last() 取到
+        file_put_contents($site . '/debug.php', <<<'PHP'
+<?php
+list(, $root, $site, $debug) = $argv;
+define('DEBUG', (int)$debug);
+define('APP_PATH', $site . '/');
+define('CORE_PATH', $root . '/core/');
+spl_autoload_register(static function (string $class) use ($root): void { // core.php 只在 APP_PATH 下找类
+    $f = $root . '/core/app/' . str_replace('\\', '/', substr($class, 4)) . '.php';
+    if (str_starts_with($class, 'App\\') && is_file($f)) require_once $f;
+});
+unset($_SERVER['HTTP_USER_AGENT'], $_SERVER['SHELL']);
+$_SERVER = array('REMOTE_ADDR' => '203.0.113.9', 'REQUEST_URI' => '/', 'REQUEST_METHOD' => 'GET') + $_SERVER; // 有来访地址，按网页请求处理
+$conf = array('db' => array(), 'cache' => array(), 'cache_path' => $site . '/cache/', 'log_path' => $site . '/log' . $debug . '/', 'auth_key' => 'k', 'cookie_pre' => 'ck_');
+require $root . '/core/core.php';
+function quiet($password) { return @file_get_contents('/no/such/quiet'); }
+function loud($password) { return file_get_contents('/no/such/loud'); }
+function boom($password) { throw new RuntimeException('it broke'); }
+ob_start();
+quiet('s3cret-quiet');
+$last = error_get_last()['message'] ?? '';
+loud('s3cret-loud');
+try { boom('s3cret-boom'); } catch (Throwable $e) { exception_handler($e); }
+$page = (string)ob_get_clean();
+$log = implode('', array_map('file_get_contents', glob($site . '/log' . $debug . '/*/*.php')));
+echo json_encode(array('page' => $page, 'last' => $last, 'log' => $log, 'ua' => array($useragent, App::get('useragent')), 'display' => ini_get('display_errors')));
+PHP);
+        foreach (array(0, 1, 2) as $debug) {
+            list($exit, $out) = $php('-d', 'zend.exception_ignore_args=0', '-d', 'log_errors=0', $site . '/debug.php', rtrim(APP_PATH, '/\\'), $site, (string)$debug);
+            $got = json_decode($out, true);
+            propAssert($exit === 0 && is_array($got), "DEBUG={$debug} did not start: " . substr($out, 0, 600));
+            propAssert($got['ua'] === array('', '') && $got['display'] === ($debug === 1 ? '1' : '0'), "DEBUG={$debug}: User-Agent or display_errors is wrong: " . json_encode(array($got['ua'], $got['display'])));
+            propAssert(str_contains($got['page'], 'it broke') === ($debug === 1) && ($debug === 1 || !preg_match('/RuntimeException|#0 |\.php/', $got['page'])), "DEBUG={$debug} shows visitors: " . $got['page']);
+            propAssert(str_contains($got['last'], '/no/such/quiet') && !str_contains($got['log'], '/no/such/quiet'), "DEBUG={$debug} logs an error silenced with @, or hides it from error_get_last()");
+            propAssert(!str_contains($got['log'], 's3cret'), "DEBUG={$debug} writes call arguments to the log: " . $got['log']);
+            propAssert($debug === 0 ? $got['log'] === '' : (str_contains($got['log'], '/no/such/loud') && preg_match('/\bloud\(\)/', $got['log']) === 1), "DEBUG={$debug} logged: " . $got['log']);
+            propAssert(str_contains($got['log'], 'it broke') === ($debug === 2), "DEBUG={$debug} logs exceptions wrongly: " . $got['log']);
+        }
+
+        // 12. 会话 ID 只以摘要进日志，日志服务另有一道 sid 掩码
+        $sid = $r->str(32, 32, '0123456789abcdef');
+        $got = $runChildPhp('$sid = ' . var_export($sid, true) . ';' . <<<'PHP'
+class Repo { public static function table(...$a) { return new self; } public function __call($name, $args) { return array(); } }
+class_alias('Repo', 'App\Repository\RepositoryFactory');
+$_SERVER['conf'] = array('log_path' => $site . '/sess/');
+\App\Service\Account\SessionService::putData($sid, 'data', 1);
+\App\Service\Account\SessionService::logWriteFailure($sid, array('url' => 32), false);
+echo json_encode(array((string)file_get_contents(glob($site . '/sess/*/session_write_error.php')[0])));
+PHP, $site);
+        $hash = 'sid_hash=' . substr(hash('sha256', $sid), 0, 12);
+        propAssert(!str_contains($got[0], $sid) && substr_count($got[0], $hash) === 2, 'the session log says ' . $got[0]);
+        $calls = 0;
+        foreach (glob(APP_PATH . 'core/app/Service/Account/{,Handler/}*.php', GLOB_BRACE) as $file) {
+            $code = (string)file_get_contents($file);
+            $calls += substr_count($code, "sid_hash=' . substr(hash('sha256', (string)");
+            propAssert(!preg_match('/\bsid=\'\s*\.\s*\$/', $code), basename($file) . ' logs a live session ID');
+        }
+        propAssert($calls === 3, "{$calls} session log lines carry a digest, expected 3");
+        $mask = array(\App\Service\System\LoggerService::class, 'maskSecrets');
+        foreach (array("sid={$sid}", "x sid: {$sid} y", "SID = {$sid}", "/?a=1&sid={$sid}") as $line) propAssert(!str_contains($mask($line), $sid) && str_contains($mask($line), '***'), "{$line} is logged as " . $mask($line));
+        foreach (array($hash, 'vsid=5', 'inside=5', 'reside: 7') as $line) propAssert($mask($line) === $line, "{$line} is logged as " . $mask($line));
+
+        // index.php 的致命错误日志：不论日志服务是否已加载，地址和错误信息里的令牌、口令都不落盘，目录对其他用户不可读
+        copy(APP_PATH . 'index.php', $site . '/index.php');
+        mkdir($site . '/core/func', 0755, true);
+        file_put_contents($site . '/core/func/static.php', '<?php throw new RuntimeException("login failed password=s3cret-1 token: s3cret-2 \"secret\":\"s3cret-3\" at Token::check()");');
+        $uri = '/?0=user&safe_token=s3cret-a&token=s3cret-b&user[password]=s3cret-c&u%5Bpasswd%5D=s3cret-d&auth_key=s3cret-e&secret=s3cret-f&sid=s3cret-g&nn_sid=s3cret-h&back=%2Fin%3Ftoken%3Ds3cret-i&page=3&keyword=abc';
+        file_put_contents($site . '/fatal.php', '<?php $_SERVER["REQUEST_URI"] = ' . var_export($uri, true) . '; include __DIR__ . "/index.php";');
+        foreach (array('', 'require ' . var_export(APP_PATH . 'core/app/Service/System/LoggerService.php', true) . ';') as $load) {
+            file_put_contents($site . '/core/paths.php', '<?php ' . $load);
+            rmdir_recusive($site . '/runtime');
+            list($exit, $out) = $php('-d', 'display_errors=0', '-d', 'log_errors=0', $site . '/fatal.php');
+            $file = glob($site . '/runtime/log/*/php_fatal.php')[0] ?? '';
+            $log = $file === '' ? '' : (string)file_get_contents($file);
+            propAssert($exit === 255 && $out === '' && str_contains($log, 'login failed'), "index.php did not log the fatal error ({$exit}): {$out}{$log}");
+            propAssert(!str_contains($log, 's3cret') && str_contains($log, 'safe_token=***') && str_contains($log, 'password=***'), 'index.php logs secrets: ' . $log);
+            // 日志服务的规则会把第一个敏感参数之后的地址一并遮掉；只用内联规则时，无关的参数要留下来供排障
+            propAssert($load !== '' || (str_contains($log, '&page=3&keyword=abc') && str_contains($log, 'Token::check()')), 'index.php hides more than the secrets: ' . $log);
+            clearstatcache();
+            propAssert((fileperms(dirname($file)) & 0777) === (0750 & ~umask()), 'the fatal log directory is ' . decoct(fileperms(dirname($file)) & 0777));
+        }
+
+        // 13. nginx 把 "\n" 展开成换行后交给 PHP，PHP 按 ini 解析：每一项都要生效
+        $count = 0;
+        foreach (array('docker/nginx.conf', '.skills/deploy/nginx.conf.example') as $file) {
+            preg_match_all('/^\s*fastcgi_param\s+PHP_(?:ADMIN_)?VALUE\s+"([^"]*)"\s*;/m', (string)file_get_contents(APP_PATH . $file), $m);
+            foreach ($m[1] as $value) {
+                $count++;
+                $ini = @parse_ini_string(str_replace('\n', "\n", $value) . "\n");
+                propAssert($ini === array('upload_max_filesize' => '20M', 'post_max_size' => '24M', 'max_execution_time' => '120'), "{$file}: PHP ignores PHP_VALUE \"{$value}\"");
+            }
+        }
+        propAssert($count === 2, "{$count} PHP_VALUE lines found, update this test");
+
+        // 14. 镜像键守卫：array(...) 与 [...] 两种写法漏键都要报；没有漏键、或直接遍历常量时不报
+        mkdir($site . '/guard/tools', 0755, true);
+        mkdir($site . '/guard/core', 0755, true);
+        copy(APP_PATH . 'tools/code_guard.php', $site . '/guard/tools/code_guard.php');
+        foreach (array("array('db', 'conf')", "['db', 'conf']", "[\n    'db',\n    'conf',\n]") as $keys) {
+            foreach (array("\$x = array('db');" => 1, "\$x = array('db', 'conf');" => 0, '$x = self::MIRROR_KEYS;' => 0) as $body => $want) {
+                file_put_contents($site . '/guard/core/App.php', "<?php\nclass App\n{\n    const MIRROR_KEYS = {$keys};\n    public static function migrateFromServer(): void\n    {\n        {$body}\n    }\n}\n");
+                list($exit, $out) = $php($site . '/guard/tools/code_guard.php');
+                propAssert($exit === $want && preg_match('/\[' . ($want ? 'FAIL' : 'PASS') . '\] app-mirror-keys-sync\s+count=' . $want . '\b/', $out) === 1 && ($want === 0 || str_contains($out, 'MIRROR_KEYS 中的键: conf')), "the guard judged {$keys} with {$body} wrongly: {$out}");
+            }
+        }
+        propAssert(preg_match('/const MIRROR_KEYS = array\(/', (string)file_get_contents(APP_PATH . 'core/App.php')) === 1, 'core/App.php declares MIRROR_KEYS differently now, update this test');
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P96: 改名入口随事务升级、升级锁与时限、清理清单预检、附件共用文件与上传期间的清理、采集查重与读写分离、未配置播放器的统计与预览、队列让位、详情页在选集面板外面的排序按钮和分段按钮条
+// =========================================================================
+runProperty('P96', 'Staged admin entry, exclusive upgrade lock, delete preflight, shared attachment files, master-routed import, write notifications, skipped videos, player URL checks, contended tasks and detail controls outside the episode panel', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $site = sys_get_temp_dir() . '/p96_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    foreach (array('up', 'ci', 'pre', 'att', 'db') as $dir) mkdir($site . '/' . $dir, 0755, true);
+    // 走真实的 updateDown()：验签、解压、部署都是真的，只有网络、缓存和设置存储是桩
+    $upgradeBoot = <<<'PHP'
+use App\Service\System\CloudOpsService as Cloud;
+define('APP_VERSION', '1.0.5');
+$kp = sodium_crypto_sign_keypair();
+define('NNCMS_STORE_SIGN_PUBKEY', base64_encode(sodium_crypto_sign_publickey($kp)));
+$net = array();
+function http_download_to_file($url, $dest, $max = 0, $timeout = 60, $hops = 5, $magic = '', $total = 0) {
+    global $net;
+    $net['seen'][] = array($total, ignore_user_abort(), (int)ini_get('max_execution_time'));
+    $during = $net['during'] ?? null;
+    $net['during'] = null;
+    if ($during) $during();
+    file_put_contents($dest, $net['body']);
+    return array('ok' => true, 'bytes' => strlen($net['body']), 'sha256' => hash('sha256', $net['body']), 'error' => 'ok', 'http_code' => 200, 'store_sig' => '', 'store_manifest_sig' => $net['sig'], 'store_sig_exp' => 0);
+}
+function cache_get($k) { return null; }
+function cache_set($k, $v, $life = 0) { return true; }
+function cache_delete($k) { return true; }
+function setting_get($k) { return null; }
+function setting_set($k, $v) { return true; }
+$config = array('version' => '1.0.5');
+$setConf = static function (array $more) use ($site): void {
+    $GLOBALS['conf'] = $_SERVER['conf'] = $more + array('cache_path' => $site . '/runtime/cache/', 'log_path' => $site . '/runtime/log/', 'cloud_api' => 'https://store.invalid/', 'version' => '1.0.5', 'auth_key' => str_repeat('ab', 32), 'compress' => 0);
+    App::set('conf', $_SERVER['conf']);
+};
+// 目录里的 PHP 文件（磁盘上的实际文件名）及其内容
+$entries = static function (string $dir): array {
+    clearstatcache();
+    $out = array();
+    foreach (scandir($dir) as $f) if (preg_match('/\.php$/i', $f)) $out[$f] = (string)@file_get_contents($dir . '/' . $f);
+    return $out;
+};
+// 重建站点并升级一次：[返回值, 站点根的 PHP 文件, core/x.php, 残留的临时文件数, 升级日志]
+$run = static function (string $entry, array $live, array $pkg = array('admin.php' => 'NEW'), ?callable $prepare = null, array $cfg = array()) use (&$net, $kp, $site, $setConf, $entries): array {
+    foreach (array_diff(scandir($site), array('.', '..')) as $f) is_dir($site . '/' . $f) && !is_link($site . '/' . $f) ? rmdir_recusive($site . '/' . $f) : unlink($site . '/' . $f);
+    foreach (array('core/config', 'data', 'plugins', 'template', 'runtime/cache') as $d) mkdir($site . '/' . $d, 0755, true);
+    foreach ($live + array('core/x.php' => 'old', 'data/config.php' => "<?php\nreturn array(\n  'version' => '1.0.5',\n);\n") as $f => $body) file_put_contents($site . '/' . $f, $body);
+    $zip = new ZipArchive();
+    $zip->open($site . '/runtime/pkg.zip', ZipArchive::CREATE);
+    foreach ($pkg + array('core/x.php' => 'new', 'core/config/config.default.php' => "<?php\nreturn array(\n  'version' => '1.0.6',\n);\n") as $f => $body) $zip->addFromString($f, $body);
+    $zip->close();
+    $net = array('body' => file_get_contents($site . '/runtime/pkg.zip'), 'seen' => array());
+    $net['sig'] = base64_encode(sodium_crypto_sign_detached('cms|upgrade|1.0.6|' . hash('sha256', $net['body']), sodium_crypto_sign_secretkey($kp)));
+    if ($prepare) $prepare();
+    $setConf(array('admin_entry' => $entry) + $cfg);
+    $ok = Cloud::updateDown('https://store.invalid/x.zip', '1.0.6');
+    return array($ok, $entries($site), file_get_contents($site . '/core/x.php'), count(glob($site . '/runtime/cache/upgrade_*')) + count(glob($site . '/runtime/backup/*')),
+        implode('', array_map('file_get_contents', glob($site . '/runtime/log/*/upgrade_error.php'))));
+};
+
+PHP;
+    try {
+        if (function_exists('sodium_crypto_sign_keypair') && class_exists('ZipArchive')) {
+            // 1、2. 入口升级、锁与时限
+            $got = $runChildPhp($upgradeBoot . <<<'PHP'
+$old = array('secret_adm.php' => 'OLD');
+$new = array('admin.php' => 'NEW');
+$out = array('up' => array());
+$out['up']['renamed'] = $run('secret_adm.php', $old, $new, static fn() => chmod($site . '/secret_adm.php', 0640));
+$out['mode'] = fileperms($site . '/secret_adm.php') & 0777;
+$out['seen'] = $net['seen'];
+$out['up']['stale default'] = $run('secret_adm.php', $old + array('admin.php' => 'STALE'));
+$out['up']['live entry missing'] = $run('secret_adm.php', array('admin.php' => 'STALE'));
+$out['up']['symlinked entry'] = $run('secret_adm.php', array('elsewhere.txt' => 'OLD'), $new, static fn() => symlink($site . '/elsewhere.txt', $site . '/secret_adm.php'));
+$out['link'] = is_link($site . '/secret_adm.php');
+$out['up']['name taken'] = $run('secret_adm.php', $old, $new + array('Secret_Adm.php' => 'PKG'));
+$out['up']['preflight'] = $run('secret_adm.php', $old + array('blocked' => 'a file'), $new + array('blocked/a.txt' => 'x'));
+// 临时文件名比目标名长，241 + 4 个字符的目标名写不出临时文件：前面已替换的入口要还原
+$out['up']['rollback'] = $run('secret_adm.php', $old, $new + array(str_repeat('z', 241) . '.txt' => 'x'));
+$out['up']['invalid name'] = $run('../adm.php', $old);
+$out['up']['invalid name, default in use'] = $run('../adm.php', array('admin.php' => 'OLD'));
+$out['up']['no entry in the package'] = $run('secret_adm.php', $old, array('secret_adm.php' => 'PKG'));
+$out['up']['default name'] = $run('admin.php', array('admin.php' => 'OLD'));
+$out['up']['no name'] = $run('', array('admin.php' => 'OLD'));
+file_put_contents($site . '/CaSe', '');
+$out['folds'] = file_exists($site . '/case');
+if (!$out['folds']) {
+    $out['up']['Admin.php only'] = $run('Admin.php', array('Admin.php' => 'OLD'));
+    $out['up']['Admin.php configured, admin.php on disk'] = $run('Admin.php', array('admin.php' => 'OLD'));
+    $out['up']['Admin.php and admin.php'] = $run('Admin.php', array('Admin.php' => 'OLD', 'admin.php' => 'STALE'));
+}
+
+// 锁：$free() 用另一个句柄试着加锁
+$free = static function (string $file): bool {
+    $fp = fopen($file, 'c');
+    $ok = flock($fp, LOCK_EX | LOCK_NB);
+    fclose($fp);
+    return $ok;
+};
+$lock = $site . '/runtime/cache/.cms_upgrade.lock';
+$tempLock = rtrim(sys_get_temp_dir(), '/\\') . '/nncms_upgrade_' . substr(hash('sha256', (string)realpath($site)), 0, 16) . '.lock';
+register_shutdown_function(static function () use ($tempLock) { @unlink($tempLock); });
+$inner = null;
+$out['up']['second upgrade during the first'] = $run('secret_adm.php', $old, $new, static function () use (&$net, &$inner, $free, $lock) {
+    $net['during'] = static function () use (&$inner, $free, $lock) { $inner = array(Cloud::updateDown('https://store.invalid/x.zip', '1.0.6'), $free($lock)); };
+});
+$out['nested'] = array($inner, count($net['seen']), is_file($lock) && $free($lock), is_file($tempLock));
+foreach (array('cache' => array($lock, array()), 'temp' => array($tempLock, array('cache_path' => $site . '/nope/'))) as $where => list($file, $cfg)) {
+    // 别的进程占着锁，哪怕锁文件是一小时前的
+    $other = null;
+    $out['up']["{$where} lock busy"] = $run('secret_adm.php', $old, $new, static function () use (&$other, $file) { $other = fopen($file, 'c'); flock($other, LOCK_EX); touch($file, time() - 3600); }, $cfg);
+    $out['busy'][$where] = array(count($net['seen']), is_file($file) && !$free($file));
+    fclose($other);
+    // 上次留下、没人占用的锁文件
+    $out['up']["{$where} lock left over"] = $run('secret_adm.php', $old, $new, static fn() => touch($file, time() - 10), $cfg);
+    $out['left'][$where] = array(count($net['seen']), is_file($file) && $free($file));
+}
+$out['up']['lock is a symlink'] = $run('secret_adm.php', $old, $new, static fn() => symlink($site . '/target', $lock));
+$out['target'] = file_exists($site . '/target');
+
+$sync = static function (string $entry, array $files, ?callable $prepare = null) use ($site, $setConf, $entries): array {
+    if (is_dir($site . '/sync')) rmdir_recusive($site . '/sync');
+    mkdir($site . '/sync');
+    foreach ($files as $f => $body) file_put_contents($site . '/sync/' . $f, $body);
+    if ($prepare) $prepare();
+    $setConf(array('admin_entry' => $entry));
+    return array(Cloud::syncAdminEntry($site . '/sync'), $entries($site . '/sync'));
+};
+$out['sync'] = array(
+    'case only' => $sync('ADMIN.PHP', $new),
+    'hard link' => $sync('secret_adm.php', $new, static fn() => link($site . '/sync/admin.php', $site . '/sync/secret_adm.php')),
+    'same code' => $sync('secret_adm.php', $new + array('secret_adm.php' => 'NEW')),
+    'old code' => $sync('secret_adm.php', $new + $old),
+    'missing' => $sync('secret_adm.php', $new),
+);
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/up');
+            $done = static fn(array $files): array => array(true, $files, 'new', 0);
+            $refused = static fn(array $files): array => array(false, $files, 'old', 0);
+            $new = array('secret_adm.php' => 'NEW');
+            $old = array('secret_adm.php' => 'OLD');
+            foreach (array( // 期望结果；日志里应有的内容，空串表示不该有日志
+                'renamed' => array($done($new), ''),
+                'stale default' => array($done($new), ''),
+                'live entry missing' => array($done(array('admin.php' => 'STALE') + $new), ''),
+                'symlinked entry' => array($refused($old), '(preflight)'),
+                'name taken' => array($refused($old), 'change admin_entry first'),
+                'preflight' => array($refused($old), '(preflight)'),
+                'rollback' => array($refused($old), '回滚异常 0 个'),
+                'invalid name' => array($done($old), 'admin_entry invalid'),
+                'invalid name, default in use' => array($done(array('admin.php' => 'NEW')), 'admin_entry invalid'),
+                'no entry in the package' => array($done($old), ''),
+                'default name' => array($done(array('admin.php' => 'NEW')), ''),
+                'no name' => array($done(array('admin.php' => 'NEW')), ''),
+                'second upgrade during the first' => array($done($new), 'already in progress'),
+                'cache lock busy' => array($refused($old), 'already in progress'),
+                'temp lock busy' => array($refused($old), 'already in progress'),
+                'cache lock left over' => array($done($new), ''),
+                'temp lock left over' => array($done($new), ''),
+                'lock is a symlink' => array($done($new), ''),
+            ) + ($got['folds'] ? array() : array(
+                'Admin.php only' => array($done(array('Admin.php' => 'NEW')), ''),
+                'Admin.php configured, admin.php on disk' => array($done(array('admin.php' => 'NEW')), ''),
+                'Admin.php and admin.php' => array($done(array('Admin.php' => 'NEW')), ''),
+            )) as $case => list($want, $needle)) {
+                $log = array_pop($got['up'][$case]);
+                $is($got['up'][$case], $want, "upgrade, {$case}, log {$log}");
+                propAssert($needle === '' ? $log === '' : str_contains($log, $needle), "upgrade, {$case}, logged: {$log}");
+            }
+            $is($got['mode'], 0640, 'the permissions of the renamed admin entry');
+            $is($got['link'], true, 'a symlinked admin entry must stay a link');
+            $is($got['seen'], array(array(120, 1, 300)), 'updateDown(): download time limit, ignore_user_abort, max_execution_time');
+            $is($got['nested'], array(array(false, false), 1, true, false), 'a second upgrade during the first: [its result, the lock is free], downloads, lock free afterwards, temp lock used');
+            $is($got['busy'], array('cache' => array(0, true), 'temp' => array(0, true)), 'an upgrade while another process holds the lock: downloads, still locked');
+            $is($got['left'], array('cache' => array(1, true), 'temp' => array(1, true)), 'an upgrade with a leftover lock file: downloads, free afterwards');
+            $is($got['target'], false, 'the upgrade lock follows a symlink');
+            $is($got['sync'], array(
+                'case only' => array('noop', array('admin.php' => 'NEW')),
+                'hard link' => array('noop', array('admin.php' => 'NEW') + $new),
+                'same code' => array('removed', $new),
+                'old code' => array('synced', $new),
+                'missing' => array('skipped', array('admin.php' => 'NEW')),
+            ), 'syncAdminEntry()');
+
+            // 1. 不区分大小写的文件系统：升级代码按路径访问文件时，最后一段先换成磁盘上的实际写法。Windows 的 realpath() 返回磁盘上的写法，macOS 返回传入的写法
+            $got = $runChildPhp($upgradeBoot . <<<'PHP'
+function on_disk(string $path): string {
+    clearstatcache();
+    if (@lstat($path) !== false) return $path;
+    foreach (@scandir(dirname($path)) ?: array() as $f) if (strcasecmp($f, basename($path)) === 0) return dirname($path) . '/' . $f;
+    return $path;
+}
+$code = '';
+foreach (array('file_exists', 'is_file', 'is_link', 'is_writable', 'stat', 'unlink', 'copy', 'filesize', 'fileperms', 'chmod', 'file_get_contents') as $f) $code .= "function {$f}(\$path, ...\$more) { return \\{$f}(\\on_disk(\$path), ...\$more); }\n";
+eval('namespace App\Service\System;' . $code . <<<'CODE'
+function rename($from, $to) { return \rename(\on_disk($from), \on_disk($to)); }
+function realpath($path) {
+    $real = \realpath(\on_disk($path));
+    return $real === false || $GLOBALS['windows'] ? $real : dirname($real) . '/' . basename($path);
+}
+CODE);
+$out = array();
+foreach (array('windows' => true, 'macOS' => false) as $os => $windows) {
+    foreach (array('Admin.php', 'admin.php') as $disk) {
+        $out[$os][$disk] = array($run('Admin.php', array($disk => 'OLD')), Cloud::syncAdminEntry($site), $entries($site));
+    }
+    $out[$os]['renamed'] = $run('secret_adm.php', array('Secret_Adm.php' => 'OLD', 'ADMIN.PHP' => 'STALE'));
+}
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/ci');
+            foreach ($got as $os => $cases) {
+                foreach (array('Admin.php', 'admin.php') as $disk) {
+                    $is($cases[$disk], array(array_merge($done(array($disk => 'NEW')), array('')), 'noop', array($disk => 'NEW')), "{$os}, admin_entry Admin.php, {$disk} on disk");
+                }
+                $is($cases['renamed'], array_merge($done(array('Secret_Adm.php' => 'NEW')), array('')), "{$os}, a renamed entry next to an old ADMIN.PHP");
+            }
+        }
+
+        // 3. 清理清单里的文件：Linux / macOS 上能不能删只看所在目录。root 无视权限位，先换成普通用户
+        $got = $runChildPhp(<<<'PHP'
+use App\Service\System\UpgradeDeployService as Deploy;
+class_exists(Deploy::class);
+if (function_exists('posix_getuid') && posix_getuid() === 0) { chown($site, 65534); posix_setgid(65534); posix_setuid(65534); }
+$out = array();
+foreach (array(array(0555, 0666), array(0755, 0444)) as $i => list($dirMode, $fileMode)) {
+    foreach (array("pkg{$i}", "live{$i}/old", "live{$i}/runtime") as $d) mkdir($site . '/' . $d, 0755, true);
+    list($new, $gone) = array($site . "/live{$i}/new.txt", $site . "/live{$i}/old/gone.txt");
+    file_put_contents($site . "/pkg{$i}/new.txt", 'x');
+    file_put_contents($gone, 'x');
+    chmod($gone, $fileMode);
+    chmod(dirname($gone), $dirMode);
+    clearstatcache();
+    $locked = !is_writable(dirname($gone));
+    $res = Deploy::applyDirectory($site . "/pkg{$i}/", $site . "/live{$i}/", array('delete_files' => array('old/gone.txt')));
+    clearstatcache();
+    $out[] = array($locked, $res['ok'], $res['stage'], is_file($new), is_file($gone), (string)($res['error'] ?? ''));
+    if (is_dir(dirname($gone))) chmod(dirname($gone), 0755);
+}
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/pre');
+        if ($got[0][0] && DIRECTORY_SEPARATOR !== '\\') {
+            propAssert(str_contains(array_pop($got[0]), 'old/gone.txt（待删文件所在目录不可写）'), 'the refusal does not name the file that cannot be deleted');
+            $is($got[0], array(true, false, 'preflight', false, true), 'a file to delete in a read-only directory: read-only, ok, stage, new file written, old file kept');
+        }
+        $is(array_slice($got[1], 0, 5), array(false, true, 'committed', true, false), 'a read-only file to delete in a writable directory: read-only directory, ok, stage, new file written, old file kept');
+
+        // 4、5. 附件：同一个文件有几条记录时，只有删到最后一条才动文件；上传 FTP 期间，别的任务随时可能清理本地图片
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true) && function_exists('openssl_encrypt')) {
+            $got = $runChildPhp(<<<'PHP'
+require $root . '/core/lib/encrypt.php';
+$_SERVER['conf'] = $conf = array('auth_key' => str_repeat('ab', 32), 'log_path' => $site . '/runtime/log/', 'upload_url' => '/upload/');
+App::set('conf', $conf);
+$web = array();
+function http_download_to_file($url, $dest, ...$more) {
+    if (!isset($GLOBALS['web'][$url])) return array('ok' => false, 'error' => 'http_error', 'http_code' => 404);
+    file_put_contents($dest, $GLOBALS['web'][$url]);
+    return array('ok' => true, 'error' => 'ok', 'http_code' => 200);
+}
+function kv_get($k) { return null; }
+$pdo = new PDO('sqlite::memory:', null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+foreach (array(
+    'attachments (id INTEGER PRIMARY KEY, url_hash TEXT UNIQUE, url TEXT, origin_hash TEXT, origin TEXT, path TEXT, backend TEXT, profile TEXT, bytes INTEGER, sha256 TEXT, created INTEGER, stored_id INTEGER DEFAULT 0)',
+    'attachment_jobs (id INTEGER PRIMARY KEY, options TEXT, state TEXT, phase INTEGER, failed_count INTEGER)',
+    'attachment_items (id INTEGER PRIMARY KEY, job_id INTEGER, source_hash TEXT, asset_id INTEGER, state TEXT, result_url TEXT)',
+    'attachment_transfers (job_id INTEGER, source_hash TEXT, path TEXT, origin TEXT, bytes INTEGER, sha256 TEXT, uploaded INTEGER, updated INTEGER, PRIMARY KEY (job_id, source_hash))',
+    'vod (vid INTEGER PRIMARY KEY, name TEXT, pic TEXT, pic_slide TEXT, content TEXT)', 'art (aid INTEGER PRIMARY KEY, name TEXT, pic TEXT, content TEXT)',
+    'cate (cid INTEGER PRIMARY KEY, name TEXT, content TEXT)', 'ad (id INTEGER PRIMARY KEY, name TEXT, img_url TEXT)', 'recycle (id INTEGER PRIMARY KEY, type TEXT, target_id INTEGER, data TEXT)',
+) as $ddl) $pdo->exec('CREATE TABLE ' . $ddl);
+$pdo->exec("INSERT INTO attachment_jobs VALUES (5, '{}', 'running', 2, 0)");
+// 库换成 SQLite，命名锁换成记录当前持有哪些锁；FTP 换成内存数组。其余都是真实代码
+class Schema {
+    public static array $held = array(), $checkpoints = array();
+    public static $before = null, $after = null; // 第一次抢、第一次放图片锁时各跑一次
+    public static function ensure(): void {}
+    public static function table(string $name): string { return $name; }
+    public static function sql(string $sql, array $args = array()): PDOStatement {
+        if (str_starts_with($sql, 'INSERT INTO attachment_transfers')) self::$checkpoints[] = self::$held;
+        if (str_contains($sql, 'JSON_CONTAINS')) $sql = 'SELECT 1 WHERE 0 AND ?';
+        $sql = preg_replace(array('/^INSERT IGNORE/', '/^INSERT (INTO .*) ON DUPLICATE KEY UPDATE .*$/s', '/SHA2\(([^,()]+),256\)/'), array('INSERT OR IGNORE', 'INSERT OR REPLACE $1', '$1'), $sql);
+        $stmt = $GLOBALS['pdo']->prepare($sql);
+        $stmt->execute($args);
+        return $stmt;
+    }
+    public static function lock(string $name, callable $work) {
+        if (str_starts_with($name, 'delete:') && $hook = self::$before) { self::$before = null; $hook(); }
+        self::$held[] = $name;
+        try { return $work(); } finally {
+            array_pop(self::$held);
+            if (str_starts_with($name, 'delete:') && $hook = self::$after) { self::$after = null; $hook(); }
+        }
+    }
+}
+class_alias('Schema', 'App\Service\System\AttachmentSchema');
+$ftp = $removed = array();
+$onUpload = null;
+eval(str_replace('class AttachmentStorage', 'class StorageBase', substr((string)file_get_contents($root . '/core/app/Service/System/AttachmentStorage.php'), 5)));
+class Storage extends App\Service\System\StorageBase {
+    public static function upload(array $c, string $path, string $file, ?callable $onUploaded = null): string {
+        global $ftp, $onUpload;
+        if ($onUpload) $onUpload();
+        clearstatcache();
+        $ftp[$path] = is_file($file) ? file_get_contents($file) : null;
+        if ($onUploaded) $onUploaded();
+        return rtrim($c['public_url'], '/') . '/' . $path;
+    }
+    public static function removeRemote(array $profile, string $path): void { $GLOBALS['removed'][] = $path; }
+}
+class_alias('Storage', 'App\Service\System\AttachmentStorage');
+use App\Service\System\AttachmentService as Attachment;
+mkdir($site . '/upload');
+$profile = array('host' => 'ftp.example', 'port' => 21, 'user' => 'u', 'password' => 'p', 'directory' => '/img', 'public_url' => 'https://cdn.example', 'tls' => 0, 'keep_local' => 1);
+// 第 $n 张图：1x1 的 GIF，只有调色板不同
+$image = static function (int $n): array {
+    $body = "GIF89a\1\0\1\0\x80\0\0" . substr(pack('N', $n), 1) . "\xff\xff\xff,\0\0\0\0\1\0\1\0\0\2\2D\1\0;";
+    $sha = hash('sha256', $body);
+    return array($body, 'upload/images/' . substr($sha, 0, 2) . '/' . $sha . '.gif', array('bytes' => strlen($body), 'sha256' => $sha));
+};
+$put = static function (string $path, string $body) use ($site): void {
+    @mkdir(dirname($site . '/' . $path), 0755, true);
+    file_put_contents($site . '/' . $path, $body);
+};
+$temps = static fn(): int => count(glob($site . '/runtime/tmp/image_*') ?: array());
+$here = static function (string $path) use ($site): bool { clearstatcache(); return is_file($site . '/' . $path); };
+$out = array();
+
+// 上传：任务号 0 是直接上传和采集封面，没有任务记录可以保护本地图片
+$n = 0;
+foreach (array(0, 5) as $job) {
+    foreach (array('fresh', 'stored') as $source) {
+        foreach (array('gone before the lock', 'cleaned after the lock', 'cleaned during the upload') as $moment) {
+            list($body, $path, $info) = $image(++$n);
+            $origin = "https://img.example/{$n}.gif";
+            $web = array($origin => $body);
+            if ($source === 'stored') { $put($path, $body); Attachment::record('/' . $path, $origin, $path, 'local', $info); }
+            $clean = static fn() => Attachment::cleanupLocal(array('backend' => 'ftp', 'path' => $path, 'url' => "https://cdn.example/{$path}"));
+            Schema::$checkpoints = array();
+            Schema::$before = $moment === 'gone before the lock' ? static fn() => @unlink($site . '/' . $path) : null;
+            Schema::$after = $moment === 'cleaned after the lock' ? $clean : null;
+            $onUpload = $moment === 'cleaned during the upload' ? $clean : null;
+            try {
+                $asset = Attachment::transfer($source === 'stored' ? '/' . $path : $origin, 'ftp', $profile, null, false, $job);
+                $res = array($asset['backend'], $asset['url'] === "https://cdn.example/{$path}", ($ftp[$path] ?? null) === $body, $here($path));
+            } catch (Throwable $e) { $res = get_class($e) . ': ' . $e->getMessage(); }
+            Schema::$before = Schema::$after = $onUpload = null;
+            // 记录进度时必须还持有这张图片的锁，否则清理会赶在记录之前删掉它
+            $locked = array_unique(array_map(static fn(array $held): bool => in_array('delete:' . $path, $held, true), Schema::$checkpoints));
+            $out['ftp'][] = array("job {$job}, {$source}, {$moment}", $res, $locked, $temps());
+        }
+    }
+}
+// FTP 失败：本地原图留着，不留临时文件
+list($body, $path) = $image(100);
+$web = array('https://img.example/100.gif' => $body);
+$onUpload = static function () { throw new RuntimeException('FTP down'); };
+try { Attachment::transfer('https://img.example/100.gif', 'ftp', $profile); $res = 'no error'; } catch (Throwable $e) { $res = $e->getMessage(); }
+$onUpload = null;
+$out['ftp down'] = array($res, $here($path), $temps());
+// 本地图片没了，又没有原始地址
+list($body, $path, $info) = $image(101);
+$put($path, $body);
+Attachment::record('/' . $path, '', $path, 'local', $info);
+Schema::$before = static fn() => unlink($site . '/' . $path);
+try { Attachment::transfer('/' . $path, 'ftp', $profile); $res = 'no error'; } catch (Throwable $e) { $res = $e->getMessage(); }
+$out['no origin'] = array($res, $temps());
+// 只存本地
+list($body, $path) = $image(102);
+$web = array('https://img.example/102.gif' => $body);
+foreach (array('first', 'again') as $k) { $asset = Attachment::transfer('https://img.example/102.gif', 'local', array()); $out['local'][$k] = array($asset['url'] === '/' . $path, $asset['reused'], $here($path)); }
+$out['local']['temps'] = $temps();
+
+// 删除：两条记录同一个路径。先删第一条，再删第二条；[提示, 删了几次远程, 本地文件还在]
+$pair = static function (int $n, array $first, array $second) use ($image, $put, $here): array {
+    list($body, $path, $info) = $image($n);
+    $put($path, $body);
+    $ids = array();
+    foreach (array($first, $second) as list($url, $profile)) $ids[] = (int)Attachment::record($url . '/' . $path, '', $path, $profile ? 'ftp' : 'local', $info, $profile)['id'];
+    $out = array();
+    foreach ($ids as $id) {
+        $GLOBALS['removed'] = array();
+        try { $msg = Attachment::delete($id)['message']; } catch (Throwable $e) { $msg = $e->getMessage(); }
+        $out[] = array($msg, count($GLOBALS['removed']), $here($path));
+    }
+    return $out;
+};
+$n = 200;
+foreach (array(
+    'another public domain, TLS on' => array('public_url' => 'https://b.example', 'tls' => 1),
+    'the same address spelled differently' => array('host' => ' FTP.Example', 'port' => '21', 'directory' => 'img/'),
+    'another password' => array('password' => 'changed'),
+) as $case => $diff) $out['same'][$case] = $pair(++$n, array('https://a.example', $profile), array('https://b.example', $diff + $profile));
+foreach (array('host' => 'ftp2.example', 'port' => 2121, 'user' => 'v', 'directory' => '/other') as $k => $v) $out['other'][$k] = $pair(++$n, array('https://a.example', $profile), array('https://b.example', array($k => $v) + $profile));
+$out['two local rows'] = $pair(++$n, array('', array()), array('https://www.example', array()));
+$out['ftp, then local'] = $pair(++$n, array('https://a.example', $profile), array('', array()));
+$out['local, then ftp'] = $pair(++$n, array('', array()), array('https://a.example', $profile));
+// 另一条记录的 FTP 配置是用旧密钥加密的，解不开：不能确定不是同一个文件，就不删
+list($body, $path, $info) = $image(++$n);
+$put($path, $body);
+$id = (int)Attachment::record('https://a.example/' . $path, '', $path, 'ftp', $info, $profile)['id'];
+Attachment::record('https://b.example/' . $path, '', $path, 'ftp', $info, $profile);
+$pdo->prepare('UPDATE attachments SET profile = ? WHERE path = ? AND id <> ?')->execute(array(xn_encrypt(json_encode($profile), str_repeat('cd', 32)), $path, $id));
+$removed = array();
+$out['unreadable profile'] = array(Attachment::delete($id)['message'], count($removed), $here($path));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/att');
+            foreach ($got['ftp'] as list($case, $res, $locked, $temps)) {
+                // 任务还没完成时清理不会删它要用的本地图片；直接上传的会被清理掉，上传用的是私有副本，不受影响
+                $kept = str_contains($case, 'gone before') || str_starts_with($case, 'job 5');
+                $is($res, array('ftp', true, true, $kept), "FTP transfer, {$case}: backend, URL, bytes on the server, local file kept");
+                $is($locked, str_starts_with($case, 'job 5') ? array(true) : array(), "FTP transfer, {$case}: the checkpoint is written under the image lock");
+                $is($temps, 0, "FTP transfer, {$case}: temporary files left");
+            }
+            $is($got['ftp down'], array('FTP down', true, 0), 'a failed FTP upload: error, local file kept, temporary files');
+            propAssert(str_contains($got['no origin'][0], '没有原始下载地址') && $got['no origin'][1] === 0, 'a picture that vanished and has no origin: ' . $json($got['no origin']));
+            $is($got['local'], array('first' => array(true, false, true), 'again' => array(true, true, true), 'temps' => 0), 'local storage: URL, reused, file exists');
+            $keptRemote = array('附件记录已删除；远程图片仍被其他附件记录使用，已保留', 0, true);
+            $keptCopy = array('FTP 图片已删除；仍被使用或单独管理的本地副本已保留', 1, true);
+            $keptFile = array('附件记录已删除；图片文件仍被其他附件记录使用，已保留', 0, true);
+            foreach ($got['same'] as $case => $res) $is($res, array($keptRemote, array('图片已删除', 1, false)), "deleting two rows of one FTP file, {$case}: message, remote deletions, local file kept");
+            foreach ($got['other'] as $case => $res) $is($res, array($keptCopy, array('图片已删除', 1, false)), "deleting two rows of different FTP files, other {$case}");
+            $is($got['two local rows'], array($keptFile, array('图片已删除', 0, false)), 'deleting two local rows of one file');
+            $is($got['ftp, then local'], array($keptCopy, array('图片已删除', 0, false)), 'deleting the FTP row, then the local row');
+            $is($got['local, then ftp'], array($keptFile, array('图片已删除', 1, false)), 'deleting the local row, then the FTP row');
+            $is($got['unreadable profile'], $keptRemote, 'deleting next to a row whose FTP profile cannot be decrypted');
+        }
+        // 5. 图片打不开、量不出大小时要在连接 FTP 之前报错，并关掉已打开的文件
+        if (function_exists('curl_init')) {
+            $open = count(get_resources('stream'));
+            foreach (array($site . '/missing.gif' => '本地图片文件不可读', 'php://memory' => '本地图片文件大小不可读') as $file => $want) {
+                try { \App\Service\System\AttachmentStorage::upload(array('host' => '8.8.8.8', 'port' => 21, 'user' => 'u', 'password' => 'p', 'directory' => '/', 'public_url' => 'https://cdn.example', 'passive' => 1, 'tls' => 0, 'timeout' => 5), 'upload/x.gif', $file); $msg = 'no error'; } catch (\Throwable $e) { $msg = $e->getMessage(); }
+                $is($msg, $want, "FTP upload of {$file}");
+            }
+            $is(count(get_resources('stream')), $open, 'streams open after failed FTP uploads');
+        }
+
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            // 6. 文章采集（非严格模式）：先开单篇事务再查重，从库还没同步到的同名文章也查得到；查不出结果时跳过这一篇，不当成新文章插入
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\Collection\ApiExecutionService as Api;
+class_alias('Quiet', 'App\Service\System\ArticleTagSchema');
+class_alias('Quiet', 'App\Service\Content\ArticleTagService');
+$setConf(array('bind' => array('demo' => array('资讯' => 5))));
+// 主库已有《旧闻》，从库还没有；采集《旧闻》《新闻》两篇，$break 只作用于《旧闻》的查重
+$import = static function (?callable $break = null, int $beginFails = 0) use ($fresh, $cateDdl): array {
+    $db = $fresh($cateDdl . '; CREATE TABLE nn_art (aid INTEGER PRIMARY KEY, cid INTEGER, name TEXT, pic TEXT, content TEXT, views INTEGER, create_date INTEGER, tag TEXT); CREATE TABLE nn_art_aid (aid INTEGER PRIMARY KEY, cid INTEGER)');
+    $pdo = $db->connect();
+    $pdo->exec("INSERT INTO nn_art (aid, cid, name, pic, content) VALUES (1, 5, '旧闻', 'https://img.example/a.jpg', '正文')");
+    $inTx = array();
+    $db->beginFails = $beginFails;
+    $db->before = static function (string $sql, array $params) use ($db, $break, &$inTx) {
+        if (!preg_match('/^SELECT .* FROM "nn_art" /', $sql)) return true;
+        $inTx[] = $db->inTransaction();
+        return $break && $params === array('旧闻') ? $break() : true;
+    };
+    $rows = array();
+    foreach (array('旧闻', '新闻') as $name) $rows[] = array('type_name' => '资讯', 'art_name' => $name, 'art_pic' => 'https://img.example/b.jpg', 'art_content' => '正文');
+    $lines = array_map('strip_tags', Api::importArtData(array('data' => $rows), 'demo'));
+    return array($lines, $pdo->query('SELECT name FROM nn_art ORDER BY aid')->fetchAll(PDO::FETCH_COLUMN),
+        array((int)$pdo->query('SELECT count(*) FROM nn_art_aid')->fetchColumn(), (int)$pdo->query('SELECT arts FROM nn_cate WHERE cid = 5')->fetchColumn()), $inTx, $db->inTransaction());
+};
+echo json_encode(array(
+    'the replica lags' => $import(),
+    'the check returns false' => $import(static fn() => false),
+    'the check throws' => $import(static function () { throw new RuntimeException('gone'); }),
+    'the transaction cannot start' => $import(null, 1),
+), JSON_UNESCAPED_UNICODE);
+PHP, $site . '/db');
+            foreach ($got as $case => $res) {
+                $is($res, array(
+                    array($case === 'the replica lags' ? '1、旧闻 内容存在 跳过。' : '1、旧闻 ERR', '2、新闻 OK'),
+                    array('旧闻', '新闻'), array(1, 1), $case === 'the transaction cannot start' ? array(true) : array(true, true), false,
+                ), "article import, {$case}: messages, articles on the master, index rows and category count, duplicate checks inside a transaction, transaction left open");
+            }
+
+            // 7. 直接用 PDO 写库的五处都要通知驱动，同一请求里后面的读取才会走主库；只读语句和没有写入时不通知。每一步都当作一次新请求
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\Collection\CollectionCategoryService as Category;
+use App\Service\Collection\CollectionSetupService as Setup;
+use App\Service\Collection\LegacyVideoBindingService as Legacy;
+use App\Service\Collection\VideoOriginService as Origin;
+use App\Service\System\TaskQueueService as Queue;
+$setConf(array());
+$fresh($cateDdl . '; ' . $taskDdl);
+$_SESSION['collection_plans']['p'] = array('expires' => time() + 60, 'kind' => 'template', 'model' => 1, 'key' => 'demo', 'source' => array(), 'rows' => array(1 => array('id' => 1, 'name' => '快讯', 'parent' => '0', 'target' => 0, 'status' => '')));
+$catalog = array('hierarchical' => false, 'rows' => array(array('type_id' => 1, 'type_pid' => 0, 'type_name' => '电影'), array('type_id' => 2, 'type_pid' => 0, 'type_name' => '剧集')));
+$bind = static fn(array $names) => static fn() => Legacy::observe('demo', $names, $catalog, null);
+$enqueue = static fn() => Queue::enqueueDetailed('cron_source', array('code' => 'demo'));
+$out = array();
+foreach (array(
+    'write: CollectionSetupService::apply()' => static fn() => Setup::apply('p', array(1 => 'create'), 'keep', 'save', true, 'template'),
+    'write: CollectionCategoryService::updateKvKeys()' => static fn() => Category::updateKvKeys(array('bind'), static fn(array $now) => array('bind' => array('demo' => array('电影' => 3)))),
+    'write: LegacyVideoBindingService::observe(), first record' => $bind(array('电影' => 3)),
+    'none: LegacyVideoBindingService::observe(), nothing new' => $bind(array('电影' => 3)),
+    'write: LegacyVideoBindingService::observe(), record changed' => $bind(array('电影' => 3, '剧集' => 4)),
+    'write: VideoOriginService::sql(), INSERT' => static fn() => Origin::sql('INSERT INTO nn_kv (k, v) VALUES (?, ?)', array('a', '1')),
+    'write: VideoOriginService::sql(), UPDATE' => static fn() => Origin::sql('UPDATE nn_kv SET v = ? WHERE k = ?', array('2', 'a')),
+    'none: VideoOriginService::sql(), SELECT' => static fn() => Origin::sql('SELECT v FROM nn_kv WHERE k = ?', array('a')),
+    'none: VideoOriginService::sql(), indented lower-case select' => static fn() => Origin::sql("\n    select v from nn_kv", array()),
+    'write: TaskQueueService::enqueueDetailed(), new task' => $enqueue,
+    'none: TaskQueueService::enqueueDetailed(), already queued' => $enqueue,
+) as $step => $run) {
+    App::set('db', $db = new Db(5));
+    $reads = static fn(): string => $db->sql_find_one('SELECT side FROM mark')['side'];
+    $before = $reads();
+    $run();
+    $out[$step] = array($before, $db->notified > 0, $reads());
+}
+echo json_encode($out);
+PHP, $site . '/db');
+            $is(count($got), 11, 'write paths checked');
+            foreach ($got as $step => $res) {
+                $is($res, str_starts_with($step, 'write') ? array('replica', true, 'master') : array('replica', false, 'replica'), "{$step}: reads before, driver notified, reads after");
+            }
+
+            // 8. 源站线路在本站都没有播放器的新片：批次明细里归入「跳过」、能单独筛选，不算新增；快速采集的预览也标成跳过
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\Collection\ApiBatchItemService as Items;
+use App\Service\Collection\ApiExecutionService as Api;
+use App\Service\Collection\ApiImportService as Import;
+$ddl = 'CREATE TABLE nn_api_import_batch (id INTEGER PRIMARY KEY); CREATE TABLE nn_api_import_batch_item (id INTEGER PRIMARY KEY, batch_id INTEGER, vid INTEGER NOT NULL DEFAULT 0, cid INTEGER NOT NULL DEFAULT 0, vod_name TEXT, action_type TEXT, result_status TEXT, diff_fields TEXT, diff_snapshot TEXT, update_scope TEXT NOT NULL DEFAULT "", create_date INTEGER NOT NULL DEFAULT 0)';
+foreach (array(1 => array('create' => 2, 'update' => 1, 'unchanged' => 3, 'skipped_update' => 1, 'unbound' => 2, 'skip' => 4), 2 => array('skip' => 1, 'create' => 1), 3 => array('create' => 1)) as $batch => $counts) {
+    foreach ($counts as $status => $n) {
+        $action = in_array($status, array('create', 'update'), true) ? $status : 'skip';
+        for ($i = 1; $i <= $n; $i++) $ddl .= "; INSERT INTO nn_api_import_batch_item (batch_id, vod_name, action_type, result_status) VALUES ($batch, '影片 $status $i', '$action', '$status')";
+    }
+}
+$setConf(array());
+$fresh($ddl);
+$total = static fn(string $action, string $keyword = ''): int => Items::paginateFiltered(1, array('action_type' => $action, 'keyword' => $keyword))['total'];
+$all = Items::findByBatch(1);
+$out = array('stats' => array_slice(Items::analyze($all), 0, 4));
+foreach (array_keys(Items::actionOptions()) as $action) {
+    // 三条路径：SQL 分页、带关键词的分页、逐行判断
+    $out['filters'][$action] = array($total($action), $total($action, '影片'), count(array_filter($all, static fn(array $item) => Items::matchesFilters($item, array('action_type' => $action)))));
+}
+foreach (Items::skipBreakdownBatch(array(1, 2, 3)) as $batch => $stats) {
+    $out['breakdown'][$batch] = array($stats['total'], $stats['dominant_label'], array_map(static fn(array $badge) => array($badge['label'], $badge['filter'], $badge['count']), $stats['items']));
+}
+foreach ($out['breakdown'][1][2] as list(, $filter)) $out['badges'][] = $total($filter);
+$out['labels'] = array(Items::actionLabel('skip'), Items::actionLabel('skip_unknown'), Items::actionOptions()['skip'], Items::actionOptions()['no_player']);
+// 没有结果状态列的旧明细只知道是跳过，不知道原因，不能归到「未配置播放器」
+$out['reason unknown'] = array_map(static fn(string $action) => Items::matchesFilters(array('result_status' => 'skip_unknown'), array('action_type' => $action)), array('skip', 'no_player', 'create'));
+
+$fields = array_keys(Import::fastDbDiffLabels());
+$fresh($cateDdl . "; INSERT INTO nn_kv (k, v) VALUES ('vod_origin_schema_v2', '1')"
+    . '; CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, alias TEXT, name TEXT, ' . implode(' NUMERIC, ', $fields) . ' NUMERIC)'
+    . "; INSERT INTO nn_vod (vid, alias, name, cid, vod_id, year) VALUES (9, 'x', '丙', 3, 3, 2020)"
+    . '; CREATE TABLE nn_vod_origin (source TEXT, remote_id INTEGER, vid INTEGER, alias TEXT, type_id INTEGER, type_name TEXT, type_path TEXT, suggested_cid INTEGER, source_year TEXT, source_douban_id INTEGER, excluded INTEGER, mismatch INTEGER, verified INTEGER, checked_at INTEGER)'
+    . '; CREATE TABLE nn_vod_category_guard (vid INTEGER, alias TEXT, cid INTEGER, updated_at INTEGER)');
+$setConf(array('vodplayer' => array('mockm3u8' => array('status' => '1', 'from' => 'mockm3u8', 'show' => 'x')), 'bind' => array('demo' => array(1 => array('cid' => 3, 'name' => '电影', 'unique' => true)))));
+$items = array();
+foreach (array(array(1, '甲', 'nope'), array(2, '乙', 'nope$$$mockm3u8'), array(3, '丙', 'nope'), array(4, '甲', 'mockm3u8')) as list($id, $name, $from)) {
+    $items[] = array('vod_id' => $id, 'type_id' => 1, 'type_name' => '电影', 'vod_name' => $name, 'vod_year' => 2020, 'vod_play_from' => $from, 'vod_play_url' => implode('$$$', array_fill(0, count(explode('$$$', $from)), '第1集$https://v.example/' . $id . '.m3u8')));
+}
+foreach (Api::previewFastVideoData($items, 'demo', 'all') as $row) $out['preview'][] = array($row['vod_name'], $row['status'], $row['reason'] ?? '');
+mkdir($site . '/runtime');
+file_put_contents($site . '/runtime/demo.json', json_encode(array('list' => $items)));
+$sum = Import::fastDbPreview('demo');
+$out['summary'] = array($sum['total'], $sum['importable'], $sum['skip'], array_column($sum['samples']['skip'], 'vod_name'));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/db');
+            $is($got['stats'], array('total' => 13, 'create_count' => 2, 'update_count' => 1, 'skip_count' => 10), 'batch statistics');
+            foreach (array('all' => 13, 'create' => 2, 'update' => 1, 'skip' => 10, 'unchanged' => 3, 'skipped_update' => 1, 'unbound' => 2, 'no_player' => 4) as $action => $n) {
+                $is($got['filters'][$action], array($n, $n, $n), "batch rows under the filter {$action}: plain page, keyword page, row by row");
+            }
+            $is($got['breakdown'], array(
+                1 => array(10, '未配置播放器', array(array('无变化', 'unchanged', 3), array('跳过更新', 'skipped_update', 1), array('未绑定分类', 'unbound', 2), array('未配置播放器', 'no_player', 4))),
+                2 => array(1, '未配置播放器', array(array('未配置播放器', 'no_player', 1))),
+                3 => array(0, '', array()),
+            ), 'skip reasons per batch: total, main reason, badges');
+            $is($got['badges'], array(3, 1, 2, 4), 'rows shown after clicking each badge');
+            $is($got['labels'], array('未配置播放器', '跳过', '全部跳过', '未配置播放器'), 'label of skip, label of an unknown skip, option skip, option no_player');
+            $is($got['reason unknown'], array(true, false, false), 'a row skipped for an unknown reason under skip, no_player and create');
+            $is($got['preview'][0], array('甲', 'skip', '源站线路 nope 在本站没有对应播放器'), 'preview of a new film without a usable player');
+            $is(array($got['preview'][1][1], $got['preview'][3][1]), array('importable', 'importable'), 'preview of a film with one usable line, and of a usable film named like the skipped one');
+            propAssert(in_array($got['preview'][2][1], array('updatable', 'unchanged'), true), 'preview of a film already in the library: ' . $json($got['preview'][2]));
+            $is($got['summary'], array(4, 2, 1, array('甲')), 'preview summary: total, importable, skipped, skipped samples');
+
+            // 9. 官方播放器地址由资源站给出，会原样拼进播放页的 iframe：写法不对的一律拒绝；内网地址、带账号密码的地址过不了出网检查，站长没放开内网访问时也拒绝
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\Collection\CollectionSetupService as Setup;
+class Catalog { public static function categories($api, $refresh) { return array(); } public static function paths($catalog) { return array(1 => 'path'); } }
+class_alias('Catalog', 'App\Service\Collection\VideoCategoryCatalog');
+$out = array();
+foreach (array('private blocked' => array(), 'private allowed' => array('outbound_block_private' => 0, 'outbound_allow_private_override' => 1)) as $mode => $conf) {
+    $setConf($conf);
+    foreach (array(
+        'public' => 'https://9.9.9.9/p?u=', 'loopback' => 'http://127.0.0.1/p?u=', 'metadata' => 'http://169.254.169.254/latest?u=', 'lan' => 'https://10.0.0.8/p?u=', 'credentials' => 'https://u:p@9.9.9.9/p?u=',
+        'attribute break-out' => 'https://9.9.9.9/"><script>alert(1)</script>', 'space' => 'https://9.9.9.9/p ?u=', 'script' => 'javascript:alert(1)', 'no scheme' => '//9.9.9.9/p?u=', 'empty' => '', 'not text' => array('https://9.9.9.9/'),
+    ) as $case => $url) {
+        foreach (array('official', 'keep') as $player) {
+            $db = $fresh($cateDdl);
+            $_SESSION['collection_plans']['p'] = array('expires' => time() + 60, 'kind' => 'source', 'model' => 0, 'video' => 1, 'key' => 'demo', 'paths' => array(1 => 'path'), 'source' => array('api' => 'https://src.example/api', 'player' => $url),
+                'source_state' => hash('sha256', serialize(array(null, null, null))), 'rows' => array(1 => array('id' => 1, 'name' => '电影', 'parent' => '0', 'target' => 3, 'status' => '', 'unique' => true)));
+            try { Setup::apply('p', array(1 => '3'), $player, 'save', true, 'source', null, true); $msg = 'saved'; } catch (RuntimeException $e) { $msg = $e->getMessage(); }
+            $saved = json_decode((string)$db->connect()->query("SELECT v FROM nn_kv WHERE k = 'vodplayer'")->fetchColumn(), true);
+            $out[] = array($mode, $case, $player, $msg, $saved['demo']['parse'] ?? null, $url);
+        }
+    }
+}
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/db');
+            $is(count($got), 44, 'official player addresses checked');
+            foreach ($got as list($mode, $case, $player, $msg, $parse, $url)) {
+                $allowed = $case === 'public' || ($mode === 'private allowed' && in_array($case, array('loopback', 'metadata', 'lan', 'credentials'), true));
+                $want = $player === 'keep' ? array('saved', '') : ($allowed ? array('saved', $url) : array('此采集源未提供可用的官方播放器', null));
+                $is(array($msg, $parse), $want, "source wizard, {$mode}, {$case} address, player {$player}: result, stored parser address");
+            }
+
+            // 10. 排在前面的任务正被别的进程执行时，接着执行后面能执行的，一页都被占用就翻到下一页；被占用的任务不动，也不算空队列
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\System\TaskQueueService as Queue;
+$setConf(array());
+$ran = array();
+Queue::registerHandler('cron_source', static function (array $param, int $id) use (&$ran) { $ran[] = $id; });
+$out = array();
+foreach (array('one busy' => array(1, 3), 'a full page busy' => array(12, 14), 'all busy' => array(3, 3), 'none busy' => array(0, 2)) as $case => list($busy, $tasks)) {
+    $db = $fresh($taskDdl);
+    $pdo = $db->connect();
+    for ($id = 1; $id <= $tasks; $id++) $pdo->exec("INSERT INTO nn_scheduler_tasks (id, type, param) VALUES ($id, 'cron_source', '{}')");
+    for ($id = 1; $id <= $busy; $id++) $pdo->exec("INSERT INTO held VALUES ('nnrun_" . hash('sha224', 'site|nn_|' . $id) . "')");
+    $ran = array();
+    $done = Queue::processDetailed(1);
+    $out[$case] = array($ran, array_map(static fn(array $row) => array($row['id'], $row['status'], $row['attempted']), $done),
+        (int)$pdo->query("SELECT count(*) FROM nn_scheduler_tasks WHERE status = 0 AND run_date = 0 AND retry = 0")->fetchColumn(), cache_shared_get(Queue::EMPTY_FLAG));
+}
+echo json_encode($out);
+PHP, $site . '/db');
+            foreach (array('one busy' => array(2, 2), 'a full page busy' => array(13, 13), 'all busy' => array(null, 3), 'none busy' => array(1, 1)) as $case => list($id, $untouched)) {
+                $is($got[$case], array($id ? array($id) : array(), $id ? array(array($id, 2, true)) : array(), $untouched, null), "queue, {$case}: tasks run, results, tasks left untouched, empty flag");
+            }
+        }
+
+        // 11. 主题 1、2、6、9 详情页的正倒序按钮在选集面板外面：筛选框要找得到它，并抢在排序之前清掉筛选，否则清空筛选会按旧顺序还原显隐。
+        //     主题 1、6 的分段按钮条也在面板外面，由各线路共用：筛选框要找得到它，并抢在切换线路之前清掉筛选，否则按钮条会按上一条线路的状态显示
+        $reset = "addEventListener('click', function () { if (filtering) { input.value = ''; restore(); } }, true);";
+        foreach (array(
+            1 => array('sortBtn' => '[data-t1-detail-sort]', 'groupBar' => '[data-t1-detail-ranges]', 'tab' => '[data-t1-src-tab]'),
+            2 => array('sortBtn' => '#t2DetailSortBtn'),
+            6 => array('sortBtn' => '[data-t6-detail-reverse]', 'groupBar' => '#t6DetailEpGroups', 'tab' => '[data-t6-src-tab]'),
+            9 => array('sortBtn' => '[data-t9-detail-sort]'),
+        ) as $n => $outside) {
+            $theme = APP_PATH . "template/niuniucms_template{$n}/";
+            if (!is_file($theme . 'js/theme.js')) continue; // 商店主题不随公开仓库分发
+            preg_match('/\bfunction initDetailEpisodeFilter\(\)\s*(\{(?:[^{}]++|(?1))*+\})/', (string)file_get_contents($theme . 'js/theme.js'), $m);
+            $js = $m[1] ?? '';
+            $html = (string)file_get_contents($theme . 'html/video.html');
+            foreach ($outside as $var => $selector) {
+                $id = $selector[0] === '#' ? substr($selector, 1) : '';
+                $attr = $id !== '' ? 'id="' . $id . '"' : trim($selector, '[]');
+                propAssert(preg_match('/' . ($var === 'sortBtn' ? '<button[^>]*' : '') . '\s' . $attr . '(?![\w-])/', $html) === 1, "template{$n}: the detail page has no {$selector}");
+                if ($var === 'tab') {
+                    propAssert(preg_match('/\bdocument\.querySelectorAll\(\'' . preg_quote($selector, '/') . '\'\)\.forEach\(function \(tab\) \{\s*tab\.' . preg_quote($reset, '/') . '/', $js) === 1, "template{$n}: switching sources does not clear the episode filter first");
+                    continue;
+                }
+                $lookup = $id !== '' ? "document.getElementById('{$id}')" : "document.querySelector('{$selector}')";
+                propAssert(preg_match('/\bvar ' . $var . ' = panel\.querySelector\([^;]*\)\s*\|\| ' . preg_quote($lookup, '/') . ';/', $js) === 1, "template{$n}: the episode filter cannot find {$selector} outside its panel");
+                propAssert(str_contains($js, "if ({$var}) {$var}.{$reset}"), "template{$n}: clicking {$selector} does not clear the episode filter first");
+            }
+        }
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P97: pgsql 的主键查询、自增 ID 和标识符引号；断线的识别和恢复，作废的事务不能报提交成功；提交或回滚失败后丢掉坏连接；读连接遵守熔断，连接池只收自己借出的连接
+// =========================================================================
+runProperty('P97', 'PostgreSQL key lookup, inserted ids and identifier quotes, lost connections and aborted transactions, dead links dropped after a failed commit or rollback, reads behind an open breaker and links the pool did not lend', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    if (!class_exists('PDO') || !in_array('sqlite', PDO::getAvailableDrivers(), true)) return;
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $site = sys_get_temp_dir() . '/p97_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site, 0755);
+    try {
+        // 用 SQLite 冒充 pgsql：双引号标识符、RETURNING、ON CONFLICT 它本来就支持，另外补上几处 pgsql 特有的行为（都在真实的 PostgreSQL 17 上核对过）：
+        // 事务里有语句出错，整个事务就作废，后面的语句一律报 25P02，提交时不报错但什么都没存；
+        // 不带参数的 lastInsertId() 就是 SELECT LASTVAL()，本会话没用过序列时报 55000；语句撞上断线后，连接一直报「事务中」，没开过事务也一样
+        $got = $runChildPhp(<<<'PHP'
+foreach (array('PdoDriver', 'QueryBuilder', 'db') as $f) require_once "$root/core/db/$f.php";
+App::set('conf', array('log_path' => $site . '/log/'));
+class PgError extends PDOException
+{
+    public function __construct(string $state, string $text, int $driverCode = 7)
+    {
+        parent::__construct("SQLSTATE[$state]: $text");
+        $this->code = $state;
+        $this->errorInfo = array($state, $driverCode, $text);
+    }
+}
+class PgStatement extends PDOStatement
+{
+    private Pg $link;
+    protected function __construct(Pg $link) { $this->link = $link; }
+    public function execute(?array $params = null): bool { return $this->link->run(fn() => parent::execute($params)); }
+}
+class Pg extends PDO
+{
+    public static int $lastval = 0;             // 不带参数的 lastInsertId() 被调用了几次
+    public static int $lookups = 0;             // 查了几次主键
+    public static int $failLookups = 0;         // 接下来几次查主键出错
+    public static ?PgError $refuse = null;      // 下一次提交报这个错，连接本身是好的
+    private bool $aborted = false;
+    private ?PgError $dead = null;
+    private bool $stuck = false;                // 断开后是否报「事务中」
+    private bool $forgets = false;              // 像 MySQL 那样：没开过事务就不报「事务中」，提交或回滚失败一次后也不再报
+    public function __construct(string $file)
+    {
+        parent::__construct('sqlite:' . $file, null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC));
+        parent::exec('PRAGMA synchronous = OFF');
+        $this->setAttribute(PDO::ATTR_STATEMENT_CLASS, array(PgStatement::class, array($this)));
+    }
+    /** 服务器断开这条连接，并回滚它没提交的事务；客户端要到下次执行语句才发现 */
+    public function kill(PgError $error, bool $forgets = false): void
+    {
+        $this->stuck = parent::inTransaction();
+        if ($this->stuck) parent::rollBack();
+        list($this->dead, $this->forgets) = array($error, $forgets);
+    }
+    public function run(callable $work)
+    {
+        if ($this->dead) {
+            if (!$this->forgets) $this->stuck = true; // PQtransactionStatus() 从此返回 PQTRANS_UNKNOWN
+            throw $this->dead;
+        }
+        if ($this->aborted) throw new PgError('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
+        try {
+            return $work();
+        } catch (PDOException $e) {
+            $this->aborted = parent::inTransaction();
+            throw $e;
+        }
+    }
+    private function finish(callable $work): bool
+    {
+        if ($this->dead) {
+            if ($this->forgets) $this->stuck = false;
+            throw $this->dead;
+        }
+        $this->aborted = false;
+        return $work();
+    }
+    public function inTransaction(): bool { return $this->dead ? $this->stuck : parent::inTransaction(); }
+    public function beginTransaction(): bool
+    {
+        if ($this->stuck) throw new PDOException('There is already an active transaction');
+        return $this->run(fn() => parent::beginTransaction());
+    }
+    public function commit(): bool
+    {
+        if ($error = self::$refuse) {
+            self::$refuse = null;
+            throw $error;
+        }
+        $aborted = $this->aborted;
+        return $this->finish(fn() => $aborted ? parent::rollBack() : parent::commit());
+    }
+    public function rollBack(): bool { return $this->finish(fn() => parent::rollBack()); }
+    public function lastInsertId(?string $name = null): string|false
+    {
+        self::$lastval++;
+        return $this->run(static function () { throw new PgError('55000', 'lastval is not yet defined in this session'); });
+    }
+    public function exec(string $statement): int|false
+    {
+        if (str_starts_with($statement, 'ROLLBACK TO ')) $this->aborted = false; // 作废的事务只能这样救回来
+        return $this->run(fn() => parent::exec($statement));
+    }
+    public function query(string $query, ?int $fetchMode = null, mixed ...$args): PDOStatement|false { return $this->run(fn() => parent::query($query)); }
+    public function prepare(string $query, array $options = array()): PDOStatement|false
+    {
+        if (str_contains($query, 'pg_index')) {
+            self::$lookups++;
+            if (self::$failLookups-- > 0) return $this->run(static function () { throw new PgError('57014', 'canceling statement due to statement timeout'); });
+            // pg_keys 表冒充系统表；语句里没限定当前 schema 时，别的 schema 里的同名表也会查出来
+            $query = 'SELECT attname, auto FROM pg_keys WHERE relname = ?' . (str_contains($query, 'AND pg_table_is_visible(c.oid)') ? ' AND visible = 1' : '');
+        }
+        return $this->run(fn() => parent::prepare($query, $options));
+    }
+}
+class PgDb extends PdoDriver
+{
+    public int $connects = 0;
+    public bool $offline = false;
+    public array $nextDies = array();           // 接下来的新连接刚连上就断开，每条用掉一个报错
+    private string $file;
+    public function __construct(string $file)
+    {
+        $this->file = $file;
+        parent::__construct(array('type' => 'pgsql', 'master' => array('tablepre' => 'nn_')));
+    }
+    public function connect(): ?PDO
+    {
+        if ($this->wlink || $this->offline) return $this->wlink;
+        $this->connects++;
+        $this->wlink = new Pg($this->file);
+        if ($this->nextDies) $this->wlink->kill(array_shift($this->nextDies));
+        return $this->wlink;
+    }
+    public function rollbackPending(): bool { return $this->txRollbackPending; }
+    public function lost(PDOException $e): bool { return $this->isDisconnectException($e); }
+    public function sticky(): bool { return $this->stickyUntil > 0; }
+    public function forgetWrites(): void { $this->stickyUntil = 0; }
+}
+list($one, $two) = array($site . '/one.db', $site . '/two.db');
+$raw = new PDO('sqlite:' . $one, null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+$raw->exec('CREATE TABLE pg_keys (relname TEXT, attname TEXT, auto INTEGER, visible INTEGER); CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT); CREATE TABLE nn_link (vid INTEGER, cid INTEGER, PRIMARY KEY (vid, cid));
+CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, name TEXT, "rank" INTEGER NOT NULL DEFAULT 0, note TEXT); CREATE TABLE "nn_Mixed" ("Id" INTEGER PRIMARY KEY, "Name" TEXT)');
+$raw->exec("INSERT INTO pg_keys VALUES ('nn_vod', 'vid', 1, 1), ('nn_kv', 'k', 0, 1), ('nn_kv', 'zz', 0, 0), ('nn_link', 'vid', 0, 1), ('nn_link', 'cid', 0, 1), ('nn_Mixed', 'Id', 1, 1)");
+(new PDO('sqlite:' . $two))->exec("CREATE TABLE pg_keys (relname TEXT, attname TEXT, auto INTEGER, visible INTEGER); INSERT INTO pg_keys VALUES ('nn_kv', 'id', 0, 1)");
+$saved = static fn(string $sql): array => $raw->query($sql)->fetchAll(PDO::FETCH_COLUMN);
+$out = array();
+
+// 一、查主键
+$db = new PgDb($one);
+$out['keys']['not connected yet'] = array($db->connects, $db->primaryKeys('kv'), $db->connects);
+$db = new PgDb($one);
+$db->offline = true;
+$first = $db->primaryKeys('kv');
+$db->offline = false;
+$out['keys']['connection down, then back'] = array($first, $db->primaryKeys('kv'));
+$db = new PgDb($one);
+Pg::$failLookups = 1;
+$out['keys']['lookup failed, then fine'] = array($db->primaryKeys('kv'), $db->primaryKeys('kv'));
+Pg::$lookups = 0;
+$out['keys']['later lookups'] = array($db->primaryKeys('kv'), $db->primaryKeys('nn_kv'), $db->primaryKeys('nokey'), $db->primaryKeys('nokey'), $db->autoIdColumn('nn_kv'), Pg::$lookups);
+$out['keys']['same table name in another database'] = (new PgDb($two))->primaryKeys('kv');
+
+// 二、写入：刚建好、还没连接的驱动第一句就是 replace()；然后在一个事务里写各种表
+App::set('db', $db = new PgDb($one));
+foreach (array('1', '2') as $v) $out['first replace'][] = db_table('kv')->replace(array('k' => 'first', 'v' => $v));
+$out['first replace'][] = $saved("SELECT v FROM nn_kv WHERE k = 'first'");
+App::set('db', $db = new PgDb($one));
+$db->beginTransaction();
+$out['ids'] = array(
+    'insert, text key' => db_table('kv')->insert(array('k' => 'a', 'v' => '1')),
+    'replace, text key exists' => db_table('kv')->replace(array('k' => 'a', 'v' => '2')),
+    'insert, auto key' => db_table('vod')->insert(array('name' => 'one')),
+    'replace, auto key exists' => db_table('vod')->replace(array('vid' => 1, 'name' => 'one again')),
+    'replace, new auto key given' => db_table('vod')->replace(array('vid' => 40, 'name' => 'forty')),
+    'replace, key columns only' => db_table('link')->replace(array('vid' => 1, 'cid' => 2)),
+    'replace, the same key columns' => db_table('link')->replace(array('vid' => 1, 'cid' => 2)),
+    'exec, text key' => $db->exec("INSERT INTO nn_kv (k, v) VALUES ('raw', '1')"),
+    'exec, auto key' => $db->exec("INSERT INTO nn_vod (name) VALUES ('raw')"),
+    'exec, upper case and semicolon' => $db->exec(" insert into NN_VOD (name) values ('upper');\n"),
+    'exec, quoted table' => $db->exec("INSERT INTO \"nn_Mixed\" (\"Name\") VALUES ('quoted') -- note"),
+    'exec, text that looks like SQL' => $db->exec("INSERT INTO nn_vod (name) VALUES ('a; RETURNING \"b\" ? it''s :c')"),
+    'exec, duplicate ignored' => $db->exec("INSERT INTO nn_vod (vid, name) VALUES (1, 'dup') ON CONFLICT DO NOTHING"),
+    'exec, own RETURNING' => $db->exec("INSERT INTO nn_vod (name) VALUES ('own') RETURNING name"),
+    'exec, question mark outside text' => $db->exec("INSERT INTO nn_vod (name) SELECT 'marked' /* ? */"),
+    'exec, two statements' => $db->exec("INSERT INTO nn_vod (name) VALUES ('first'); INSERT INTO nn_vod (name) VALUES ('second')"),
+    'exec, trailing backslash' => $db->exec("INSERT INTO nn_vod (name) VALUES ('C:\\')"),
+    'exec, update' => $db->exec("UPDATE nn_vod SET note = 'x' WHERE vid IN (1, 40)"),
+);
+$out['commit'] = array($db->commit(), $db->errstr, Pg::$lastval);
+$out['rows'] = array($saved("SELECT k || '=' || v FROM nn_kv ORDER BY k"), $saved('SELECT name FROM nn_vod ORDER BY vid'), $saved('SELECT count(*) FROM nn_link'), $saved('SELECT "Name" FROM "nn_Mixed"'));
+
+// 三、标识符引号跟随传入的连接，不看当前站点用的是什么库
+$mysql = new PdoDriver(array('type' => 'pdo_mysql', 'master' => array('tablepre' => 'nn_')));
+App::set('db', $mysql);
+$cond = array('rank' => 0, 'name' => array('LIKE' => 'raw'), 'vid' => array(40, 41), 'note' => null);
+$order = array('rank' => -1, 'vid' => 1);
+$db->sqls = array();
+$out['read'] = array($db->find('vod', $cond, $order, 1, 10, '', array('vid')), $db->find_one('vod', $cond, $order, array('name')), $db->count('nn_vod', $cond));
+$out['read sql'] = $db->sqls;
+$parts = static fn($d): array => array(db_cond_to_sqladd(array('rank' => array('>' => 2), 'cid' => array(1, 2), 'pid' => 3, 'note' => null), $d), db_orderby_to_sqladd(array('rank' => -1, 'vid' => 1), $d),
+    db_array_to_update_sqladd(array('rank+' => 1, 'cid' => 2), $d), db_array_to_insert_sqladd(array('rank' => 1), $d), _db_escape_ident('a"b`c', $d));
+$out['parts'] = array('pgsql' => $parts($db), 'mysql' => $parts($mysql), 'current site' => $parts(null));
+unset($_SERVER['db']);
+$out['parts']['no connection'] = $parts(null);
+
+// 四、提交或回滚时连接已断：坏连接要丢掉，下一个事务用新连接；连接是好的就继续用
+$pgsql = static fn(): PgError => new PgError('HY000', 'General error: 7 server closed the connection unexpectedly');
+$errors = array('still reported in a transaction' => array($pgsql(), false), 'no longer reported in a transaction' => array(new PgError('HY000', 'General error: 2006 MySQL server has gone away'), true));
+foreach ($errors as $case => $error) {
+    foreach (array('commit', 'rollBack') as $method) {
+        foreach (array('plain', 'inner rollback pending') as $depth) {
+            App::set('db', $db = new PgDb($one));
+            $db->beginTransaction();
+            db_table('kv')->insert(array('k' => 'lost', 'v' => '1'));
+            if ($depth !== 'plain') {
+                $db->beginTransaction();
+                $db->rollBack();
+            }
+            $pending = $db->rollbackPending();
+            $db->wlink->kill(...$error);
+            $state = array($db->$method(), $db->wlink === null, $db->inTransaction(), $db->rollbackPending());
+            $next = $db->beginTransaction() && db_table('kv')->replace(array('k' => 'next', 'v' => '1')) === 0 && $db->commit();
+            $out['dead'][] = array("$method, $depth, $case", $pending, $state, $next, $db->connects);
+        }
+    }
+}
+App::set('db', $db = new PgDb($one));
+$db->beginTransaction();
+db_table('kv')->insert(array('k' => 'lost', 'v' => '1'));
+$link = $db->wlink;
+Pg::$refuse = new PgError('23503', 'insert or update violates foreign key constraint');
+$out['refused'] = array($db->commit(), $db->wlink === $link, $db->inTransaction(), $db->connects);
+App::set('db', $db = new PgDb($one));
+$runs = 0;
+$res = QueryBuilder::transaction(static function () use ($db, $pgsql, &$runs) {
+    $runs++;
+    db_table('kv')->insert(array('k' => "run $runs", 'v' => '1'));
+    if ($runs === 1) $db->wlink->kill($pgsql());
+    db_table('kv')->insert(array('k' => 'retried', 'v' => (string)$runs));
+    return 'done';
+}, 1);
+$out['retry'] = array($res, $runs, $db->connects, $db->inTransaction(), $saved("SELECT k || '=' || v FROM nn_kv WHERE k LIKE 'r%n%' OR k LIKE 'retr%' OR k = 'lost' ORDER BY k"));
+
+// 五、哪些报错算断线：语法、约束这类报错会带出 SQL 或数据原文，里面有断线的字样也不算；语句超时、锁超时不算。
+// 空闲太久被服务器断开的，中间隔着代理时报错里可能没有 libpq 补的 server closed ... 那句，只凭错误码也要认出来
+$db = new PgDb($one);
+$out['misjudged'] = array();
+foreach (array(
+    array(true, '08000', 'connection exception'), array(true, '08003', 'connection does not exist'), array(true, '08006', 'connection failure'), array(true, '08S01', 'Communication link failure'),
+    array(true, '57P01', 'FATAL:  terminating connection due to administrator command'), array(true, '57P02', 'FATAL:  terminating connection because of crash of another server process'), array(true, '57P03', 'FATAL:  the database system is shutting down'),
+    array(true, '57P05', "FATAL:  terminating connection due to idle-session timeout\nserver closed the connection unexpectedly"), array(true, '25P03', "FATAL:  terminating connection due to idle-in-transaction timeout\nserver closed the connection unexpectedly"),
+    array(true, '57P05', 'FATAL:  terminating connection due to idle-session timeout'), array(true, '25P03', 'FATAL:  terminating connection due to idle-in-transaction timeout'),
+    array(true, '25P04', "FATAL:  terminating connection due to transaction timeout\nserver closed the connection unexpectedly"),
+    array(true, 'HY000', 'General error: 7 server closed the connection unexpectedly'), array(true, 'HY000', 'General error: 7 no connection to the server'), array(true, 'HY000', 'General error: 7 FATAL:  terminating connection due to administrator command'),
+    array(true, 'HY000', 'General error: 7 could not receive data from server: Connection timed out'), array(true, 'HY000', 'General error: 7 could not send data to server: No route to host'),
+    array(true, 'HY000', 'General error: 7 SSL SYSCALL error: EOF detected'), array(true, 'HY000', 'General error: 7 Broken pipe'), array(true, 'HY000', 'General error: 7 connection to server was lost'), array(true, 'HY000', 'General error: 2006 MySQL server has gone away', 2006),
+    array(false, '42601', "ERROR:  syntax error at or near \"pipe\"\nLINE 1: SELECT Broken pipe"), array(false, '22P02', 'ERROR:  invalid input syntax for type integer: "SSL SYSCALL error"'),
+    array(false, '23505', "ERROR:  duplicate key value violates unique constraint \"nn_kv_pkey\"\nDETAIL:  Key (k)=(no connection to the server) already exists."),
+    array(false, '23502', "ERROR:  null value in column \"v\" violates not-null constraint\nDETAIL:  Failing row contains (1, server closed the connection unexpectedly, null)."),
+    array(false, '57014', 'ERROR:  canceling statement due to statement timeout'), array(false, '55P03', 'ERROR:  canceling statement due to lock timeout'), array(false, '40P01', 'ERROR:  deadlock detected'),
+    array(false, '25P02', 'ERROR:  current transaction is aborted, commands ignored until end of transaction block'),
+    array(false, 'HY000', "General error: 1366 Incorrect integer value: 'Broken pipe' for column 'n' at row 1", 1366), array(false, 'HY000', 'General error: 1205 Lock wait timeout exceeded; try restarting transaction', 1205),
+) as $error) {
+    $want = array_shift($error);
+    if ($db->lost(new PgError(...$error)) !== $want) $out['misjudged'][] = $error;
+}
+
+// 六、语句撞上断线。没开事务：坏连接一律丢掉，只读语句换新连接重试一次，写语句可能已经执行过，不重发；
+// 原始 PDO 开的事务：丢掉坏连接，不重试；受管事务：坏连接留到 commit() 再丢，否则后面的语句会换上新连接、脱离事务单独提交。
+// 查主键也是只读语句，没开事务时一样重试，跟在后面的写语句只在新连接上发一次；但在原始 PDO 开的事务里它不丢坏连接，留给后面的写语句丢
+$statements = array(
+    'read, sql_find_one()' => static fn(PgDb $db) => $db->sql_find_one("SELECT v FROM nn_kv WHERE k = 'a'") ?: false,
+    'read, sql_find()' => static fn(PgDb $db) => $db->sql_find("SELECT v FROM nn_kv WHERE k = 'a'") ?: false,
+    'read, prepare_execute()' => static fn(PgDb $db) => ($stmt = $db->prepare_execute('SELECT v FROM nn_kv WHERE k = ?', array('a'))) ? ($stmt->fetchAll() ?: false) : false,
+    'read, exec()' => static fn(PgDb $db) => $db->exec("SELECT v FROM nn_kv WHERE k = 'a'"),
+    'read, primaryKeys()' => static fn(PgDb $db) => $db->primaryKeys('kv') ?: false,
+    'write, prepare_execute()' => static fn(PgDb $db) => $db->prepare_execute('INSERT INTO nn_vod (name) VALUES (?)', array('sent')),
+    'write, exec() looking up the key first' => static fn(PgDb $db) => $db->exec("INSERT INTO nn_vod (name) VALUES ('sent')"),
+    'write, exec() with RETURNING' => static fn(PgDb $db) => $db->exec("INSERT INTO nn_vod (name) VALUES ('sent')"),
+    'write, replace() looking up the key first' => static fn(PgDb $db) => db_table('vod')->replace(array('vid' => 90, 'name' => 'sent')),
+);
+$sent = static fn(): int => (int)$saved("SELECT count(*) FROM nn_vod WHERE name = 'sent'")[0];
+foreach ($statements as $name => $run) {
+    foreach (array('no transaction', 'no transaction, new connection lost too', 'raw transaction', 'managed transaction') as $case) {
+        // vid 90 事先就在：replace() 要是拿不到主键、按普通 INSERT 执行，会撞主键失败
+        $raw->exec("DELETE FROM nn_vod WHERE name = 'sent'; INSERT OR REPLACE INTO nn_vod (vid, name) VALUES (90, 'old')");
+        App::set('db', $db = new PgDb($one));
+        str_contains($name, 'RETURNING') ? $db->autoIdColumn('nn_vod') : $db->connect();
+        if ($case === 'raw transaction') $db->wlink->beginTransaction();
+        if ($case === 'managed transaction') $db->beginTransaction();
+        $db->wlink->kill($pgsql());
+        if (str_contains($case, 'lost too')) $db->nextDies = array($pgsql());
+        $hit = array($run($db) !== false, $db->wlink === null, $db->connects, $sent());
+        if ($case === 'managed transaction') array_push($hit, $run($db) !== false, $db->connects, $db->commit(), $db->wlink === null);
+        $out['lost'][] = array($name, $case, $hit, array($run($db) !== false, $db->connects, $db->inTransaction(), $sent()));
+    }
+}
+foreach (array('beginTransaction()' => static fn(PgDb $db) => $db->beginTransaction(), 'primaryKeys()' => static fn(PgDb $db) => $db->primaryKeys('kv') !== array()) as $name => $run) {
+    $db = new PgDb($one);
+    $db->connect()->kill($pgsql());
+    $db->nextDies = array($pgsql());
+    $out['two lost'][$name] = array($run($db), $db->wlink === null, $db->beginTransaction(), $db->sql_find_one("SELECT v FROM nn_kv WHERE k = 'a'"), $db->connects, $db->commit());
+}
+$raw->exec("DELETE FROM nn_vod WHERE name = 'sent'");
+$db = new PgDb($one);
+$db->connect()->kill($pgsql());
+$db->nextDies = array($pgsql(), $pgsql());
+$out['three lost'] = array($statements['write, exec() looking up the key first']($db), $db->wlink === null, $db->connects, $sent());
+
+// 七、事务里有语句出错、调用方没理会：commit() 要返回 false，不算写过库；连接没坏，下一个事务接着用
+$failures = array(
+    'sql_find_one()' => static fn(PgDb $db) => $db->sql_find_one('SELECT nope FROM nn_kv'),
+    'sql_find()' => static fn(PgDb $db) => $db->sql_find('SELECT nope FROM nn_kv'),
+    'exec()' => static fn(PgDb $db) => $db->exec("INSERT INTO nn_kv (k, v) VALUES ('a', 'again')"),
+    'prepare_execute()' => static fn(PgDb $db) => $db->prepare_execute('INSERT INTO nn_kv (k, v) VALUES (?, ?)', array('a', 'again')),
+    'key lookup' => static function (PgDb $db): bool {
+        Pg::$failLookups = 1;
+        return $db->primaryKeys('link') !== array();
+    },
+);
+foreach ($failures as $name => $fail) {
+    $db = new PgDb($one);
+    $db->rwStickySeconds = 60;
+    $db->beginTransaction();
+    $db->exec("INSERT INTO nn_kv (k, v) VALUES ('half', '1')");
+    $link = $db->wlink;
+    $failed = $fail($db);
+    $db->forgetWrites(); // 上面的 INSERT 自己也会记一次写入，这里只看 commit()
+    $state = array($failed, $db->commit(), $db->sticky(), $db->inTransaction(), $saved("SELECT k FROM nn_kv WHERE k = 'half'"));
+    $next = array($db->beginTransaction(), $db->exec("INSERT INTO nn_kv (k, v) VALUES ('whole', '1')"), $db->commit(), $db->sticky(), $db->wlink === $link, $saved("SELECT k FROM nn_kv WHERE k = 'whole'"));
+    $raw->exec("DELETE FROM nn_kv WHERE k = 'whole'");
+    $out['aborted'][$name] = array($state, $next);
+}
+$out['logged'] = str_contains(implode('', array_map('file_get_contents', glob($site . '/log/*/db_error.php') ?: array())), 'txAborted');
+$db = new PgDb($one);
+$db->beginTransaction();
+$db->exec('SAVEPOINT sp');
+$out['savepoint'] = array($failures['exec()']($db), $db->exec('ROLLBACK TO SAVEPOINT sp') !== false, $db->exec("INSERT INTO nn_kv (k, v) VALUES ('after savepoint', '1')"), $db->commit(), $saved("SELECT k FROM nn_kv WHERE k = 'after savepoint'"));
+echo json_encode($out);
+PHP, $site);
+        $is($got['keys'], array(
+            'not connected yet' => array(0, array('k'), 1),
+            'connection down, then back' => array(array(), array('k')),
+            'lookup failed, then fine' => array(array(), array('k')),
+            'later lookups' => array(array('k'), array('k'), array(), array(), '', 1),
+            'same table name in another database' => array('id'),
+        ), 'PostgreSQL primary keys');
+        $is($got['first replace'], array(0, 0, array('2')), 'replace() twice as the first statements of a connection');
+        $auto = PHP_VERSION_ID < 80400 ? 0 : 48; // 8.4 以前遇到 \' 不改写语句，取不到自增 ID，见 PdoDriver::insertReturningSql()
+        $is($got['ids'], array(
+            'insert, text key' => 0, 'replace, text key exists' => 0, 'insert, auto key' => 1, 'replace, auto key exists' => 1, 'replace, new auto key given' => 40,
+            'replace, key columns only' => 0, 'replace, the same key columns' => 0, 'exec, text key' => 0, 'exec, auto key' => 41, 'exec, upper case and semicolon' => 42, 'exec, quoted table' => 1,
+            'exec, text that looks like SQL' => 43, 'exec, duplicate ignored' => 0, 'exec, own RETURNING' => 0, 'exec, question mark outside text' => 0, 'exec, two statements' => 0, 'exec, trailing backslash' => $auto, 'exec, update' => 2,
+        ), 'ids returned inside one PostgreSQL transaction');
+        $is($got['commit'], array(true, '', 0), 'that transaction: committed, driver error, SELECT LASTVAL() calls');
+        $is($got['rows'], array(array('a=2', 'first=2', 'raw=1'), array('one again', 'forty', 'raw', 'upper', 'a; RETURNING "b" ? it\'s :c', 'own', 'marked', 'first', 'second', 'C:\\'), array(1), array('quoted')), 'rows it saved');
+
+        $where = ' WHERE "rank"=0 AND "name" LIKE \'%raw%\' AND "vid" IN (40,41) AND "note" IS NULL';
+        $is($got['read'], array(array(array('vid' => 41)), array('name' => 'raw'), 1), 'find(), find_one() and count() on PostgreSQL');
+        $is(array_map(static fn(string $sql): string => (string)preg_replace('/ +/', ' ', $sql), $got['read sql']), array(
+            'SELECT "vid" FROM "nn_vod"' . $where . ' ORDER BY "rank" DESC ,"vid" ASC LIMIT 10 OFFSET 0',
+            'SELECT "name" FROM "nn_vod"' . $where . ' ORDER BY "rank" DESC ,"vid" ASC LIMIT 1',
+            'SELECT COUNT(*) AS n FROM "nn_vod"' . $where,
+        ), 'the SQL they sent');
+        $mysql = array(' WHERE `rank` > 2 AND `cid` IN (1,2) AND `pid`=3 AND `note` IS NULL', ' ORDER BY `rank`  DESC ,`vid`  ASC ', '`rank`=`rank`+1,`cid`=2', '(`rank`) VALUES (1)', '`a"b``c`');
+        $pgsql = array_map(static fn(string $sql): string => str_replace('`', '"', $sql), array_slice($mysql, 0, 4));
+        $pgsql[] = '"a""b`c"';
+        $is($got['parts'], array('pgsql' => $pgsql, 'mysql' => $mysql, 'current site' => $mysql, 'no connection' => $mysql), 'conditions, sorting, assignments, insert lists and names');
+
+        $is(count($got['dead']), 8, 'dead connections checked');
+        foreach ($got['dead'] as list($case, $pending, $state, $next, $connects)) {
+            $is($pending, str_contains($case, 'pending'), "{$case}: rollback pending before the connection died");
+            $is($state, array(false, true, false, false), "{$case}: result, link dropped, still in a transaction, rollback still pending");
+            $is(array($next, $connects), array(true, 2), "{$case}: next transaction saved, connections opened");
+        }
+        $is($got['refused'], array(false, true, false, 1), 'commit refused on a working connection: result, link kept, still in a transaction, connections opened');
+        $is($got['retry'], array('done', 2, 2, false, array('retried=2', 'run 2=1')), 'transaction() after a disconnect: result, runs, connections opened, still in a transaction, rows saved');
+
+        $is($got['misjudged'], array(), 'errors wrongly taken for a lost connection, or the reverse');
+        $is(count($got['lost']), 36, 'statements run on a lost connection');
+        $lookups = array( // 先查主键的语句，和下面同类语句不一样的结果
+            'read, primaryKeys()' => array(
+                'raw transaction' => array(array(false, false, 1, 0), array(false, 1, true, 0)),
+            ),
+            'write, exec() looking up the key first' => array(
+                'no transaction' => array(array(true, false, 2, 1), array(true, 2, false, 2)),
+                'no transaction, new connection lost too' => array(array(true, false, 3, 1), array(true, 3, false, 2)),
+            ),
+            'write, replace() looking up the key first' => array(
+                'no transaction' => array(array(true, false, 2, 1), array(true, 2, false, 1)),
+                'no transaction, new connection lost too' => array(array(false, false, 3, 0), array(true, 3, false, 1)),
+            ),
+        );
+        foreach ($got['lost'] as list($name, $case, $hit, $next)) {
+            $write = str_starts_with($name, 'write');
+            $want = ($lookups[$name] ?? array()) + array(
+                'no transaction' => $write ? array(array(false, true, 1, 0), array(true, 2, false, 1)) : array(array(true, false, 2, 0), array(true, 2, false, 0)),
+                'no transaction, new connection lost too' => $write ? array(array(false, true, 1, 0), array(false, 2, false, 0)) : array(array(false, true, 2, 0), array(true, 3, false, 0)),
+                'raw transaction' => array(array(false, true, 1, 0), array(true, 2, false, (int)$write)),
+                'managed transaction' => array(array(false, false, 1, 0, false, 1, false, true), array(true, 2, false, (int)$write)),
+            );
+            $is($hit, $want[$case][0], "{$name}, {$case}: succeeded, link dropped, connections opened, rows written" . ($case === 'managed transaction' ? '; the next statement in it, connections opened, commit, link dropped' : ''));
+            $is($next, $want[$case][1], "{$name}, {$case}, the statement after that: succeeded, connections opened, still in a transaction, rows written");
+        }
+        $is($got['two lost'], array_fill_keys(array('beginTransaction()', 'primaryKeys()'), array(false, true, true, array('v' => '2'), 3, true)), 'losing two connections in a row: result, link dropped, next beginTransaction(), a read in it, connections opened, commit');
+        $is($got['three lost'], array(false, true, 3, 0), 'exec() losing two connections while looking up the key and a third while inserting: result, link dropped, connections opened, rows written');
+        $is(array_keys($got['aborted']), array('sql_find_one()', 'sql_find()', 'exec()', 'prepare_execute()', 'key lookup'), 'aborted transactions checked');
+        foreach ($got['aborted'] as $name => list($state, $next)) {
+            $is($state, array(false, false, false, false, array()), "{$name} failed inside a transaction: its result, commit, counted as a write, still in a transaction, rows saved");
+            $is($next, array(true, 0, true, true, true, array('whole')), "{$name} failed inside a transaction, the next transaction: begin, insert, commit, counted as a write, same link, rows saved");
+        }
+        $is($got['logged'], true, 'db_error says why the commit was refused');
+        $is($got['savepoint'], array(false, true, 0, true, array('after savepoint')), 'transaction rescued by a savepoint: failed insert, rollback to it, next insert, commit, rows saved');
+
+        // 八、读写分离：节点熔断期间不再向它建连接；连接池不收不是自己借出的连接
+        $got = $runChildPhp(<<<'PHP'
+foreach (array('PdoDriver', 'ConnectionPool', 'ProxyDriver') as $f) require_once "$root/core/db/$f.php";
+App::set('conf', array('log_path' => $site . '/log/', 'cache_path' => $site . '/cache/'));
+class Proxy extends ProxyDriver { public function read(): ?PDO { return $this->getReadLink(); } }
+foreach (array('master', 'replica') as $side) (new PDO("sqlite:$site/$side.db"))->exec("CREATE TABLE mark (side TEXT); INSERT INTO mark VALUES ('$side')");
+$conf = array('type' => 'sqlite', 'rw_split' => true, 'master' => array('name' => "$site/master.db"), 'slaves' => array(array('name' => "$site/replica.db")));
+$side = static fn(?PDO $link) => $link ? $link->query('SELECT side FROM mark')->fetchColumn() : null;
+$out = array();
+// 只有主库的连接池，还给它一条自己没借出过、连着从库的连接
+$pool = new ConnectionPool(array('slaves' => array()) + $conf);
+$foreign = new PDO("sqlite:$site/replica.db");
+$pool->put($foreign);
+$link = $pool->getRead();
+$out['foreign link'] = array($link === $foreign, $side($link));
+$pool->put($link);
+$out['own read link'] = $pool->getRead() === $link;
+$write = $pool->getWrite();
+$pool->put($write);
+$out['own write link'] = array($pool->getRead() === $write, $pool->getWrite() === $write);
+
+$proxy = new Proxy($conf);
+$link = $proxy->read();
+$out['all nodes fine'] = array($side($link), $proxy->read() === $link);
+$proxy->close();
+$out['next request'] = (new Proxy($conf))->read() === $link;
+$pool = new ConnectionPool($conf);
+$break = static function (string $node) use ($pool, $site): void { for ($i = 0; $i < 5; $i++) $pool->reportError(md5("||$site/$node.db") . 'R'); };
+$break('replica');
+$out['replica down'] = $side((new Proxy($conf))->read());
+$break('master');
+$proxy = new Proxy($conf);
+$out['all read nodes down'] = array($side($proxy->read()), $proxy->sql_find_one('SELECT side FROM mark'));
+$proxy = new Proxy($conf);
+$link = $proxy->connect();
+$out['all read nodes down, master already connected'] = array($proxy->read() === $link, $proxy->sql_find_one('SELECT side FROM mark'));
+echo json_encode($out);
+PHP, $site);
+        $is($got, array(
+            'foreign link' => array(false, 'master'),
+            'own read link' => true,
+            'own write link' => array(false, true),
+            'all nodes fine' => array('replica', true),
+            'next request' => true,
+            'replica down' => 'master',
+            'all read nodes down' => array(null, false),
+            'all read nodes down, master already connected' => array(true, array('side' => 'master')),
+        ), 'connection pool and read routing');
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P98: 共享缓存只写前台地址；命令行引导不清空整档设置，缩略图批量能走完片库；五个列表路由的整页缓存键有界；主题模板的钩子白名单；{php} 块进不了编辑和下载；
+//      {block:} 属性按字面量传递；三份服务器配置样例；海报页全选、播放器弹窗、栏目和 SEO 表单；栏目分页缓存带内容版本；清空数据连带附属表
+// =========================================================================
+runProperty('P98', 'Front URLs in shared caches, CLI boot keeps settings, thumbnail batches advance, bounded list page keys, theme hook allowlist, {php} and {block:} handling, server samples, admin forms, versioned id pages and full data clearing', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $root = rtrim(APP_PATH, '/\\');
+    $site = sys_get_temp_dir() . '/p98_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    foreach (array('data', 'plugins/demo/hook', 'runtime/cache', 'runtime/log', 'runtime/tmp', 'upload/thumb', 'theme/demo/html', 'template/demo/html') as $dir) mkdir("$site/$dir", 0755, true);
+    try {
+        // 1. 这些行会进共享缓存：由后台页面触发填充时（url_access=TRUE）也只能是前台地址，不能带出改名后的后台入口
+        $got = $runChildPhp(<<<'PHP'
+foreach (array('core/func/url.php', 'core/func/param.php') as $f) require_once $root . '/' . $f;
+define('IN_ADMIN', true);
+define('IN_CMD', true);
+function cache_get($k) { return array(); }
+function kv_get($k) { return null; }
+list($url_access, $gid, $grouplist) = array(TRUE, 1, array(1 => array('gid' => 1, 'name' => 'g')));
+App::set('conf', array('admin_entry' => 'door-7f3a.php', 'url_rewrite_on' => 1, 'path' => './', 'route' => array('vod' => 'vods', 'art' => 'arts', 'tag' => 'tags')) + (array)include $root . '/core/config/config.default.php');
+$catelist = array(1 => array('cid' => 1, 'name' => 'c', 'url' => 'lists-1.html'));
+$vod = $art = array('vid' => 5, 'aid' => 6, 'cid' => 1, 'create_date' => 1, 'pic' => '', 'tag' => '{"3":"t"}');
+\App\Service\Content\VideoService::format($vod, true);
+\App\Service\Content\ArtService::format($art);
+$user = array('uid' => 7, 'gid' => 1, 'create_ip' => 0, 'login_ip' => 0);
+\App\Service\Account\UserService::format($user);
+$tags = new ReflectionMethod(\App\Service\Content\VideoService::class, 'buildTagUrls');
+PHP_VERSION_ID < 80100 and $tags->setAccessible(true);
+echo json_encode(array(url('tags-3', '', TRUE), $vod['url'], $vod['tag_url'][0]['url'], $tags->invoke(null, '{"3":"t"}')[0]['url'], $art['url'], $art['tag_url'][0]['url'], $user['url']));
+PHP, $site);
+        $is($got, array('/door-7f3a.php?0=tags&1=3', 'vods-5.html', 'tags-3.html', 'tags-3.html', 'arts-6.html', 'tags-3.html', 'member.html'), 'URLs formatted inside the admin area (the first one is a real admin link)');
+
+        // 3. 五个列表路由：整页缓存键只由校验过的参数组成；页码超过上限直接 404，不碰缓存
+        function_exists('PropPages\message') || eval('namespace PropPages;
+            function message($code, $message, $extra = array()) { throw new \PropSignal("message", $code, is_array($message) ? json_encode($message) : (string)$message); }
+            function _include($path) { throw new \PropSignal("include", 0, basename($path)); }
+            function http_response_code($code) { $GLOBALS["prop_page"][1] = $code; return true; }
+            function page_cache_start($key) { $GLOBALS["prop_page"][0] = $key; return true; }
+            class TypeBuild { public static function build(...$args) { $GLOBALS["prop_page"][2] = "built"; return array("redirect" => "/last", "cid" => 1, "totalpage" => 3); } }');
+        $noise = array('keyword=' . $r->str(1, 9, 'abcxyz0189'), 'p=' . $r->range(1, 99), '63=' . $r->str(1, 5, 'abc'), '5=' . $r->str(1, 5, 'abc'), 'utm_source=' . $r->str(1, 9, 'abcxyz0189'), 'a[]=1', 'hit=hits', 'page=3');
+        foreach (array(0, 1, 2, 3) as $rewrite) {
+            propSandbox(null, array('url_rewrite_on' => $rewrite, 'path' => '/', 'listsize' => 5, 'api_on' => 1, 'route' => array('type' => 'types', 'cate' => 'cates', 'list' => 'lists', 'tag' => 'tags')), array(), static function () use ($r, $is, $json, $rewrite, $noise): void {
+                // 返回 [整页缓存键（没查缓存为 null）, HTTP 状态码, 走到哪一步]；$_REQUEST 的来法与 core.php 相同
+                $open = static function (string $file, string $path, string $query = '', bool $api = false) use ($rewrite): array {
+                    $uri = '/' . ($path === '' ? '' : array('?' . $path . '.html', $path . '.html', strtr($path, '-', '/') . '.html', strtr($path, '-', '/'))[$rewrite]);
+                    $query === '' || $uri .= (str_contains($uri, '?') ? '&' : '?') . $query;
+                    $_SERVER['REQUEST_URI'] = $uri;
+                    parse_str((string)parse_url($uri, PHP_URL_QUERY), $_GET);
+                    $conf = App::get('conf');
+                    $_REQUEST = xn_request_merge(xn_url_parse($uri, $conf), $_GET);
+                    $GLOBALS['prop_page'] = array(null, 200, 'cached');
+                    $code = 'namespace PropPages;' . strtr((string)file_get_contents(APP_PATH . "route/{$file}.php"), array('<?php' => '', '\App\Service\Front\TypeService::build(' => 'TypeBuild::build('));
+                    try {
+                        (static function (string $__code, array $__vars): void { extract($__vars); eval($__code); })($code, array('conf' => $conf, 'json' => $api, 'uid' => 0, 'gid' => 0, 'route' => param(0, 'index'), 'catelist' => array(), 'areaarray' => array(), 'yeararray' => array(), 'langarray' => array()));
+                    } catch (PropSignal $e) {
+                        $GLOBALS['prop_page'][2] .= '>' . $e->kind . ':' . $e->getMessage();
+                    }
+                    return $GLOBALS['prop_page'];
+                };
+                $sorts = static fn(string $route): array => array("$route-1", "$route-2", "$route-1-2", "$route-1-5", "$route-1-1-hits", "$route-1-1-hits_day", "$route-1-1-hits_week", "$route-1-1-hits_month", "$route-1-2-hits");
+                foreach (array(
+                    // 路由 => [各不相同的页面, 与前一组某页相同的其他写法, 键前缀, 超过上限的页]
+                    'index' => array(array('', 'index-2', 'index-5'), array('index' => '', 'index-0' => '', 'index-1' => '', 'index-2x' => 'index-2'), 'page_index_', 'index-6'),
+                    'list' => array($sorts('lists'), array('lists-1-1' => 'lists-1', 'lists-1-0' => 'lists-1', 'lists-1x-1-nope' => 'lists-1', 'lists-1-2-HITS' => 'lists-1-2'), 'page_list_', 'lists-1-6'),
+                    'category' => array($sorts('cates'), array('cates-1-1' => 'cates-1', 'cates-1x-1-nope' => 'cates-1'), 'page_cate_', 'cates-1-6'),
+                    'type' => array(array('types', 'types-1', 'types-2', 'types-1-5', 'types-1_a__', 'types-1__2024_', 'types-1___a', 'types-1____hits'), array('types-1____' => 'types-1', 'types-1_____junk_x' => 'types-1', 'types-1_%61__' => 'types-1_a__'), 'page_type_', 'types-1-6'),
+                    'tag' => array(array('tags-list', 'tags-list-2', 'tags-5', 'tags-6', 'tags-5-2'), array('tags-list-1' => 'tags-list', 'tags-5-1' => 'tags-5', 'tags-5x' => 'tags-5'), 'page_tag_', 'tags-5-6'),
+                ) as $file => list($pages, $same, $prefix, $beyond)) {
+                    $keys = array();
+                    foreach ($pages as $path) {
+                        $first = $open($file, $path);
+                        propAssert(is_string($first[0]) && str_starts_with($first[0], $prefix) && array($first[1], $first[2]) === array(200, 'cached'), "mode {$rewrite}: /{$path} ended as " . $json($first));
+                        $keys[$path] = $first[0];
+                        // 单个无关参数，以及全部一起加上
+                        foreach (array_merge($noise, array(implode('&', $noise))) as $query) $is($open($file, $path, $query), $first, "mode {$rewrite}: /{$path} with {$query}");
+                    }
+                    $is(count(array_unique($keys)), count($pages), "mode {$rewrite}: different pages of route/{$file}.php with their own cache entry");
+                    foreach ($same as $path => $as) $is($open($file, (string)$path)[0], $keys[$as], "mode {$rewrite}: the cache entry of /{$path}, another way to write /{$as}");
+                    $is($open($file, $pages[0], '', true)[0] !== $keys[$pages[0]], true, "mode {$rewrite}: the JSON response of route/{$file}.php has its own cache entry");
+                    $is($open($file, $beyond, $r->pick($noise)), array(null, 404, 'cached>include:404.html'), "mode {$rewrite}: /{$beyond} is above listsize");
+                }
+                // cid 查询参数只在地址里没写栏目时有用；其余四个路由不认它
+                $is($open('type', 'types', 'cid=3')[0], $open('type', 'types-3')[0], "mode {$rewrite}: /types?cid=3 and /types-3");
+                $is($open('type', 'types-1', 'cid=3')[0], $open('type', 'types-1')[0], "mode {$rewrite}: /types-1 with cid=3");
+                foreach (array('index' => '', 'list' => 'lists-1', 'category' => 'cates-1', 'tag' => 'tags-5') as $file => $path) $is($open($file, $path, 'cid=' . $r->range(2, 99)), $open($file, $path), "mode {$rewrite}: /{$path} with cid");
+                // 筛选接口翻过头时返回空列表和 redirect，同样不进缓存
+                $far = $open('type', 'types-1-6', '', true);
+                propAssert($far[0] === null && $far[1] === 200 && str_starts_with($far[2], 'built>message:') && str_contains($far[2], '"redirect":"\/last"'), "mode {$rewrite}: the filter API above listsize ended as " . $json($far));
+            });
+        }
+
+        // 4. 主题模板只能展开前台视图钩子，其余标记换成空格；后台模板和 PHP 源码照旧
+        $used = array();
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/template", FilesystemIterator::SKIP_DOTS)) as $file) {
+            if ('html' === $file->getExtension() && preg_match_all('/<!--\{hook\s+(\S+?)\}-->/', (string)file_get_contents((string)$file), $m)) $used += array_flip($m[1]);
+        }
+        propAssert(isset($used['head_end.php'], $used['foot_end.php'], $used['vod_box_item.php']), 'the hooks of the shipped themes were not found');
+        $open = array_unique(array_merge(array_keys($used), array('art_x.php', 'list_x.php', 'cate_x.php', 'search_x.php', 'tag_x.php', 'page_x.php', 'nav_x.php', 'sidebar_x.php', 'tpl_x.php')));
+        $closed = array('admin_menu_end.php', 'model_kv_kv_get_end.php', 'route_index_start.php', 'core_x.php', 'api_x.php', 'install_x.php', 'index_inc_end.php', 'Head_end.php', 'x_head_end.php');
+        file_put_contents("$site/plugins/demo/conf.json", '{"name":"demo","version":"1.0","installed":1,"enable":1}');
+        foreach (array_merge($open, $closed) as $name) file_put_contents("$site/plugins/demo/hook/$name", "<?php exit;?>[{$name}]" . ($name === 'foot_end.php' ? '<!--{hook admin_menu_end.php}-->' : ''));
+        file_put_contents("$site/plugins/demo/hook/model_x.php", "<?php exit;\n\$hooked = 1;\n");
+        file_put_contents("$site/names.json", json_encode(array(array_values($open), $closed)));
+        $got = $runChildPhp(<<<'PHP'
+App::set('conf', array('cache_path' => "$site/runtime/cache/", 'log_path' => "$site/runtime/log/"));
+$addon = \App\Service\System\AddonService::class;
+$out = array();
+foreach (json_decode(file_get_contents("$site/names.json"), true) as $k => $names) {
+    foreach ($names as $name) $out[$k][$name] = array($addon::inlineHookMarkers("a<!--{hook {$name}}-->b", true), $addon::inlineHookMarkers("a<!--{hook {$name}}-->b"));
+}
+$out['spliced'] = $addon::inlineHookMarkers('<<!--{hook admin_menu_end.php}-->?php echo 1;', true);
+$out['source'] = $addon::inlineHookMarkers("<?php\n// hook model_x.php\n");
+echo json_encode($out);
+PHP, $site);
+        foreach ($got[0] as $name => list($theme, $admin)) {
+            propAssert(str_contains($theme, "[{$name}]") && str_contains($admin, "[{$name}]"), "{$name} is not expanded: " . $json(array($theme, $admin)));
+            propAssert(!str_contains($theme, '[admin_menu_end.php]'), "a theme reaches an admin hook through {$name}");
+        }
+        foreach ($got[1] as $name => list($theme, $admin)) propAssert($theme === 'a b' && str_contains($admin, "[{$name}]"), "{$name} in a theme and in an admin page: " . $json(array($theme, $admin)));
+        propAssert(!str_contains($got['spliced'], '<' . '?php') && str_contains($got['source'], '$hooked = 1;'), 'a blocked marker joins its neighbours, or source hooks are gone: ' . $json($got));
+
+        // 5. {php} 块（不带冒号、可以不闭合）：后台保存和主题下载都拒绝；渲染时仍由 tpl_allow_php 决定，不能让整页消失
+        $lex = \App\Service\System\LexicalSafetyService::class;
+        $tpl = \App\Service\System\TemplateService::class;
+        foreach (array('{php}echo 1;{/php}', "<p>x</p>\n{php}\n\$a = 1;\n{/php}", 'x{php}echo 1;', '{PHP}echo 1;{/PHP}') as $code) {
+            $is(array_column($lex::scanTemplate($code), 'kind'), array('php_block'), 'scanTemplate() on ' . $code);
+            $is($lex::scanTemplate($code, true), array(), 'the render-time scan of ' . $code);
+            propAssert($tpl::legacyRegexFindings($code) !== array(), 'legacyRegexFindings() passes ' . $code);
+            file_put_contents("$site/theme/demo/html/index.html", $code);
+            propAssert(str_contains($tpl::extractedThemeError("$site/theme", 'demo'), 'index.html'), 'a downloaded theme may contain ' . $code);
+        }
+        foreach (array('<p>{$video.name}</p>', '{if:$video.vid}php{/if} {/php}', '{ php }') as $code) {
+            propAssert($lex::scanTemplate($code) === array() && $tpl::legacyRegexFindings($code) === array(), 'a harmless template is rejected: ' . $code);
+            file_put_contents("$site/theme/demo/html/index.html", $code);
+            $is($tpl::extractedThemeError("$site/theme", 'demo'), '', 'a downloaded theme with ' . $code);
+        }
+
+        // 6. {block:} 的属性是字面量：后面几轮标签替换不能改写它，也不能在值里第一个 } 处把标签截断
+        $attrs = array('{$cate.name}', "{if:'x' == '[b]'}z{/if}", '{h:$cate.name}', "it's \\ {\$cate} {\$video.name}", '$x {loop:$data[\'list\'] $v}y{/loop}', 'a?>b');
+        for ($i = 0; $i < 40; $i++) $attrs[] = implode('', array_map(static fn(): string => $r->pick(array('a', ' ', "'", '\\', '$x', '{$cate}', '{$video.name}', '{h:$cate.name}', '{if:1}', '{else}', '{/if}', '[b]', '//', '#', '&amp;', '字', '<b>')), range(1, $r->range(1, 6))));
+        file_put_contents("$site/attrs.json", json_encode($attrs));
+        $got = $runChildPhp(<<<'PHP'
+foreach (array('core/func/url.php', 'core/func/param.php', 'core/func/file.php', 'core/model/view.php') as $f) require_once $root . '/' . $f;
+function block_vod_list($config) { $GLOBALS['passed'][] = $config; return array('n' => 'x', 'list' => array(array('n' => 1), array('n' => 2))); }
+// 放在主题目录里，内容闸和编译后的复检才会生效
+$render = static function (string $code, int $php = 0) use ($site): array {
+    static $n = 0;
+    App::set('conf', $GLOBALS['conf'] = array('tpl_allow_php' => $php, 'cache_path' => "$site/runtime/cache/", 'log_path' => "$site/runtime/log/", 'disabled_addons' => 1));
+    file_put_contents($file = "$site/template/demo/html/t" . ++$n . '.html', $code);
+    $GLOBALS['passed'] = array();
+    $cate = array('name' => 'c');
+    ob_start();
+    include _file($file);
+    return array(trim(ob_get_clean()), $GLOBALS['passed']);
+};
+$out = array('attrs' => array());
+foreach (json_decode(file_get_contents("$site/attrs.json"), true) as $value) $out['attrs'][] = $render('[{block:vod_list title="' . $value . '" cid="2"}<b>{$data.n}</b>{/block}]{$cate.name}');
+$out['plain'] = $render('{block:vod_list cid="1" pagesize="5"}{loop:$data[\'list\'] $v}{if:$v.n == 2}<i>{$v.n}</i>{/if}{/loop}{/block}{block:vod_list}{$data.n}{/block}');
+$out['unknown'] = $render('{block:no_such_block a="1"}<b>y</b>{/block}');
+$out['php off'] = $render('<b>k</b>{php}echo 7;{/php}');
+$out['php on'] = $render('<b>k</b>{php}echo 7;{/php}', 1);
+echo json_encode($out);
+PHP, $site);
+        foreach ($attrs as $k => $value) $is($got['attrs'][$k], array('[<b>x</b>]c', array(array('title' => $value, 'cid' => '2'))), '{block:} with title="' . $value . '"');
+        $is(array($got['plain'], $got['unknown']), array(array('<i>2</i>x', array(array('cid' => '1', 'pagesize' => '5'), array())), array('<b>y</b>', array())), 'ordinary {block:} tags');
+        $is(array($got['php off'][0], $got['php on'][0]), array('<b>k</b>', '<b>k</b>7'), 'a page with a {php} block, tpl_allow_php off and on');
+
+        // 7. 服务器配置样例。Apache 的 FilesMatch 默认区分大小写；addons/ 是 plugins/ 的旧目录名，同样不能执行脚本
+        $ht = (string)file_get_contents("$root/.htaccess.example");
+        propAssert(preg_match('/^<FilesMatch "(.+)">$/m', $ht, $files) === 1 && preg_match_all('/^\h*RewriteRule (\S+) - \[F,L,NC\]$/m', $ht, $rules) > 3, '.htaccess.example has another layout, update this test');
+        foreach (array('BACKUP.SQL' => 1, 'Config.Json' => 1, 'dump.tar' => 1, '.env' => 1, 'dockerfile' => 1, 'index.php' => 0, 'LOGO.PNG' => 0, 'app.js' => 0) as $name => $deny) $is(preg_match('~' . $files[1] . '~', $name), $deny, "FilesMatch on {$name}");
+        $denies = static fn(array $rules, string $path): bool => (bool)array_filter($rules, static fn(string $re): bool => preg_match('~' . $re . '~i', $path) === 1);
+        foreach (array(
+            'config/config.php' => true, 'lang/zh_cn.txt' => true, 'model/vod.php' => true, 'deploy/run.txt' => true, 'dev/x.php' => true, 'addons/demo/x.php' => true, 'Addons/demo/x.PHTML' => true, 'plugins/demo/x.php' => true,
+            'addons/demo/icon.png' => false, 'plugins/demo/icon.png' => false, 'static/js/admin/vod-poster.js' => false, 'model-1.html' => false, 'devices.html' => false, 'config-1.html' => false,
+        ) as $path => $deny) $is($denies($rules[1], $path), $deny, ".htaccess.example refuses {$path}");
+        $sample = (string)file_get_contents("$root/.skills/deploy/nginx.conf.example");
+        $docker = (string)file_get_contents("$root/docker/nginx.conf");
+        foreach (array('nginx.conf.example' => $sample, 'docker/nginx.conf' => $docker) as $name => $text) {
+            preg_match_all('/^ {4}location ~\* (\S+) \{\s*deny all;/m', $text, $m); // 只取 server 级的规则，/upload/ 里面还嵌着一条
+            foreach (array(
+                '/addons/demo/x.php' => true, '/Addons/demo/x.PHP/y' => true, '/addons/demo/x.phtml' => true, '/plugins/demo/x.php' => true, '/template/demo/x.phar' => true, '/runtime/cache/x.php' => true,
+                '/addons/demo/icon.png' => false, '/addons/demo/player/index.html' => false, '/plugins/demo/view/js/a.js' => false,
+            ) as $path => $deny) $is($denies($m[1], $path), $deny, "{$name} refuses {$path}");
+            propAssert(!preg_match('/\(template\|plugins(?:\|runtime)?\)/', $text), "{$name}: a script rule leaves out addons/");
+        }
+        // L0 配方整段写在注释里：去掉注释符，按 nginx 的规则解释其中的 map
+        $at = (int)strpos($sample, '# http 上下文（');
+        $l0 = (string)preg_replace('/^# ?/m', '', substr($sample, $at, (int)strpos($sample, '# 上线验证：', $at) - $at));
+        $map = static function (string $name, string $value) use ($l0): string {
+            propAssert(preg_match('/^map \S+ \$' . $name . ' \{(.*?)\}\h*(?:#.*)?$/ms', $l0, $m) === 1, "the L0 recipe has no \${$name}");
+            preg_match_all('/^(?:\h*#.*)$|(?:"([^"]*)"|([\w]+)) (\w+);/m', $m[1], $rows, PREG_SET_ORDER);
+            $default = '';
+            foreach ($rows as $row) {
+                if (!isset($row[3])) continue;
+                if ('default' === $row[2]) $default = $row[3];
+                elseif ('' === $row[2] && preg_match('/^~(\*?)(.+)$/s', $row[1], $re) ? preg_match('~' . str_replace('~', '\~', $re[2]) . '~' . ($re[1] ? 'i' : ''), $value) === 1 : $value === $row[1] . $row[2]) return $row[3];
+            }
+            return $default;
+        };
+        // 设备段与 get_device() 分法一致（手机和微信用同一套 m. 模板）
+        $bak = $_SERVER;
+        unset($_SERVER['HTTP_VIA'], $_SERVER['HTTP_X_WAP_PROFILE']);
+        for ($i = 0; $i < 150; $i++) {
+            $_SERVER['HTTP_USER_AGENT'] = $ua = 'Mozilla/5.0 ' . implode(' ', array_map(static fn(): string => $r->pick(array('Windows NT 10.0', 'iPhone', 'iPad', 'ipad', 'PAD', 'HUAWEI pad', 'Android 13', 'Mobile', 'mobile', 'Phone', 'MicroMessenger/8.0', 'micromessenger', 'ipod', 'iPod', 'ThinkPad')), range(1, $r->range(1, 3))));
+            $is($map('nncms_is_mobile', $ua), (string)array(0, 1, 2, 1)[get_device()], "L0 device segment for {$ua}");
+        }
+        $_SERVER = $bak;
+        // url() 生成的地址都能进 L0；同一页的其他写法和带查询参数的都不能
+        foreach (array(0, 1, 2, 3) as $rewrite) {
+            propSandbox(null, array('url_rewrite_on' => $rewrite, 'path' => '/'), array(), static function () use ($r, $is, $map): void {
+                foreach (array('lists-1', 'lists-1-2-hits_day', 'vods-' . $r->range(1, 99999), 'plays-1-1-1', 'types-1_' . urlencode('大陆') . '_~2009_' . urlencode('国语') . '_hits', 'tags-list', xn_urlencode('dong_man') . '-list_2') as $path) {
+                    $url = '/' . ltrim(url($path, '', FALSE), '/');
+                    $is($map('nncms_odd_uri', $url), '0', "L0 takes {$url}");
+                    foreach (array(strtr($url, array('?' => '?a=1&')) . (str_contains($url, '?') ? '' : '?a=' . $r->str(1, 5, 'abc12')), '/' . $url, '/x/..' . $url, (string)preg_replace('/s/', '%73', $url, 1)) as $odd) $is($map('nncms_odd_uri', $odd), '1', "L0 leaves {$odd} to PHP");
+                }
+            });
+        }
+        $is(array($map('nncms_odd_uri', '/'), $map('nncms_odd_uri', '/index.php'), $map('nncms_odd_uri', '/?keyword=1')), array('0', '0', '1'), 'L0 and the home page');
+        foreach (array('0000' => '0', '1000' => '1', '0100' => '1', '0010' => '1', '0001' => '1') as $flags => $skip) $is($map('nncms_skipcache', (string)$flags), $skip, "L0 with the flags {$flags}");
+        $active = (string)preg_replace('/^\h*#.*$/m', '', $l0);
+        propAssert(preg_match_all('/^\h*fastcgi_cache_key "(.*)";$/m', $active, $m) === 1 && str_contains($m[1][0], '$request_uri') && str_contains($m[1][0], '$nncms_is_mobile'), 'the L0 key mixes up pages or devices: ' . $json($m[1]));
+        propAssert(!str_contains($sample, 'X-L0') && !str_contains($active, 'X-FastCGI-Cache'), 'the L0 recipe tells visitors about the cache');
+        propAssert(str_contains(substr($sample, 0, $at), 'tpl_mode'), 'the L0 recipe no longer explains the device segment');
+        // location 里一旦有 add_header，server 级的安全头就不再继承
+        $blocks = 0;
+        foreach (array('nginx.conf.example' => $sample, 'docker/nginx.conf' => $docker, 'the L0 recipe' => $l0) as $name => $text) {
+            preg_match_all('/\blocation [^{}]*\{[^{}]*\}/', (string)preg_replace(array('/^\h*#.*$/m', '/\bif \([^)]*\) \{[^{}]*\}/'), '', $text), $m);
+            foreach (preg_grep('/\badd_header\b/', $m[0]) as $block) {
+                $blocks++;
+                foreach (array('X-Content-Type-Options', 'X-Frame-Options', 'Referrer-Policy') as $header) propAssert(str_contains($block, "add_header {$header} "), "{$name}: no {$header} in " . strtok($block, '{'));
+            }
+        }
+        propAssert($blocks > 4 && preg_match('/\blocation ~ \^\/index\\\\\.php\(\/\|\$\) \{(?:[^{}]|\{[^{}]*\})*\badd_header X-Frame-Options/', $active) === 1, 'the cached L0 location was not checked');
+
+        // 8、9、11. 后台页面：执行模板里的一段，看真正输出的标记
+        $part = static function (string $page, string $from, string $to, string $more, array $vars) use ($root, $site): string {
+            $src = (string)file_get_contents("$root/core/admin/html/{$page}.html");
+            $at = strpos($src, $from);
+            $end = $at === false ? false : strpos($src, $to, $at);
+            propAssert($end !== false, "{$page}.html has another layout, update this test");
+            file_put_contents($file = "$site/part_" . bin2hex(random_bytes(3)) . '.php', substr($src, $at, $end - $at + strlen($to)) . $more);
+            return (static function (string $__file, array $__vars): string {
+                extract($__vars);
+                ob_start();
+                try {
+                    include $__file;
+                } finally {
+                    $html = (string)ob_get_clean();
+                }
+                return $html;
+            })($file, $vars);
+        };
+        $js = static fn(string $name): string => (string)file_get_contents("$root/static/js/admin/{$name}.js");
+        $conf = array('url_rewrite_on' => 0) + (array)include "$root/core/config/config.default.php";
+        // 海报页：全选只作用于本表各行，行上的值是视频编号
+        $row = array('cid' => 1, 'sticky' => 0, 'url' => '/v', 'name' => 'n', 'cate_name' => 'c', 'pic' => '', 'tag' => '', 'play_from' => '', 'create_date_fmt_ymd' => '');
+        $html = $part('vod_poster', '<tbody id="vodlist">', '</tbody>', '', array('conf' => $conf, 'videolist' => array(array('vid' => 12) + $row, array('vid' => '7"x') + $row)));
+        $is(preg_match_all('/<input type="checkbox" name="delete" value="([^"]*)">/', $html, $m) ? $m[1] : array(), array('12', '7'), 'poster page row checkboxes');
+        propAssert(str_contains((string)file_get_contents("$root/core/admin/html/vod_poster.html"), 'class="checkall"') && preg_match("/var (\w+) = \\$\('\.checkall'\);.*?\\1\.on\('change', function \(\) \{[^}]*rowCheckboxes\(\)\.prop\('checked', this\.checked\);/s", $js('vod-poster')) === 1
+            && preg_match("/function rowCheckboxes\(\) \{\s*return jvodlist\.find\('input\[name=\"delete\"\]'\);/", $js('vod-poster')) === 1, 'nothing handles the select-all box of the poster page');
+        // 播放器：弹窗 id 不含代码，代码里的点会被选择器当成类名
+        $players = array();
+        foreach (array('cdn.m3u8', 'mp4', 'a:b') as $k => $code) $players[] = array('from' => $code, 'show' => 's', 'sort' => $k, 'parse' => '', 'status' => 1, 'des' => '', 'tip' => '', 'target' => '', 'ps' => 0);
+        $html = $part('set_player', '<tbody>', '</tbody>', '<?php echo $page_modals; ?>', array('conf' => $conf, 'arrlist' => $players, 'safe_token' => 't'));
+        preg_match_all('/data-bs-target="#([^"]*)"/', $html, $target);
+        preg_match_all('/<div class="modal fade" id="([^"]*)"/', $html, $modal);
+        propAssert(count($players) === count(array_unique($target[1])) && $target[1] === $modal[1] && $target[1] === preg_grep('/^[a-z][\w-]*$/i', $target[1]), 'player edit buttons and dialogs: ' . $json(array($target[1], $modal[1])));
+        // 栏目表单：单页一打开就不显示上级分类
+        foreach (array(array(array('cate_type' => 2), 'none'), array(array('cate_type' => '1'), 'block'), array(array(), 'block')) as list($vars, $display)) {
+            $is(preg_match('/ style="display:(\w+);"/', $part('cate_post', '<div class="col-md-6" id="parent_box"', ';">', '', $vars), $m) ? $m[1] : null, $display, 'the parent category box with ' . $json($vars));
+        }
+        propAssert(preg_match("/function (\w+)\(\) \{[^}]*#parent_box[^}]*\}\s*\\$\('#cate_type'\)\.on\('change', \\1\);\s*\\1\(\);/", $js('cate-post')) === 1, 'cate-post.js does not match the form when the page loads');
+        // SEO 设置：每个表单各有自己的 id 和一个 page
+        $html = $part('set_seo', '<div class="tab-content">', '<?php }} ?>', '', array('conf' => $conf, 'safe_token' => 't'));
+        $forms = explode('<form ', $html);
+        array_shift($forms);
+        $is(count($forms), count($conf['seo']), 'SEO forms');
+        foreach (array_keys($conf['seo']) as $k => $page) {
+            $is(preg_match_all('/<input type="hidden" name="page" value="([^"]*)">/', $forms[$k], $m) ? $m[1] : array(), array((string)$page), "page fields in the SEO form of {$page}");
+            propAssert(preg_match('/^class="seo-form" [^>]* id="seo-form-' . $page . '">/', $forms[$k]) === 1, "the SEO form of {$page} opens with " . strtok($forms[$k], "\n"));
+        }
+        propAssert(preg_match_all('/ id="([^"]*)"/', $html, $m) > count($forms) && count($m[1]) === count(array_unique($m[1])), 'the SEO page repeats an id: ' . $json(array_diff_assoc($m[1], array_unique($m[1]))));
+        propAssert(str_contains($js('set-seo'), "$('.seo-form').on('submit'") && str_contains($js('set-seo'), ".prop('disabled', false).text('保存')"), 'set-seo.js does not serve the forms or renames the button after an error');
+
+        // 12. 清空数据：附属表一起清，没建的表跳过
+        $extra = array('scheduler_tasks', 'attachments', 'attachment_jobs', 'attachment_items', 'attachment_transfers', 'search_hot', 'ad', 'invitation');
+        $clear = static fn(array $missing): array => $runChildPhp('$missing = ' . var_export($missing, true) . ';' . <<<'PHP'
+foreach (array('PdoDriver', 'QueryBuilder') as $f) require_once "$root/core/db/$f.php";
+foreach (array('config_runtime_set_values', 'kv_set', 'kv_cache_get', 'kv_cache_set', 'cache_get', 'cache_set', 'cache_delete', 'cache_truncate', 'admin_audit_log') as $f) eval("function {$f}(...\$args) { return null; }");
+function db_find_table($table) { return !in_array($table, $GLOBALS['missing'], true); }
+$db = new class(array('type' => 'mysql', 'master' => array('tablepre' => 'nn_'))) extends PdoDriver {
+    public array $cleared = array();
+    public function connect(): ?PDO { return null; }
+    public function truncate($table) { $this->cleared[] = $table; return true; }
+};
+App::set('conf', array('agg' => '', 'log_path' => "$site/runtime/log/", 'cache_path' => "$site/runtime/cache/"));
+App::set('db', $db);
+$res = \App\Service\Admin\SystemMaintenanceService::clearAllData(1, "$site/runtime/cache/");
+echo json_encode(array($res['success'], $db->cleared));
+PHP, $site);
+        list($ok, $cleared) = $clear(array());
+        $is(array($ok, array_values(array_diff(array_map(static fn(string $name): string => 'nn_' . $name, $extra), $cleared)), count($cleared) === count(array_unique($cleared))), array(true, array(), true), 'clear all data: success, tables left alone, each table once');
+        $absent = array('nn_' . $r->pick($extra), 'nn_' . $r->pick($extra));
+        $is($clear($absent), array(true, array_values(array_diff($cleared, $absent))), 'clear all data without ' . implode(', ', $absent));
+
+        if (!class_exists('PDO') || !in_array('sqlite', PDO::getAvailableDrivers(), true)) return;
+
+        // 2. 真实执行 plugin.php：临时站点里只有 core/ 是链接，数据库用 SQLite
+        symlink($root . '/core', $site . '/core');
+        copy($root . '/plugin.php', $site . '/plugin.php');
+        file_put_contents("$site/data/config.php", '<?php $c = include ' . var_export("$root/core/config/config.default.php", true) . '; $c["cache"]["multi"]["layers"] = array(array("driver" => "static"), array("driver" => "redis", "config" => array("host" => "127.0.0.9", "port" => 2))); return $c;');
+        file_put_contents("$site/data/database.php", '<?php return ' . var_export(array('type' => 'proxy', 'master' => array('name' => 'site'), 'proxy' => array('type' => 'sqlite', 'master' => array('name' => "$site/site.db", 'tablepre' => 'nn_'))), true) . ';');
+        file_put_contents("$site/watch.php", '<?php set_error_handler(static function ($no, $text) { file_put_contents(__DIR__ . "/notices.txt", $text . "\n", FILE_APPEND); return false; });');
+        file_put_contents("$site/plugins/demo/conf.json", '{"name":"demo","version":"1.0","installed":0,"enable":0}');
+        file_put_contents("$site/plugins/demo/install.php", <<<'PHP'
+<?php
+!defined('DEBUG') and exit;
+setting_set('one', 1);
+website_set('one', 1);
+// 整档还没装载时，读和写都要先读库
+$GLOBALS['g_setting'] = $GLOBALS['g_website'] = NULL;
+$keep = array(setting_get('keep'), website_get('keep'));
+$GLOBALS['g_setting'] = $GLOBALS['g_website'] = NULL;
+setting_set('two', 2);
+website_set('two', 2);
+$shape = static fn($conf): array => array($conf['db']['type'] ?? null, $conf['cache']['multi']['layers'][1]['config']['host'] ?? null, $conf['cache']['multi']['layers'][1]['config']['port'] ?? null);
+file_put_contents(APP_PATH . 'seen.json', json_encode(array($shape($GLOBALS['conf'] ?? null), $shape($_SERVER['conf']), $shape(App::get('conf')), is_object($GLOBALS['g_multi_cache'] ?? null), is_object($GLOBALS['db'] ?? null), $keep)));
+PHP);
+        $db = new PDO("sqlite:$site/site.db", null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION));
+        $db->exec('CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT); CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, pic TEXT); CREATE TABLE nn_art_aid (aid INTEGER PRIMARY KEY, cid INTEGER); CREATE TABLE nn_vod_vid (vid INTEGER PRIMARY KEY, cid INTEGER)');
+        $db->exec('INSERT INTO nn_kv VALUES (\'setting\', \'{"keep":"s"}\'), (\'website\', \'{"keep":"w"}\')');
+        $cli = static function (string ...$args) use ($site): string {
+            $proc = proc_open(array_merge(array(PHP_BINARY, '-d', 'auto_prepend_file=' . $site . '/watch.php', $site . '/plugin.php'), $args), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes, $site, array('NN_REDIS_HOST' => '127.0.0.1', 'NN_REDIS_PORT' => '1') + getenv());
+            propAssert(is_resource($proc), 'cannot start plugin.php');
+            $out = (string)stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            $exit = proc_close($proc);
+            propAssert($exit === 0, 'plugin.php ' . implode(' ', $args) . " exited with {$exit}: " . substr($out, 0, 600));
+            return $out;
+        };
+        $cli('install', 'demo');
+        $saved = array_map(static fn(string $v): array => (array)json_decode($v, true), $db->query('SELECT k, v FROM nn_kv')->fetchAll(PDO::FETCH_KEY_PAIR));
+        $is(array($saved['setting'], $saved['website']), array(array('keep' => 's', 'one' => 1, 'two' => 2), array('keep' => 'w', 'one' => 1, 'two' => 2)), 'settings after an install script wrote two of its own');
+        $merged = array('proxy', '127.0.0.1', 1); // database.php 和 NN_REDIS_* 都已并入
+        $is(json_decode((string)@file_get_contents("$site/seen.json"), true), array($merged, $merged, $merged, true, true, array('s', 'w')), 'the global $conf, $_SERVER and App copies, $g_multi_cache, $db and old settings inside an install script');
+        propAssert(!str_contains((string)@file_get_contents("$site/notices.txt"), 'IN_CMD'), 'core.php defines IN_CMD again');
+
+        // 缩略图：已有的不占名额；失败中间夹着已有的不算连续；连续 5 张失败才跳过该图床其余的图，跳过的也不占名额
+        $rows = array_fill(0, 120, 'old');
+        array_push($rows, 'dead', 'dead', 'dead', 'dead', 'old', 'dead', 'dead', 'dead', 'dead', 'old', 'empty', 'dead', 'dead', 'dead', 'dead', 'dead', 'dead', 'old', 'local', 'other', 'other', 'other');
+        $add = $db->prepare('INSERT INTO nn_vod (pic) VALUES (?)');
+        $db->beginTransaction();
+        foreach ($rows as $k => $kind) {
+            $pic = array('local' => '/upload/a.jpg?from=http', 'other' => "http://127.0.0.2/{$k}.jpg")[$kind] ?? "http://127.0.0.1/{$k}.jpg"; // 内网地址，不联网就会失败
+            $add->execute(array($pic));
+            if ('old' !== $kind && 'empty' !== $kind) continue;
+            $name = sha1($pic . '|300');
+            is_dir($dir = "$site/upload/thumb/" . substr($name, 0, 2)) || mkdir($dir);
+            file_put_contents("$dir/$name.jpg", 'old' === $kind ? 'x' : '');
+        }
+        $db->commit();
+        $out = $cli('thumbs', '15');
+        propAssert(str_contains($out, 'thumbs done: processed=15 ok=0 fail=15 skip=2 exists=123'), 'thumbnail batch of 15: ' . $out);
+
+        // 10. 栏目的 id 分页：每个子进程是一次请求，共享缓存放在文件里。版本没变时用缓存，内容写入推进版本后立刻看到新内容
+        $db->exec('INSERT INTO nn_art_aid VALUES (1, 1), (2, 1), (3, 2); INSERT INTO nn_vod_vid VALUES (4, 1), (5, 1), (6, 2)');
+        $pages = static fn(): array => $runChildPhp(<<<'PHP'
+foreach (array('PdoDriver', 'QueryBuilder', 'db') as $f) require_once "$root/core/db/$f.php";
+$shared = json_decode((string)@file_get_contents("$site/shared.json"), true) ?: array();
+function cache_get($k) { return $GLOBALS['shared'][$k] ?? null; }
+function cache_shared_get($k) { return cache_get($k); }
+function cache_set($k, $v, $life = 0) { $GLOBALS['shared'][$k] = $v; return true; }
+App::set('conf', array('log_path' => "$site/runtime/log/"));
+App::set('db', new PdoDriver(array('type' => 'sqlite', 'master' => array('name' => "$site/site.db", 'tablepre' => 'nn_'))));
+$out = array_map(static fn($service): array => array_keys((array)$service::listIndexByCid(1, 1, 20)), array(\App\Service\Content\ArtService::class, \App\Service\Content\VideoService::class));
+file_put_contents("$site/shared.json", json_encode($shared));
+echo json_encode($out);
+PHP, $site);
+        $is($pages(), array(array(2, 1), array(5, 4)), 'ids of a category');
+        $db->exec('UPDATE nn_art_aid SET cid = 2 WHERE aid = 1; INSERT INTO nn_vod_vid VALUES (7, 1)');
+        $is($pages(), array(array(2, 1), array(5, 4)), 'ids of a category, same content version');
+        $shared = json_decode((string)file_get_contents("$site/shared.json"), true);
+        file_put_contents("$site/shared.json", json_encode(array('page_content_ver' => (string)$r->range(1, 9999)) + $shared));
+        $is($pages(), array(array(2), array(7, 5, 4)), 'ids of a category after the content version moved');
+    } finally {
+        rmdir_recusive($site); // core 是链接，只删链接本身
+    }
+});
+
+// =========================================================================
+// P99: 域名不可信时不写共享缓存；搜索地址末段的数字归页码还是片名、各自的缓存键和热词；多词全文检索与 LIKE 结果一致；ES 结果过滤后补齐、实体还原、配置归一；
+//      单页标识含「-」「_」的新旧链接；无权查看的单页不泄露地址；别名地址的多余路径段；筛选值含分隔符；重复点赞的返回码；第 1 页规范地址；弹幕回传内容；
+//      默认主题脚本；主题 8 续播按钮与抽屉排序；首条线路没有剧集时的详情页和播放页
+// =========================================================================
+runProperty('P99', 'Untrusted hosts, search page segments, fulltext terms, ES top-up, page slugs, restricted pages, alias routes, filter values, repeated likes, first page canonicals, danmu replies, default theme scripts and empty play lines', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    // JS 函数体（同 P95）
+    $fn = static fn(string $js, string $name): string => preg_match('/\bfunction ' . $name . '\([^)]*\)\s*(\{(?:[^{}]++|(?1))*+\})/', $js, $m) === 1 ? $m[1] : '';
+    $root = rtrim(APP_PATH, '/\\');
+    $site = sys_get_temp_dir() . '/p99_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    foreach (array('runtime/cache', 'runtime/log', 'runtime/tmp', 'template/demo/html') as $dir) mkdir("$site/$dir", 0755, true);
+    $stores = array_values(array_filter(range(1, 10), static fn(int $n): bool => is_file("$root/template/niuniucms_template{$n}/html/video.html"))); // 商店主题不随公开仓库分发
+    try {
+        // 1. 键里带访问域名的三处数据缓存：域名不可信时只计算、不碰共享缓存，一次请求里仍只算一次；域名可信时照常缓存
+        $hosts = array();
+        for ($i = 0; $i < 6; $i++) $hosts[] = array($r->str(5, 12, 'abcdefghijk0123456789') . '.example.net' . $r->pick(array('', ':8080', '.')), $r->pick(array('_', '', '*', '0.0.0.0', 'www.example.com')), array());
+        $untrusted = count($hosts);
+        array_push($hosts, array('www.example.com', 'www.example.com', array()), array('site.example.org', '_', array('site_host' => 'site.example.org')), array('cdn.example.org', '_', array('allowed_hosts' => 'a.example.org, cdn.example.org')), array('', '', array()));
+        file_put_contents("$site/hosts.json", json_encode($hosts));
+        $got = $runChildPhp(<<<'PHP'
+require_once $root . '/core/model/block/base.php';
+class Vis {
+    public static function fingerprint() { return 'v'; }
+    public static function categoryIds() { ++$GLOBALS['runs']; return array(2); }
+}
+class Vid { public static function stickyListMap($cid) { return array(); } }
+class_alias('Vis', 'App\Service\Content\ContentVisibilityService');
+class_alias('Vid', 'App\Service\Content\VideoService');
+$store = array();
+function cache_get($k) { ++$GLOBALS['touched']; return $GLOBALS['store'][$k] ?? null; }
+function cache_set($k, $v, $life = 0) { ++$GLOBALS['touched']; $GLOBALS['store'][$k] = $v; return true; }
+function cache_remember($k, $life, $loader, $options = array()) { $v = cache_get($k) ?? $loader(); cache_set($k, $v, $life); return $v; }
+$catelist_show = array(1 => array('cid' => 1, 'cup' => 0, 'type' => 1, 'category' => 1, 'son' => 1), 2 => array('cid' => 2, 'cup' => 1, 'type' => 1, 'category' => 0, 'son' => 0, 'name' => 'n', 'rank' => 0, 'url' => 'u'));
+$calls = array(
+    'block_cache' => static fn() => block_cache('block_x', 60, static function () { ++$GLOBALS['runs']; return array('list' => array(1)); }),
+    'channelVideoCache' => static fn() => \App\Service\Content\CateService::channelVideoCache(1, 5),
+    'channelArtCache' => static fn() => \App\Service\Content\CateService::channelArtCache(1, 5),
+);
+$out = array();
+foreach (json_decode(file_get_contents("$site/hosts.json"), true) as $k => list($_SERVER['HTTP_HOST'], $_SERVER['SERVER_NAME'], $conf)) {
+    App::set('conf', $conf + array('url_rewrite_on' => 0));
+    foreach ($calls as $name => $call) {
+        list($runs, $touched, $before) = array(0, 0, count($store));
+        $first = $call();
+        $again = $call();
+        $out[$k][$name] = array($runs, $touched > 0, count($store) - $before, !empty($first['list']) && $first === $again);
+    }
+}
+echo json_encode($out);
+PHP, $site);
+        foreach ($got as $k => $calls) {
+            foreach ($calls as $name => $seen) $is($seen, $k < $untrusted ? array(1, false, 0, true) : array(1, true, 1, true), "{$name}() for " . $json($hosts[$k]) . ' [loader runs, cache touched, entries added, same data twice]');
+        }
+
+        // 2. 真实执行 route/search.php：地址末段的数字先当页码；前面的词没有结果、页码越界或带前导零时，再看整串是不是片名
+        $got = $runChildPhp(<<<'PHP'
+class Stop extends Exception {}
+class Query { public static function searchVideos($keyword, $conf) { $n = $GLOBALS['titles'][$keyword] ?? 0; return array('search_type' => 'like', 'videolist' => array_fill(0, $n, array()), 'num' => $n); } }
+class Words { public static function record($keyword) { $GLOBALS['recorded'][] = $keyword; } }
+class Throttle { public static function check(...$args) { ++$GLOBALS['checks']; return $GLOBALS['allow']; } }
+class Quiet { public static function __callStatic($name, $args) { return array('forArea' => array(), 'fingerprint' => 'v')[$name] ?? null; } }
+foreach (array('Content\QueryService' => 'Query', 'Content\KeywordService' => 'Words', 'System\ThrottleService' => 'Throttle', 'Front\SeoService' => 'Quiet', 'Front\AdService' => 'Quiet', 'Content\ContentVisibilityService' => 'Quiet') as $class => $stub) class_alias($stub, 'App\Service\\' . $class);
+function cache_get($k) { return $GLOBALS['store'][$k] ?? null; }
+function cache_set($k, $v, $life = 0) { $GLOBALS['store'][$k] = $v; return true; }
+function cache_delete($k) { unset($GLOBALS['store'][$k]); return true; }
+eval('namespace Shop;
+    function http_location($url) { throw new \Stop("302 " . $url); }
+    function http_response_code($code) { $GLOBALS["status"] = $code; }
+    function message($code, $data) { throw new \Stop("json " . (is_array($data) ? $data["keyword"] . "|" . $data["count"] . "|" . count($data["videolist"]) : $data)); }
+    function view_load($view, $id = 0) { return $view; }
+    function _file($view) { $GLOBALS["view"] = $view; return $GLOBALS["site"] . "/view.php"; }');
+file_put_contents($site . '/view.php', '<?php echo $GLOBALS["view"], "|", $keyword, "|", $page ?? "", "|", $num ?? "";');
+$code = 'namespace Shop;' . strtr((string)file_get_contents($root . '/route/search.php'), array('<?php' => '', 'exit;' => 'throw new \Stop("exit");'));
+// 一次请求 => [跳转地址或 JSON 摘要（输出页面时为空）, 状态码, 页面, 记下的热词, 频控检查次数]
+$open = static function (string $uri, bool $json = false) use ($code): array {
+    $_SERVER['REQUEST_URI'] = $uri;
+    parse_str((string)parse_url($uri, PHP_URL_QUERY), $_GET);
+    $_REQUEST = xn_request_merge(xn_url_parse($uri, $GLOBALS['conf']), $_GET);
+    list($GLOBALS['recorded'], $GLOBALS['status'], $GLOBALS['checks'], $end) = array(array(), 200, 0, '');
+    $level = ob_get_level();
+    ob_start();
+    try {
+        (static function (string $__code, array $__vars): void { extract($__vars); eval($__code); })($code, array('conf' => $GLOBALS['conf'], 'json' => $json, 'uid' => 0, 'gid' => 0, 'seo' => ''));
+    } catch (Stop $e) {
+        $end = $e->getMessage() === 'exit' ? '' : $e->getMessage();
+    }
+    while (ob_get_level() > $level + 1) ob_end_clean();
+    $body = ob_get_clean();
+    empty($GLOBALS['_page_lock']) || cache_delete($GLOBALS['_page_lock']); // 线上由 shutdown 回调释放
+    $GLOBALS['_page_lock'] = null;
+    return array($end, $GLOBALS['status'], $body, $GLOBALS['recorded'], $GLOBALS['checks']);
+};
+$titles = array('26-27' => 3, 'T-800' => 2, 'EVA' => 45, 'EVA-01' => 1, 'EVA-2' => 5, '2046' => 5, '2046-0' => 1, '2012' => 50, '2012-7' => 2, '0-1' => 4, 'ironman' => 45);
+$pages = static fn(): int => count(preg_grep('/^page_search_/', array_keys($GLOBALS['store'])));
+$_SERVER['HTTP_HOST'] = 'www.example.com';
+$out = array();
+foreach (array(0, 1, 2, 3) as $rewrite) {
+    App::set('conf', $conf = array('url_rewrite_on' => $rewrite, 'path' => '/', 'pagesize' => 20, 'site_host' => 'www.example.com', 'search_on' => 1, 'api_on' => 1, 'sitename' => 's', 'seo' => array('searchs' => array())));
+    $path = static fn(string $word): string => '/' . array("?search-$word.html", "search-$word.html", 'search/' . strtr($word, '-', '/') . '.html', 'search/' . strtr($word, '-', '/'))[$rewrite];
+    $ask = static fn(string $query): string => '/' . array('?search.html&', 'search.html?', 'search.html?', 'search?')[$rewrite] . $query;
+    // 跳转本身 => [是跳转, 输出, 热词]，后面跟着跳转后那一页
+    $follow = static fn(array $page): array => array(str_starts_with($page[0], '302 '), $page[2], $page[3], $open('/' . ltrim(substr($page[0], 4), '/')));
+    $seen = array();
+    list($store, $allow) = array(array(), true);
+    foreach (array('26-27', 'T-800', 'EVA-01', 'EVA-2', 'EVA-02', '2046-0', 'none-1') as $word) $seen[$word] = $open($path($word));
+    $seen['EVA-2 again'] = $open($path('EVA-2'));
+    $store = array();
+    $seen['2012-7, ?page=7, 2012-7'] = array($open($path('2012-7')), $follow($open($ask('keyword=2012&page=7'))), $open($path('2012-7')));
+    $store = array();
+    $seen['?page=7, 2012-7, 2012-7'] = array($follow($open($ask('keyword=2012&page=7'))), $open($path('2012-7')), $open($path('2012-7')));
+    $store = array();
+    $seen['ironman'] = array($open($path('ironman-2')), $pages(), $open($ask('keyword=ironman&page=2')), $pages());
+    foreach (array($ask('keyword=none&page=99'), $path('none-99')) as $k => $uri) {
+        $store = array();
+        $seen['none ' . $k] = $follow($open($uri));
+    }
+    $seen['json'] = array($open($ask('keyword=2012&page=99'), true), $open($path('26-27'), true));
+    list($store, $allow) = array(array(), false);
+    $seen['429'] = array($open($path('0-1')), $open($path('T-800')));
+    $allow = true;
+    $seen['0-1'] = $open($path('0-1'));
+    $out[$rewrite] = $seen;
+}
+echo json_encode($out);
+PHP, $site);
+        $page = static fn(string $word, int $n, int $num, int $checks = 1): array => array('', 200, "search|{$word}|{$n}|{$num}", array($word), $checks);
+        $last = array(true, '', array(), $page('2012', 3, 50));
+        $none = array(true, '', array(), $page('none', 1, 0));
+        foreach ($got as $rewrite => $seen) {
+            foreach (array(
+                '26-27' => $page('26-27', 1, 3), 'T-800' => $page('T-800', 1, 2), 'EVA-01' => $page('EVA-01', 1, 1), 'EVA-2' => $page('EVA', 2, 45), 'EVA-02' => $page('EVA', 2, 45), '2046-0' => $page('2046-0', 1, 1),
+                'none-1' => $page('none', 1, 0), 'EVA-2 again' => $page('EVA', 2, 45, 0),
+                '2012-7, ?page=7, 2012-7' => array($page('2012-7', 1, 2), $last, $page('2012-7', 1, 2, 0)),
+                '?page=7, 2012-7, 2012-7' => array($last, $page('2012-7', 1, 2), $page('2012-7', 1, 2, 0)),
+                'ironman' => array($page('ironman', 2, 45), 1, $page('ironman', 2, 45), 2),
+                'none 0' => $none, 'none 1' => $none,
+                'json' => array(array('json 2012|50|10', 200, '', array('2012'), 1), array('json 26-27|3|3', 200, '', array('26-27'), 1)),
+                '429' => array(array('', 429, 'message|0||', array(), 1), array('', 429, 'message|T||', array(), 1)), '0-1' => $page('0-1', 1, 4),
+            ) as $case => $want) $is($seen[$case] ?? null, $want, "search in mode {$rewrite}, {$case}");
+            $is(count($seen), 16, "search cases in mode {$rewrite}");
+        }
+
+        // 3. 全文检索通道与 LIKE 通道结果相同。ngram_match() 按 MySQL 8.4 与 5.7 上实测的默认行为模拟：短语夹着标点、或每个二字组都含停用词时查不到
+        if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            $pool = array('流浪', '地球', '流浪地球', 'Spider', 'Man', 'Avatar', 'to', 'on', 'a', 'I', 'X', '字', 'EVA-01', 'T-800', '哈利·波特', 'R&amp;D', 'it&#039;s', 'Zoo', 'Lord', '2046', '第2季', '(中)', '+', '-', '~', '&quot;q&quot;', 'Día', '吉𠮷野');
+            $make = static fn(int $max): string => implode($r->pick(array('', ' ', '　')), array_map(static fn(): string => $r->pick($pool), range(1, $r->range(1, $max))));
+            $words = array('Spider Man', '流浪 地球', '地球　流浪', 'Man', 'Man Zoo', 'to on', '哈利·波特', '波特 哈利', 'T-800', 'X', '');
+            for ($i = 0; $i < 120; $i++) $words[] = $make(5);
+            // 开头 6 部固定：本节末尾逐个检查的词都一定搜得到，与种子无关。第 7 部会被设成隐藏（$k % 7 === 6），固定的片名不要排到那里
+            file_put_contents("$site/titles.json", json_encode(array(array_merge(array('Spider Man', '流浪地球', '哈利·波特', 'T-800', 'Back to Action', 'Man Zoo X'), array_map(static fn(): string => $make(4), range(1, 400))), $words)));
+            $got = $runChildPhp(<<<'PHP'
+foreach (array('PdoDriver', 'QueryBuilder') as $f) require_once "$root/core/db/$f.php";
+function kv_cache_get($k) { return 1; }
+function &kv_request_cache() { static $memo = array(); return $memo; }
+function ngram_match($name, $query) {
+    ++$GLOBALS['matches'];
+    if (!preg_match_all('/\+"([^"]*)"/', $query, $m) || trim((string)preg_replace('/\+"[^"]*"/', '', $query)) !== '') return 0;
+    foreach ($m[1] as $phrase) {
+        $grams = 0;
+        $chars = preg_split('//u', strtolower($phrase), -1, PREG_SPLIT_NO_EMPTY);
+        for ($i = 1; $i < count($chars); $i++) $grams += preg_match('/^(?:.*[aií].*|be|by|de|en|of|on|or|to)$/u', $chars[$i - 1] . $chars[$i]) ? 0 : 1;
+        if (!$grams || preg_match('/[^\p{L}\p{N}]|[\x{10000}-\x{10FFFF}]/u', $phrase) || false === mb_stripos($name, $phrase, 0, 'UTF-8')) return 0;
+    }
+    return 1;
+}
+$pdo = class_exists('Pdo\Sqlite') ? new \Pdo\Sqlite('sqlite::memory:') : new PDO('sqlite::memory:');
+$pdo->{method_exists($pdo, 'createFunction') ? 'createFunction' : 'sqliteCreateFunction'}('ngram_match', 'ngram_match', 2);
+$pdo->exec('CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, cid INTEGER, name TEXT, status INTEGER)');
+list($titles, $words) = json_decode(file_get_contents("$site/titles.json"), true);
+$add = $pdo->prepare('INSERT INTO nn_vod VALUES (?, ?, ?, ?)');
+foreach ($titles as $k => $name) $add->execute(array($k + 1, $k % 3 + 1, $name, $k % 7 === 6 ? 1 : 0));
+$db = new class($pdo) extends PdoDriver {
+    public function __construct(private PDO $mem) { parent::__construct(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_'))); }
+    public function connect(): ?PDO { return $this->mem; }
+    public function prepare_execute($sql, $params = array(), $d = null) { return parent::prepare_execute(str_replace('MATCH(`name`) AGAINST (? IN BOOLEAN MODE)', 'ngram_match(`name`, ?)', $sql), $params, $d); }
+};
+$repo = new \App\Repository\ContentQueryRepository();
+$out = array();
+foreach ($words as $word) {
+    $row = array();
+    foreach (array(1, 0) as $on) {
+        App::set('conf', array('search_use_fulltext' => $on, 'log_path' => "$site/runtime/log/"));
+        $matches = 0;
+        $row[] = array($repo->searchIdsByKeyword('vod', 'vid', $word, 60, $db), $repo->searchIdsByKeyword('vod', 'vid', $word, 5, $db, array(1, 2)), array_keys($repo->searchByKeyword('vod', 'vid', $word, 60, $db)));
+        $row[] = $matches > 0;
+    }
+    $out[] = $row;
+}
+echo json_encode($out);
+PHP, $site);
+            $viaIndex = array();
+            foreach ($words as $k => $word) {
+                list($full, $viaIndex[$word], $like, $off) = $got[$k];
+                $is($full, $like, "search_use_fulltext on and off for '{$word}'");
+                $is($off, false, "MATCH with search_use_fulltext off for '{$word}'");
+            }
+            foreach (array('Spider Man' => true, '流浪 地球' => true, '哈利·波特' => true, 'T-800' => true, 'Man Zoo' => true, 'Man' => false, 'to on' => false, 'X' => false) as $word => $index) {
+                $is(array($viaIndex[$word], $got[array_search($word, $words, true)][0][0] !== array()), array($index, true), "'{$word}' [uses the index, finds something]");
+            }
+        }
+
+        // 4. ES：末尾多写的斜杠、没配的凭据；片名和关键词以原文进索引和查询
+        if (extension_loaded('curl')) {
+            $got = $runChildPhp(<<<'PHP'
+function outbound_url_safe($url, $dns = true, &$pinned = null, $context = '') { return true; }
+function cache_get($k) { return null; }
+function cache_set($k, $v, $life = 0) { return true; }
+eval('namespace App\Service\System;
+    function curl_init() { $GLOBALS["req"] = array(); return new \stdClass; }
+    function curl_setopt($ch, $option, $value) { $GLOBALS["req"][$option] = $value; return true; }
+    function curl_exec($ch) { $GLOBALS["sent"][] = $GLOBALS["req"]; return "{}"; }
+    function curl_errno($ch) { return 0; }
+    function curl_error($ch) { return ""; }
+    function curl_getinfo($ch, $option = null) { return 200; }');
+$es = \App\Service\System\ElasticService::class;
+$out = array();
+foreach (array(array(), array('user' => 'u', 'pass' => 'p'), array('user' => 'u', 'pass' => 'p', 'api_key' => "k\r\n")) as $auth) {
+    App::set('conf', array('es' => array('host' => ' http://es.example:9200// ', 'index' => ' films ') + $auth));
+    $sent = array();
+    $es::search('R&amp;D &#039;x&#039;');
+    $es::insertOne(5, '&lt;b&gt; &amp;amp;');
+    $es::bulkInsert(array(array('vid' => 6, 'name' => 'It&#039;s 字'), array('vid' => 7)));
+    $es::deleteOne(5);
+    $es::createIndex();
+    $es::clearIndex();
+    $es::stats();
+    $es::count();
+    $es::ping();
+    $out[] = array_map(static fn(array $req): array => array($req[CURLOPT_URL], $req[CURLOPT_POSTFIELDS] ?? '', $req[CURLOPT_USERPWD] ?? '', implode(',', preg_grep('/^Authorization/', $req[CURLOPT_HTTPHEADER] ?? array()))), $sent);
+}
+echo json_encode($out);
+PHP, $site);
+            foreach (array(array('', ''), array('u:p', ''), array('', 'Authorization: ApiKey k')) as $k => $auth) {
+                $is(array_column($got[$k], 0), array_map(static fn(string $path): string => 'http://es.example:9200/' . $path, array('films/_search', 'films/_doc/5', '_bulk', 'films/_doc/5', 'films', 'films/_delete_by_query', '_cluster/stats', 'films/_count', '')), 'ES addresses');
+                foreach ($got[$k] as $req) $is(array($req[2], $req[3]), $auth, 'ES credentials sent to ' . $req[0]);
+                $bulk = array_map(static fn(string $line) => json_decode($line, true), explode("\n", trim($got[$k][2][1])));
+                $is(array(json_decode($got[$k][0][1], true)['query']['match']['name'], json_decode($got[$k][1][1], true)['name'], $bulk), array("R&D 'x'", '<b> &amp;', array(array('index' => array('_index' => 'films', '_id' => 6)), array('vid' => 6, 'name' => "It's 字"), array('index' => array('_index' => 'films', '_id' => 7)), array('vid' => 7, 'name' => ''))), 'text sent to ES');
+            }
+        }
+        // ES 命中先按权限过滤：剩下不足 10 条才查 MySQL 补齐，一条不剩算 mysql_fallback；ES 的顺序在前，序号连续
+        $cases = array();
+        foreach (array(array(12, 0), array(12, 3), array(30, 25), array(3, 3), array(0, 0), array(10, 0), array(9, 0)) as list($hits, $gone)) {
+            $ids = range(1, 40);
+            for ($i = 39; $i > 0; $i--) {
+                $j = $r->range(0, $i);
+                list($ids[$i], $ids[$j]) = array($ids[$j], $ids[$i]);
+            }
+            $es = array_slice($ids, 0, $hits);
+            // 索引里多出来的：一半已从库里删除，一半在无权查看的栏目
+            $db = array_fill_keys($ids, 1);
+            foreach (array_slice($es, 0, $gone) as $k => $vid) {
+                if ($k % 2) unset($db[$vid]);
+                else $db[$vid] = 9;
+            }
+            $cases[] = array('es' => $es, 'db' => $db, 'like' => array_values(array_filter(array_slice($ids, max(0, $hits - 2), 12), static fn(int $vid): bool => ($db[$vid] ?? 0) === 1)));
+        }
+        file_put_contents("$site/es.json", json_encode($cases));
+        $got = $runChildPhp(<<<'PHP'
+class Vod {
+    public static function findByIdsOrdered($ids, $light = false) {
+        $out = array();
+        foreach ($ids as $vid) isset($GLOBALS['case']['db'][$vid]) && $out[] = array('vid' => $vid, 'cid' => $GLOBALS['case']['db'][$vid], 'i' => count($out) + 1);
+        return $out;
+    }
+    public static function listAccessFilter(&$list, $gid) { foreach ($list as $k => $row) if ($row['cid'] === 9) unset($list[$k]); }
+    public static function searchKeywordIds($keyword, $limit, $d, $cids) { ++$GLOBALS['likes']; return $GLOBALS['case']['like']; }
+}
+class Es { public static function search($keyword) { return json_encode(array_map(static fn($vid): array => array('vid' => $vid, 'name' => 'n'), $GLOBALS['case']['es'])); } }
+class Vis { public static function categoryIds() { return array(1); } }
+foreach (array('Content\VideoService' => 'Vod', 'System\ElasticService' => 'Es', 'Content\ContentVisibilityService' => 'Vis') as $class => $stub) class_alias($stub, 'App\Service\\' . $class);
+$out = array();
+foreach (json_decode(file_get_contents("$site/es.json"), true) as $case) {
+    $likes = 0;
+    $res = \App\Service\Content\QueryService::searchVideos('x', array('es_on' => 1));
+    $out[] = array($res['search_type'], array_values(array_column($res['videolist'], 'vid')), $res['num'], $likes, array_values(array_column($res['videolist'], 'i')));
+}
+echo json_encode($out);
+PHP, $site);
+        foreach ($cases as $k => $case) {
+            $own = array_values(array_filter($case['es'], static fn(int $vid): bool => ($case['db'][$vid] ?? 0) === 1));
+            $want = count($own) < 10 ? array_values(array_unique(array_merge($own, $case['like']))) : $own;
+            $is(array_slice($got[$k], 0, 4), array($own ? 'like' : 'mysql_fallback', $want, count($want), count($own) < 10 ? 1 : 0), 'ES search [type, ids, count, MySQL searches] with ' . $json($case));
+            count($own) < 10 && $is($got[$k][4], $want ? range(1, count($want)) : array(), 'row numbers after the top-up');
+        }
+
+        // 5、6. 单页：站内链接（CateService::format）四种伪静态下都打开自己那一页；旧写法仍能打开，并共用一份缓存。
+        //       无权查看时，频道页和列表页回 403，不把单页地址跳转出去。别名地址：栏目、文章、影片都只认自己的写法，多出路径段的不改写路由（404），具名查询参数不算路径段
+        $slugs = array('a_5fb', 'a_b', 'about', 'about-us', 'about_us', 'about us', 'R&amp;D', '关于-我们', 'a.b', 'x+y', '100%', '-x', 'us');
+        for ($i = 0; $i < 12; $i++) $slugs[] = $r->str(1, 3, 'bcdXYZ019') . $r->str(1, 6, 'abXY01-_.~ ') . $r->pick(array('z', '字'));
+        $slugs = array_values(array_unique($slugs));
+        file_put_contents("$site/slugs.json", json_encode($slugs));
+        $got = $runChildPhp(<<<'PHP'
+class Stop extends Exception {}
+class Quiet { public static function __callStatic($name, $args) { return null; } }
+class_alias('Quiet', 'App\Service\Front\SeoService');
+eval('namespace Shop;
+    function page_cache_start($key) { $GLOBALS["key"] = $key; return false; }
+    function cate_read($cid, $full = false) { throw new \Stop("page " . $cid); }
+    function http_response_code($code) { $GLOBALS["status"] = $code; }
+    function http_location($url) { throw new \Stop("302 " . $url); }
+    function _include($path) { throw new \Stop(basename($path)); }
+    function view_load($view, $id = 0) { return $view; }
+    function _file($view) { throw new \Stop("view " . $view); }
+    ');
+eval('namespace Alias;
+    function cate_alias_cache() { return array("dong_man" => 5, "news" => 6, "all" => 7); }
+    function cate_read($cid) { return array(5 => array("category" => 0, "model" => 0), 6 => array("category" => 0, "model" => 1), 7 => array("category" => 1, "model" => 0))[$cid]; }');
+$request = static function (string $uri): void {
+    $_SERVER['REQUEST_URI'] = '/' . ltrim($uri, '/');
+    parse_str((string)parse_url($_SERVER['REQUEST_URI'], PHP_URL_QUERY), $_GET);
+    $_REQUEST = xn_request_merge(xn_url_parse($_SERVER['REQUEST_URI'], $GLOBALS['conf']), $_GET);
+};
+// 一次请求 => [走到哪一步, 状态码, 整页缓存键]
+$open = static function (string $file, string $uri) use ($request, $root): array {
+    $request($uri);
+    list($GLOBALS['status'], $GLOBALS['key'], $end) = array(200, null, '');
+    $code = 'namespace Shop;' . str_replace('<?php', '', (string)file_get_contents("$root/route/$file.php"));
+    try {
+        (static function (string $__code, array $__vars): void { extract($__vars); eval($__code); })($code, array('conf' => $GLOBALS['conf'], 'json' => false, 'uid' => 0, 'gid' => $GLOBALS['gid'], 'catelist' => $GLOBALS['catelist'], 'cate_nav' => array(), 'route_cate' => 'cates', 'route_list' => 'lists', 'areaarray' => array(), 'yeararray' => array(), 'langarray' => array()));
+    } catch (Stop $e) {
+        $end = $e->getMessage();
+    }
+    return array($end, $GLOBALS['status'], $GLOBALS['key']);
+};
+$grouplist = array(1 => array('allowread' => 1), 2 => array('allowread' => 0));
+$src = (string)file_get_contents($root . '/index.inc.php');
+$from = (int)strpos($src, '$alias_reservation = ');
+$alias = 'namespace Alias;' . substr($src, $from, (int)strpos($src, '$path_tpl = ', $from) - $from);
+$out = array();
+foreach (array(0, 1, 2, 3) as $rewrite) {
+    App::set('conf', $conf = array('url_rewrite_on' => $rewrite, 'path' => '/', 'pagesize' => 20, 'listsize' => 50, 'sitename' => 's', 'cache' => array('enable' => 1), 'route' => array('list' => 'lists', 'cate' => 'cates', 'type' => 'types', 'vod' => 'vods', 'play' => 'plays', 'art' => 'arts', 'tag' => 'tags')));
+    $path = static fn(string $route): string => array("?$route.html", "$route.html", strtr($route, '-', '/') . '.html', strtr($route, '-', '/'))[$rewrite];
+    $catelist = array();
+    foreach (json_decode(file_get_contents("$site/slugs.json"), true) as $k => $slug) {
+        $catelist[$k + 10] = array('cid' => $k + 10, 'cup' => 0, 'type' => 1, 'model' => 0, 'category' => 2, 'seo_des' => $slug, 'alias' => '', 'name' => 'n', 'create_date' => 1);
+        \App\Service\Content\CateService::format($catelist[$k + 10]);
+    }
+    $gid = 1;
+    foreach ($catelist as $cid => $cate) $out[$rewrite]['links'][$cid] = $open('page', $cate['url']);
+    foreach (array('about-us', 'about_us', 'about', 'R%26D', rawurlencode('关于-我们'), 'a.b', 'x+y') as $slug) $out[$rewrite]['old'][] = $open('page', $path('page-' . $slug));
+    if ($rewrite > 1) $out[$rewrite]['old'][] = $open('page', '/page/about-us' . ($rewrite === 2 ? '.html' : ''));
+    foreach (array('page-nope', 'page-about-us-x', 'page-about-x', 'page-us-about', 'page') as $junk) $out[$rewrite]['junk'][] = $open('page', $path($junk));
+    foreach (array(1, 2) as $gid) $out[$rewrite]['moved'][$gid] = array($open('category', $path('cates-13')), $open('list', $path('lists-13')), $open('page', $catelist[13]['url'])[1]);
+    $out[$rewrite]['url'] = $catelist[13]['url'];
+    if ($rewrite < 2) continue;
+    list($route_type, $route_list, $route_cate, $route_vod, $route_play, $route_tag, $route_art) = array('types', 'lists', 'cates', 'vods', 'plays', 'tags', 'arts');
+    $play = \App\Service\Content\VideoService::playData('p', '1$https://v.example/1.m3u8#2$https://v.example/2.m3u8', 'dong_man', 12)[0]['info'][1]['url'];
+    foreach (array('dong_5fman', 'dong_5fman/list_3', 'dong_5fman/list_3/hits', 'dong_5fman/12', $play, 'dong_5fman/12/junk', 'dong_5fman/12/a_b', 'dong_5fman/12/1', 'dong_5fman/12/list_2', 'news', 'news/7', 'all', 'nobody/12',
+        'dong_5fman/12/1/2/junk', 'dong_5fman/12/1/2//junk', 'dong_5fman/12///junk', 'dong_5fman/12//2', 'dong_5fman//junk', 'dong_5fman/list_3/hits/extra', 'dong_5fman/list_3_extra', 'news/7/extra', 'news//extra', 'all//junk', 'all/list_2/hits/extra',
+        'dong_5fman/12?utm_source=1', 'dong_5fman/12/1/2?utm_source=1', 'dong_5fman?utm_source=1', 'dong_5fman/list_3/hits?utm_source=1', 'news/7?utm_source=1', 'all/list_2') as $k => $uri) {
+        $request(preg_replace('/(?=\?|$)/', $rewrite === 2 ? '.html' : '', str_replace('.html', '', $uri), 1));
+        $route = param(0, 'index');
+        eval($alias);
+        $out[$rewrite]['alias'][] = array($route, (string)param(1, ''), (string)param(2, ''), (string)param(3, ''));
+    }
+}
+echo json_encode($out);
+PHP, $site);
+        foreach ($got as $rewrite => $seen) {
+            foreach ($slugs as $k => $slug) $is(array_slice($seen['links'][$k + 10], 0, 2), array('page ' . ($k + 10), 200), "mode {$rewrite}: the link of the page '{$slug}'");
+            $is(count(array_unique(array_column($seen['links'], 2))), count($slugs), "mode {$rewrite}: cache entries of the pages");
+            foreach (array(13, 14, 12, 16, 17, 18, 19, 13) as $k => $cid) isset($seen['old'][$k]) && $is($seen['old'][$k], $seen['links'][$cid], "mode {$rewrite}: an old link of the page '" . $slugs[$cid - 10] . "' (#{$k})");
+            foreach ($seen['junk'] as $k => $end) $is($end, array('404.html', 404, null), "mode {$rewrite}: page address #{$k} that belongs to no page");
+            $is($seen['moved'][1], array(array('302 ' . $seen['url'], 200, $seen['moved'][1][0][2]), array('302 ' . $seen['url'], 200, $seen['moved'][1][1][2]), 200), "mode {$rewrite}: a readable single page opened as a category");
+            $is($seen['moved'][2], array(array('view message', 403, $seen['moved'][2][0][2]), array('view message', 403, $seen['moved'][2][1][2]), 403), "mode {$rewrite}: a restricted single page opened as a category");
+            isset($seen['alias']) && $is($seen['alias'], array(
+                array('lists', '5', '', ''), array('lists', '5', '3', ''), array('lists', '5', '3', 'hits'), array('vods', '12', '', ''), array('plays', '12', '1', '2'),
+                array('dong_5fman', '12', 'junk', ''), array('dong_5fman', '12', 'a_b', ''), array('dong_5fman', '12', '1', ''), array('dong_5fman', '12', 'list_2', ''),
+                array('lists', '6', '', ''), array('arts', '7', '', ''), array('cates', '7', '', ''), array('nobody', '12', '', ''),
+                array('dong_5fman', '12', '1', '2'), array('dong_5fman', '12', '1', '2'), array('dong_5fman', '12', '', ''), array('dong_5fman', '12', '', '2'),
+                array('dong_5fman', '', 'junk', ''), array('dong_5fman', 'list_3', 'hits', 'extra'), array('dong_5fman', 'list_3_extra', '', ''),
+                array('news', '7', 'extra', ''), array('news', '', 'extra', ''), array('all', '', 'junk', ''), array('all', 'list_2', 'hits', 'extra'),
+                array('vods', '12', '', ''), array('plays', '12', '1', '2'), array('lists', '5', '', ''), array('lists', '5', '3', 'hits'), array('arts', '7', '', ''), array('cates', '7', '2', ''),
+            ), "mode {$rewrite}: alias addresses");
+        }
+        $is(array(isset($got[2]['alias'], $got[3]['alias']), isset($got[1]['alias'])), array(true, false), 'alias addresses were checked');
+
+        // 7. 筛选值里的「-」「_」不能被当成路由和筛选条件的分隔符；普通值的地址不变
+        foreach (array(0, 1, 2, 3) as $rewrite) {
+            propSandbox(null, array('url_rewrite_on' => $rewrite, 'path' => '/'), array(), static function () use ($r, $is, $rewrite): void {
+                $type = \App\Service\Front\TypeService::class;
+                $values = array('zh-CN', 'en_US', 'Sci-Fi', '-', '_', '--', 'a_-_b', 'R&amp;D', '&quot;x&quot;', '中国 大陆', '100%', '%2D', '%5F', '国语/粤语', '');
+                for ($i = 0; $i < 40; $i++) $values[] = htmlspecialchars(trim(implode('', array_map(static fn(): string => $r->pick(array('a', 'Z', '7', '-', '_', '%', '&', "'", '"', ' ', '+', '/', '~', '.', '字')), range(1, $r->range(1, 6))))), ENT_QUOTES, 'UTF-8');
+                foreach ($values as $area) {
+                    list($lang, $sort, $page) = array($r->pick($values), $r->pick(array('', 'hot')), $r->range(1, 3));
+                    $_SERVER['REQUEST_URI'] = '/' . ltrim($type::url('types', 3, $area, '~2009', $lang, $sort, $page), '/');
+                    $_GET = array();
+                    $_REQUEST = xn_request_merge(xn_url_parse($_SERVER['REQUEST_URI'], App::get('conf')), $_GET);
+                    $is(array(param(0), $type::parseFilter(param(1)), intval(param(2, 1)), param(3, '')), array('types', array(3, $area, '~2009', $lang, $sort), $page, ''), "mode {$rewrite}: filters read back from " . $_SERVER['REQUEST_URI']);
+                }
+                $is($type::url('types', 1, '大陆', '~2009', '国语', 'hot', '{page}'), url('types-1_' . rawurlencode('大陆') . '_~2009_' . rawurlencode('国语') . '_hot-{page}', '', FALSE), "mode {$rewrite}: the address of ordinary filters");
+            });
+        }
+
+        // 8. 重复点赞、收藏返回 1：各主题的 like.js 只在返回 0 时把数字加 1
+        $got = $runChildPhp(<<<'PHP'
+class Stop extends Exception {}
+class Marks {
+    public static array $rows = array();
+    public static int $count = 0;
+    public static function check(...$key) { return isset(self::$rows[implode('-', $key)]); }
+    public static function add(...$key) { return self::$rows[implode('-', $key)] = true; }
+    public static function remove(...$key) { $had = self::check(...$key); unset(self::$rows[implode('-', $key)]); return $had; }
+    public static function incrementCounter($aid, $model) { self::$count++; }
+    public static function decrementCounter($aid, $model) { self::$count--; }
+}
+class Open {
+    public static function __callStatic($name, $args) { return in_array($name, array('vod', 'art'), true) ? new self : true; }
+    public function findOne(...$args) { return array('cid' => 1, 'status' => 0); }
+}
+foreach (array('Service\Content\LikeService' => 'Marks', 'Service\Content\FavoriteService' => 'Marks', 'Service\Content\ContentVisibilityService' => 'Open', 'Service\Content\CateService' => 'Open', 'Repository\RepositoryFactory' => 'Open') as $class => $stub) class_alias($stub, 'App\\' . $class);
+eval('namespace App\Service\Front;
+    function nn_message($code, $message, $extra = array()) { throw new \Stop($message, $code); }
+    function user_bull_token_guard($uid, $scene, $token) { return "next"; }');
+$out = array();
+foreach (array('toggleLike' => 'like', 'toggleFavorite' => 'favorite') as $call => $type) {
+    foreach (array('0', '1') as $model) {
+        list(Marks::$rows, Marks::$count) = array(array(), 0);
+        foreach (array($type, $type, $type, 'un' . $type, 'un' . $type, $type) as $action) {
+            $_REQUEST = array('aid' => '5', 'type' => $action, 'model' => $model, 'safe_token' => 't');
+            try { \App\Service\Front\MemberService::$call(7); } catch (Stop $e) { $out[$type . $model][] = array($e->getCode(), Marks::$count); }
+        }
+    }
+}
+echo json_encode($out);
+PHP, $site);
+        foreach (array('like0', 'like1', 'favorite0', 'favorite1') as $case) $is($got[$case] ?? null, array(array(0, 1), array(1, 1), array(1, 1), array(3, 0), array(3, 0), array(0, 1)), "{$case} clicked three times, undone twice, clicked again [code, counter]");
+        foreach (glob("$root/template/*/js/like.js") as $file) {
+            propAssert(preg_match('/else if \(code === 1\) \{([^{}]*)\}/', (string)file_get_contents($file), $m) === 1 && !preg_match('/applyActive\(true\)|count\s*(?:\+\+|\+=)|\+\s*1\b/', $m[1]), basename(dirname($file, 2)) . '/js/like.js counts a repeated click');
+        }
+
+        // 9. 第 1 页的规范地址是栏目、标签自己的链接；其余页和排行页用各自的地址
+        $got = $runChildPhp(<<<'PHP'
+class Seo {
+    public static function apply($conf, $vars = array(), $more = array()) { $GLOBALS['canonical'] = $more['url']; }
+    public static function canonicalUrl($url) { return $url; }
+}
+class Stub { public static function __callStatic($name, $args) { return array('visibleTags' => array('count' => 90, 'rows' => array()), 'visibleCount' => 90, 'readByIdCache' => array('name' => 'n', 'url' => url('tags-' . ($args[0] ?? ''), '', FALSE)))[$name] ?? array(); } }
+foreach (array('Front\SeoService' => 'Seo', 'Front\AdService' => 'Stub', 'Content\ArticleTagService' => 'Stub', 'Content\TagService' => 'Stub', 'Content\RelationService' => 'Stub', 'Content\ContentVisibilityService' => 'Vis') as $class => $stub) {
+    if ($stub === 'Vis') { eval('class Vis { public static function fingerprint() { return "v"; } }'); }
+    class_alias($stub, 'App\Service\\' . $class);
+}
+class Lists extends \App\Service\Front\ListService { public static function link(...$args) { return self::listPageUrl(...$args); } }
+class Cates extends \App\Service\Front\CategoryService { public static function link(...$args) { return self::categoryPageUrl(...$args); } }
+function view_load($view, $id = 0) { return $view; }
+function _file($view) { return $GLOBALS['site'] . '/blank.php'; }
+file_put_contents($site . '/blank.php', '');
+eval('namespace Shop; function page_cache_start($key) { return false; } function page_cache_end(...$args) {}');
+$code = 'namespace Shop;' . str_replace('<?php', '', (string)file_get_contents($root . '/route/tag.php'));
+$bad = array();
+$checked = 0;
+foreach (array(0, 1, 2, 3) as $rewrite) {
+    App::set('conf', $conf = array('url_rewrite_on' => $rewrite, 'path' => '/', 'pagesize' => 20, 'tagsize' => 20, 'listsize' => 50, 'sitename' => 's', 'route' => array('list' => 'lists', 'cate' => 'cates', 'type' => 'types', 'tag' => 'tags'), 'seo' => array_fill_keys(array('list', 'art_list', 'tag_list', 'tag'), array())));
+    $check = static function (string $what, string $want) use ($rewrite, &$bad, &$checked): void {
+        ++$checked;
+        if ($GLOBALS['canonical'] !== $want) $bad[] = array($rewrite, $what, $GLOBALS['canonical'], $want);
+    };
+    foreach (array('', 'dong_man') as $alias) {
+        foreach (array(0, 1) as $category) {
+            $cate = array('cid' => 7, 'cup' => 0, 'type' => 1, 'model' => 0, 'category' => $category, 'alias' => $alias, 'name' => 'n', 'create_date' => 1);
+            \App\Service\Content\CateService::format($cate);
+            foreach (array('', 'hits', 'hits_day') as $hit) {
+                $link = $category ? Cates::link('cates', 7, $cate, $conf, $hit) : Lists::link('lists', 7, $cate, array(), $conf, $hit);
+                foreach (array(1, 2) as $page) {
+                    route_list_page('vod', 7, $cate, 90, $page, 20, $link, array(), $conf);
+                    $check("$link page $page", $page === 1 && $hit === '' ? $cate['url'] : str_replace('{page}', (string)$page, $link));
+                }
+            }
+        }
+    }
+    foreach (array('list', '5') as $tag) {
+        foreach (array(1, 2) as $page) {
+            $_REQUEST = array(0 => 'tags', 1 => $tag, 2 => (string)$page);
+            (static function (string $__code, array $__vars): void { extract($__vars); eval($__code); })($code, array('conf' => $conf, 'json' => false, 'uid' => 0, 'gid' => 0));
+            $check("tags-$tag page $page", url("tags-$tag" . ($page > 1 ? "-$page" : ''), '', FALSE));
+        }
+    }
+}
+echo json_encode(array($checked, $bad));
+PHP, $site);
+        $is($got, array(112, array()), 'canonical addresses [checked, wrong ones: mode, page, got, expected]');
+
+        // 10. 发弹幕：回传内容与 danmu-list 同格式，没有访客 IP，文字是原文；入库的仍是转义后的文字和 IP
+        $got = $runChildPhp(<<<'PHP'
+class Stub {
+    public static function __callStatic($name, $args) { return 'fitText' === $name ? $args[0] : (array('read' => array('cid' => 1), 'danmu' => new self)[$name] ?? true); }
+    public function insert($row) { $GLOBALS['row'] = $row; return 1; }
+}
+foreach (array('Service\Content\VideoService', 'Service\Content\ContentVisibilityService', 'Service\Content\CateService', 'Service\System\ThrottleService', 'Service\System\ContentSchema', 'Repository\RepositoryFactory') as $class) class_alias('Stub', 'App\\' . $class);
+eval('namespace App\Service\Front; function bull_token_verify(...$args) { return "next"; }');
+function cache_get($k) { return null; }
+function cache_set($k, $v, $life = 0) { return true; }
+App::set('conf', $conf = array('danmu' => array('danmu_toggle' => 0), 'cookie_domain' => ''));
+$_SERVER = array('REQUEST_METHOD' => 'POST', 'HTTP_HOST' => 'www.example.com', 'HTTP_ORIGIN' => 'http://www.example.com', 'REMOTE_ADDR' => '203.0.113.9') + $_SERVER;
+$_REQUEST = array('vid' => '3', 'text' => ' <b>"it\'s" & &amp; 字</b> ', 'color' => 'abcdef', 'time' => '12.5', 'mode' => '1', 'ep' => '2', 'safe_token' => 't');
+$res = \App\Service\Front\DanmuService::send($conf, 0, array('gid' => 0));
+echo json_encode(array($res, $row));
+PHP, $site);
+        $is($got[0], array('code' => 1, 'msg' => '发送成功', 'data' => array('time' => 12.5, 'text' => '<b>"it\'s" & &amp; 字</b>', 'color' => '#ABCDEF', 'mode' => 1, 'username' => '游客'), 'safe_token' => 'next'), 'the reply to a sent danmu');
+        $is(array($got[1]['text'], $got[1]['ip'], $got[1]['vid'], $got[1]['ep']), array('&lt;b&gt;&quot;it&#039;s&quot; &amp; &amp;amp; 字&lt;/b&gt;', ip2long('203.0.113.9'), 3, 2), 'the stored danmu');
+
+        // 11. 默认主题：没有 javascript: 链接；没有「更多」菜单时不动导航；点搜索框外面在手机上也收起搜索；返回顶部只由 portal.js 管
+        $common = (string)preg_replace('#^\s*//.*$#m', '', (string)file_get_contents("$root/template/default/js/common.js"));
+        $portal = (string)file_get_contents("$root/template/default/js/portal.js");
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/template/default/html", FilesystemIterator::SKIP_DOTS)) as $file) {
+            $html = (string)file_get_contents((string)$file);
+            $name = substr((string)$file, strlen("$root/template/default/html/"));
+            propAssert(!preg_match('/=\s*["\']?\s*javascript:/i', $html), "{$name} has a javascript: link");
+            propAssert(!str_contains($html, 'js/common.js') || str_contains($html, 'js/portal.js'), "{$name} loads common.js without portal.js, nothing drives #backTop there");
+            propAssert(!str_contains($html, 'data-nn-back') || str_contains($html, 'js/portal.js') || str_contains($html, '{inc:public/include.html}'), "{$name} has a back link and no script for it");
+        }
+        propAssert(preg_match('/<a [^>]*href="\/" data-nn-back>/', (string)file_get_contents("$root/template/default/html/404.html")) === 1, '404.html lost its back link');
+        propAssert(preg_match("/closest\('\[data-nn-back\]'\) : null;\s*if \(!back \|\| window\.history\.length < 2\) return;\s*e\.preventDefault\(\);\s*window\.history\.back\(\);/", $portal) === 1, 'portal.js does not serve data-nn-back links');
+        propAssert(!str_contains($common, 'backTop') && str_contains($portal, "getElementById('backTop')"), '#backTop is driven by both scripts, or by none');
+        $move = $fn($common, 'moveExtraTabs');
+        $at = strpos($move, 'if (moreMenu.length === 0) return;');
+        propAssert($at !== false && $at < (int)strpos($move, '.remove()'), 'moveExtraTabs() removes navigation links although there is no menu to hold them');
+        $close = $fn($common, 'closeSearch');
+        foreach (array('$("#logo").removeClass("hidden")', '$("#vip").removeClass("hidden")', '$("#back").addClass("hidden")', '$("#searchWrap").css("display", "none")') as $step) propAssert(str_contains($close, $step), "closeSearch() lacks {$step}");
+        propAssert(str_contains($common, '$("#back").on("click", closeSearch);') && preg_match('/\$\(document\)\.on\("click", function \(e\) \{\s*if \(!\$\(e\.target\)\.closest\("#searchWrap, #searchInput, \.search_form"\)\.length\) closeSearch\(\);\s*\}\);/', $common) === 1, 'a click outside the search box does not close it at every width');
+
+        // 12. 主题 8：换线路后「继续播放」要还原成默认文字；抽屉里的排序按钮也先清空筛选。主题 5：右侧选集列表与筛选同步。没有刷新按钮的页面，快捷键说明里不列 R
+        $themeJs = static fn(int $n): string => (string)file_get_contents("$root/template/niuniucms_template{$n}/js/theme.js");
+        foreach ($stores as $n) {
+            $js = $themeJs($n);
+            propAssert(preg_match_all('/"刷新播放"/', $js) === 1 && str_contains($js, "if (document.querySelector('[data-nn-reload-player]')) shortcuts.push([\"R\",\"刷新播放\"]);"), "template{$n} lists the R shortcut on pages without a reload button");
+            propAssert(preg_match('/var shortcuts = \[\["\[","上一集"\],\["\]","下一集"\]\];/', $js) === 1 && str_contains($js, 'shortcuts.push(["L","影院关灯"], ["/","搜片"]);'), "template{$n} lost its other shortcuts");
+            // 模板源码：每个线路循环都先判断有没有剧集；默认线路只认服务层给的变量，不写死第一条
+            foreach (array('video', 'player') as $view) {
+                $html = (string)file_get_contents("$root/template/niuniucms_template{$n}/html/{$view}.html");
+                $loops = preg_match_all('/\{loop:\$video\[\'?play_data\b/', $html);
+                propAssert($loops > 0 && preg_match_all('/\{loop:\$video\[\'?play_data\'?\] \$p(?: \$k)?\}\s*\{if:!empty\(\$p\[\'info\'\]\)\}/', $html) === $loops, "template{$n}/{$view}.html loops over the lines without checking for episodes");
+                propAssert(!preg_match('/\[\'?play_data\'?\]\[0\]|\$k==0\b|\$p\[\'n\'\]==1\b/', $html) && ($view === 'player' || preg_match('/\$k==\$first_play_key\b|\$p\[\'n\'\]==\$first_play_n\b/', $html) === 1), "template{$n}/{$view}.html takes line 1 for the first playable line");
+            }
+        }
+        if (in_array(8, $stores, true)) {
+            $js = $themeJs(8);
+            $sync = $fn($js, 'syncPlayNow');
+            propAssert(preg_match("/hasAttribute\('data-nn-resumed'\)\) \{\s*if \(keepResume && [^;]*\) return;.*?getAttribute\('data-nn-default-label'\);\s*if \(label && defaultLabel\) label\.textContent = defaultLabel;\s*playNowBtn\.removeAttribute\('data-nn-resumed'\);/s", $sync) === 1, 'template8 keeps the resume label after its link moved to another line');
+            propAssert(str_contains($fn($js, 'activateTab'), 'syncPlayNow(idx);') && substr_count($js, 'syncPlayNow(0, true);') === 1, 'template8: only the first call on load may keep the resume link');
+            $resume = $fn($js, 'initDetailResumeAndStrips');
+            $at = strpos($resume, "ctaEl.setAttribute('data-nn-default-label', (span.textContent || '').trim());");
+            propAssert($at !== false && $at < (int)strpos($resume, 'span.textContent = epLabel;'), 'template8 does not remember the default label before replacing it');
+            propAssert(preg_match_all('/(?:sortBtn|drawerSortBtn)\.addEventListener\(\'click\', function \(\) \{\s*if \(filtering\) \{\s*input\.value = \'\';\s*restoreState\(\);\s*\}\s*\}, true\);/', $fn($js, 'initEpisodeQuickFilter')) === 2
+                && preg_match_all('/id="t8(?:Inline|Drawer)SortBtn"/', (string)file_get_contents("$root/template/niuniucms_template8/html/player.html")) === 2, 'template8 sorts from the drawer while a filter is on');
+        }
+        if (in_array(5, $stores, true)) {
+            $filter = $fn($themeJs(5), 'initEpisodeQuickFilter');
+            propAssert(preg_match("/sideItems\.forEach\(function \(el\) \{\s*el\.classList\.toggle\(prefix \+ '-ep-filter-miss', \(el\.textContent \|\| ''\)\.trim\(\)\.toLowerCase\(\)\.indexOf\(q\) === -1\);/", $fn($filter, 'applyFilter')) === 1
+                && str_contains($fn($filter, 'restoreState'), "sideItems.forEach(function (el) { el.classList.remove(prefix + '-ep-filter-miss'); });"), 'template5: the list beside the player ignores the episode filter');
+            propAssert(preg_match('/id="t5SideEpList"/', (string)file_get_contents("$root/template/niuniucms_template5/html/player.html")) === 1, 'template5 has no list beside the player any more, update this test');
+        }
+
+        // 13. 没有剧集的线路：线路号照旧占位，页面上不出现；第一条能播的线路默认选中，主按钮也指向它
+        $themes = array_merge(array('default'), array_map(static fn(int $n): string => "niuniucms_template{$n}", $stores));
+        foreach ($themes as $theme) {
+            mkdir("$site/template/$theme/html", 0755, true);
+            foreach (array('video', 'player') as $view) file_put_contents("$site/template/$theme/html/$view.html", preg_replace('/\{inc:[^}]*\}/', '', (string)file_get_contents("$root/template/$theme/html/$view.html")));
+        }
+        file_put_contents("$site/template/demo/html/demo.html", '{loop:$video[\'play_data\'] $p $k}{if:!empty($p[\'info\'])}[{$p.n}{if:$k==$first_play_key} key{/if}{if:$p[\'n\']==$first_play_n} n{/if}]{/if}{/loop}');
+        $names = array('线路甲', '线路乙', '线路丙', '线路丁');
+        $plans = array(array(0, 2, 3), array(0, 0, 2), array(2, 0, 2), array(3), array(0, 0), array_map(static fn(): int => $r->pick(array(0, 2, 3)), range(1, 4)));
+        $lines = array();
+        propSandbox(null, array('url_rewrite_on' => 1, 'path' => './', 'route' => array('play' => 'plays'), 'vodplayer' => array('p0' => array('show' => $names[0]), 'p1' => array('show' => $names[1]), 'p2' => array('show' => $names[2]), 'p3' => array('show' => $names[3]))), array(), static function () use ($r, $plans, &$lines): void {
+            foreach ($plans as $plan) {
+                $urls = array_map(static fn(int $eps): string => $eps ? implode('#', array_map(static fn(int $e): string => "第{$e}集\$https://v.example/{$e}.m3u8", range(1, $eps))) : $r->pick(array('', '#', 'x', '第1集$javascript:alert(1)')), $plan);
+                $lines[] = \App\Service\Content\VideoService::playData(implode('$$$', array_map(static fn(int $k): string => "p{$k}", array_keys($plan))), implode('$$$', $urls), '', 9);
+            }
+        });
+        file_put_contents("$site/lines.json", json_encode(array($themes, $lines)));
+        $got = !class_exists('DOMDocument') ? array() : $runChildPhp(<<<'PHP'
+require_once $root . '/core/model/view.php';
+class Stub { public static function __callStatic($name, $args) { return array('read' => $GLOBALS['video'], 'accessUser' => $GLOBALS['access'], 'videoVisible' => true, 'forArea' => array(), 'ensureVideoTagsAndRelated' => array())[$name] ?? false; } }
+foreach (array('Content\VideoService', 'Content\ContentVisibilityService', 'Content\CateService', 'Content\LikeService', 'Content\FavoriteService', 'Content\RelationService', 'Front\AdService') as $class) class_alias('Stub', 'App\Service\\' . $class);
+App::set('conf', $conf = array('cache_path' => "$site/runtime/cache/", 'log_path' => "$site/runtime/log/", 'disabled_addons' => 1, 'url_rewrite_on' => 1));
+$render = static function (string $__view, array $__vars): string {
+    extract($__vars);
+    ob_start();
+    include _file($GLOBALS['site'] . "/template/{$__view}.html");
+    return (string)ob_get_clean();
+};
+libxml_use_internal_errors(true);
+$dom = static function (string $html): DOMXPath {
+    $doc = new DOMDocument();
+    $doc->loadHTML('<?xml encoding="utf-8"?>' . $html);
+    return new DOMXPath($doc);
+};
+$texts = static fn(DOMXPath $x, string $query): array => array_map(static fn(DOMNode $node): string => trim((string)preg_replace('/\s+/u', ' ', $node->textContent)), iterator_to_array($x->query($query), false));
+list($themes, $lines) = json_decode(file_get_contents("$site/lines.json"), true);
+// 侧栏榜单等区块一律给空数据
+preg_match_all('/\{block:(\w+)/', implode('', array_map('file_get_contents', glob("$site/template/*/html/*.html"))), $m);
+foreach (array_unique($m[1]) as $name) eval("function block_{$name}(\$config) { return array(); }");
+$out = array();
+foreach ($lines as $k => $play) {
+    $video = array('vid' => 9, 'cid' => 1, 'name' => '片名', 'url' => 'vods-9.html', 'pic' => '/p.jpg', 'content' => '', 'play_data' => $play);
+    error_reporting(E_ALL);
+    foreach (array(false, true) as $access) {
+        $data = \App\Service\Front\VodService::build(9, 0, 0, $conf, array(1 => array('cup' => 0)), array());
+        $out[$k]['data'][] = array($data['play_urls'], $data['first_play_key'], $data['first_play_n']);
+    }
+    $out[$k]['demo'] = $render('demo/html/demo', $data);
+    error_reporting(E_ERROR | E_PARSE); // 页头、榜单这些不在本用例范围内的变量没有赋值
+    foreach ($themes as $theme) {
+        $html = $render("$theme/html/video", $data + array('conf' => $conf));
+        $x = $dom($html);
+        $shown = array();
+        foreach ($play as $line) {
+            $last = $line['info'] ? end($line['info'])['url'] : '';
+            $links = $last === '' ? array() : iterator_to_array($x->query('//a[@href="' . $last . '"]'), false);
+            // 主题 10 靠 is-active 显示面板，其余主题用 hidden 收起
+            $open = array_filter($links, static fn(DOMNode $a): bool => !$x->query('ancestor-or-self::*[@hidden]' . ($theme === 'niuniucms_template10' ? '|ancestor::*[@role="tabpanel"][not(contains(@class, "is-active"))]' : ''), $a)->length);
+            $shown[$line['n']] = array(count($links) > 0, count($open) > 0);
+        }
+        $out[$k]['video'][$theme] = array(
+            'blocked' => str_contains($html, 'template blocked'),
+            'empty' => $x->query('//a[normalize-space(@href)="" and @href]')->length,
+            'tabs' => $texts($x, '//*[@role="tab"]'),
+            'selected' => $texts($x, '//*[@role="tab"][@aria-selected="true"]'),
+            'lit' => $texts($x, '//*[@role="tab"][contains(concat(" ", normalize-space(@class), " "), " is-active ") or contains(concat(" ", normalize-space(@class), " "), " active ")]'),
+            'order' => $x->query('//*[@role="tab"][@tabindex and (@tabindex="0") != (@aria-selected="true")]')->length,
+            'panes' => array_map(static fn(DOMElement $pane): string => ($pane->hasAttribute('hidden') ? 'hidden' : '') . (preg_match('/(?:^|\s)is-active(?:\s|$)/', $pane->getAttribute('class')) ? 'active' : ''), iterator_to_array($x->query('//*[@role="tabpanel" or @data-t1-src-panel or @data-t3-source-pane or @data-t6-src-pane]'), false)),
+            'text' => trim((string)preg_replace('/\s+/u', ' ', $x->document->textContent)),
+            'shown' => $shown,
+            'hero' => array_values(array_unique(array_map(static fn(DOMNode $a): string => $a->getAttribute('href'), iterator_to_array($x->query('//a[contains(@class, "t3-btn-watch") or contains(@class, "t4-btn-crimson") or contains(@class, "t5-btn-gold") or contains(@class, "t6-btn--gold") or contains(@class, "t7-btn-grad") or contains(@class, "t9-btn-primary") or contains(@class, "t10-btn-primary")]'), false)))),
+        );
+        $html = $render("$theme/html/player", $data + array('conf' => $conf, 'user_access' => '1', 'play_from' => $data['first_play_n'], 'play_name' => 'x'));
+        $x = $dom($html);
+        $out[$k]['player'][$theme] = array(
+            'blocked' => str_contains($html, 'template blocked'),
+            'empty' => $x->query('//a[normalize-space(@href)="" and @href]')->length,
+            'lines' => $texts($x, '//a[starts-with(@id, "vodSource-")]'),
+            'current' => $texts($x, '//a[starts-with(@id, "vodSource-")][@aria-current="page" or contains(@class, "selectedOptionCard__") and not(contains(@class, "unselectedOptionCard__"))]'),
+        );
+    }
+}
+echo json_encode($out);
+PHP, $site);
+        foreach ($got as $k => $seen) {
+            $play = $lines[$k];
+            $open = array_filter($play, static fn(array $line): bool => $line['info'] !== array());
+            $first = (int)array_key_first($open);
+            $label = array_values(array_map(static fn(array $line): string => $line['name'], $open));
+            $hidden = array_values(array_map(static fn(array $line): string => $line['name'], array_diff_key($play, $open)));
+            $url = $open ? $play[$first]['url'] : '';
+            $case = ' with lines ' . $json(array_map(static fn(array $line): int => count($line['info']), $play));
+            $is($seen['data'], array(array('', 0, 1), array($url, $open ? $first : 0, $open ? $play[$first]['n'] : 1)), 'VodService::build() for a visitor without and with access' . $case);
+            $is($seen['demo'], implode('', array_map(static fn(array $line): string => "[{$line['n']}" . ($line === $play[$first] ? ' key n' : '') . ']', $open)), 'a template that reads $first_play_key and $first_play_n' . $case);
+            foreach ($themes as $theme) {
+                $view = $seen['video'][$theme];
+                $what = "{$theme}/video.html" . $case;
+                $is(array($view['blocked'], $view['empty']), array(false, 0), "{$what} [blocked, empty links]");
+                foreach ($label as $name) propAssert(str_contains($view['text'], $name), "{$what} does not show {$name}");
+                foreach ($hidden as $name) propAssert(!str_contains($view['text'], $name), "{$what} shows {$name}, which has no episodes");
+                foreach ($open as $line) propAssert($view['shown'][$line['n']][0], "{$what} has no link to the episodes of {$line['name']}");
+                if ($theme !== 'default') {
+                    $n = (int)substr($theme, 18);
+                    $is($view['tabs'], $label, "{$what} line tabs");
+                    $is(array($view['selected'], $view['lit']), $open ? array(array($label[0]), array($label[0])) : array(array(), array()), "{$what} selected tab");
+                    $is($view['order'], 0, "{$what} line tabs whose place in the tab order does not match their state");
+                    $is(array_keys(array_filter($view['shown'], static fn(array $line): bool => $line[1])), $open ? array($play[$first]['n']) : array(), "{$what} lines with a visible panel");
+                    // 没有剧集的线路连面板也不输出；主题 5、6、9、10 的面板另有 is-active（主题 6、10 的样式靠它显示）
+                    $is($view['panes'], array_slice(array_pad(array(in_array($n, array(5, 6, 9, 10), true) ? 'active' : ''), 9, $n === 10 ? '' : 'hidden'), 0, count($open)), "{$what} panels");
+                    if (in_array($n, array(3, 4, 5, 6, 7, 9, 10), true)) $is($view['hero'], $open ? array($url) : ($n === 4 ? array('#t4Episodes') : array()), "{$what} main button");
+                }
+                $view = $seen['player'][$theme];
+                $what = "{$theme}/player.html" . $case;
+                $is(array($view['blocked'], $view['empty'], $view['lines'], $view['current']), array(false, 0, $label, $open ? array($label[0]) : array()), "{$what} [blocked, empty links, lines, current line]");
+            }
+        }
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P100: 快速采集的批次快照、原子更换与清理；播放线路的对齐、合并与切集；源站数据、分类名与评分的归一；同页查重、缓存刷新与回滚计数；
+//       出站请求的总时限、状态码和逐跳检查；上传图片的扩展名、FTP 失败与本地清理、缩略图
+// =========================================================================
+runProperty('P100', 'Pinned collection snapshots, aligned play groups, normalized source rows, same-page dedup and cache refreshes, outbound deadlines and status codes, stored image types, failed FTP uploads and thumbnails', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $private = static function (string $method): ReflectionMethod {
+        $m = new ReflectionMethod(\App\Service\Collection\ApiExecutionService::class, $method);
+        if (PHP_VERSION_ID < 80100) $m->setAccessible(true);
+        return $m;
+    };
+    $u = static fn($n): string => "https://v.example/{$n}.m3u8";
+    $site = sys_get_temp_dir() . '/p100_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site . '/runtime', 0755, true);
+    try {
+        // 1. 新片入库：play_from 最多 255 个字符，放不下的线路整条跳过，后面较短的照样收；地址、服务器和说明与留下的线路逐条对应，写库时不会再被截断
+        $payload = $private('videoRowPayload');
+        for ($i = 0; $i < 30; $i++) {
+            $urls = $servers = $notes = $fit = array();
+            for ($n = $r->range(1, 40); $n > 0; $n--) {
+                $code = 'p' . $r->str(1, $r->pick(array(3, 12, 60)), 'abcdefghij0123456789');
+                if (isset($urls[$code])) continue;
+                $urls[$code] = '第1集$' . $u($code);
+                $servers[$code] = $r->pick(array('', 'no', 'server' . $n));
+                $notes[$code] = $r->pick(array('', '说明', str_repeat('长', $r->range(1, 40))));
+                if (strlen(implode('$$$', array_merge($fit, array($code)))) <= 255) $fit[] = $code;
+            }
+            $item = array('vod_name' => 'x');
+            foreach (array('from' => array_keys($urls), 'url' => $urls, 'server' => $servers, 'note' => $notes) as $k => $list) $item['vod_play_' . $k] = implode('$$$', $list);
+            $row = $payload->invoke(null, $item, 3, $urls, array('filter' => 0));
+            $want = array('play_from' => implode('$$$', $fit), 'play_url' => implode('$$$', array_intersect_key($urls, array_flip($fit))));
+            // 合起来超过 255 个字符时，从最后一条线路起清空
+            foreach (array('play_server' => $servers, 'play_note' => $notes) as $field => $list) {
+                $list = array_values(array_intersect_key($list, array_flip($fit)));
+                for ($k = count($list) - 1; mb_strlen(implode('$$$', $list), 'UTF-8') > 255; $k--) $list[$k] = '';
+                $want[$field] = implode('$$$', $list);
+            }
+            $what = 'a new film with the lines ' . implode(',', array_keys($urls));
+            $is(array_intersect_key($row['arr'], $want), $want, $what);
+            $is(\App\Service\Content\VideoService::fitColumns($row['arr']), $row['arr'], $what . ', cut to the column widths');
+            $is($row['cj_play_from'], array_keys($urls), $what . ', lines offered to a film already stored');
+        }
+
+        // 2. 源站 dl 里的线路名或地址带有 `$$$`、以 `$` 结尾，或夹着入库时会剥掉的引号：后面的线路都不错位
+        $rows = static fn(array $list): array => \App\Service\Collection\ApiExecutionService::normalizeSourceRows($list, 'videolist');
+        $is(array_map(static fn(array $v): array => array($v['vod_play_from'], $v['vod_play_url'], $v['vod_play_server'], $v['vod_play_note']), $rows(array(
+            array('dl' => array('a$$$b' => '第1集$', 'mockm3u8' => '第1集$' . $u(1))),
+            array('dl' => array('x' => '第1集$' . $u(1) . '$$$第2集$' . $u(2), 'y' => '第1集$' . $u(3))),
+            array('vod_play_from' => 'own', 'vod_play_url' => '第1集$' . $u(9), 'dl' => array('$$$' => '第1集$' . $u(1), 'z' => '', 'w' => array('x'), 'q' => null)),
+        ))), array(
+            array('ab$$$mockm3u8', '第1集$#$$$第1集$' . $u(1), 'no$$$no', '$$$'),
+            array('x$$$y', '第1集$' . $u(1) . '#第2集$' . $u(2) . '$$$第1集$' . $u(3), 'no$$$no', '$$$'),
+            array('own', '第1集$' . $u(9), '', ''),
+        ), 'lines built from dl: names, addresses, servers, notes');
+        for ($i = 0; $i < 40; $i++) {
+            $dl = $want = array();
+            for ($n = $r->range(1, 6); $n > 0; $n--) {
+                $key = $r->pick(array('', '$', '$$$', '"', '$"$$')) . 'k' . $n . $r->pick(array('', '$$$', "'", '$$"$'));
+                $dl[$key] = '第1集$' . $u($n) . $r->pick(array('', '#', '#第2集$', '$$$第2集$', '$"$$第2集$' . $u("{$n}-2"), "#第2集$'"));
+                $want['k' . $n] = $u($n);
+            }
+            $arr = $payload->invoke(null, $rows(array(array('vod_name' => 'x', 'dl' => $dl)))[0], 3, $want, array('filter' => 0))['arr'];
+            $seen = array();
+            foreach (\App\Service\Content\VideoService::playData($arr['play_from'], $arr['play_url'], '', 1) as $line) $seen[$line['from']] = $line['info'][0]['play_url'] ?? '';
+            $is($seen, $want, 'first address of each line built from dl ' . $json($dl));
+        }
+
+        // 3. 合并播放地址：先算出结果，和现有地址不同才算更新。第一条线路不在这次的数据里，必须原样保留
+        $mergeUpdates = $private('mergePlayUpdates');
+        $merge = static function (string $from, string $url, string $incoming, string $owner = '', array $owned = array()) use ($mergeUpdates): array {
+            $des = $color = '';
+            $state = array('groups' => $owned);
+            $update = $mergeUpdates->invokeArgs(null, array(array('play_from' => $from, 'play_url' => $url, 'play_server' => '', 'play_note' => ''),
+                array('mockm3u8'), array($incoming), array(''), array(''), array('uprule' => 'a', 'urlrole' => 1), &$des, &$color, $owner, &$state));
+            return array($update, $state['groups']);
+        };
+        $first = '第1集$' . $u(9);
+        $two = '第1集$' . $u(1) . '#第2集$' . $u(2);
+        foreach (array(
+            'a subset of the stored episodes' => array($two, '第1集$' . $u(1), null),
+            'the stored episodes in another order' => array($two, '第2集$' . $u(2) . '#第1集$' . $u(1), null),
+            'no address at all' => array($two, '', null),
+            'the first episode of an empty line' => array('', '第1集$' . $u(1), '第1集$' . $u(1)),
+            'an episode next to an empty segment' => array('第1集$' . $u(1) . '##第2集$' . $u(2), '第3集$' . $u(3), $two . '#第3集$' . $u(3)),
+            'an episode next to a name with an entity' => array('It&#39;s$' . $u(1), '第2集$' . $u(2), 'It&#39;s$' . $u(1) . '#第2集$' . $u(2)),
+        ) as $case => list($old, $incoming, $want)) {
+            list($update) = $merge('first$$$mockm3u8', $first . '$$$' . $old, $incoming);
+            $is($update['play_url'] ?? null, $want === null ? null : $first . '$$$' . $want, "merging {$case}");
+        }
+        // 组尾 `$` 与分隔符之间补的 `#` 不是内容
+        $is($merge('mockm3u8$$$first', $two . '#第3集$#$$$' . $first, $two . '#第3集$')[0], array(), 'merging a line that is still waiting for its last address');
+        // 放不下的线路不登记归属；源站没给地址时归属保持原样
+        $owner = hash('sha256', "demo\0" . 1);
+        $hd = 'HD$' . $u(1);
+        $full = implode('$$$', array_map(static fn(int $n): string => str_pad('p' . $n, 20, 'x'), range(1, 11)));
+        $is($merge($full, implode('$$$', array_fill(0, 11, $hd)), $hd, $owner), array(array(), array()), 'a line that does not fit: update, ownership');
+        list($update, $owned) = $merge('first', $hd, $hd, $owner);
+        $is(array($update['play_from'] ?? '', array_keys($owned)), array('first$$$mockm3u8', array('mockm3u8')), 'a line that fits: play_from, ownership');
+        $is($merge('first$$$mockm3u8', $hd . '$$$' . $hd, '', $owner, $owned), array(array(), $owned), 'an owned line sent without an address: update, ownership');
+
+        // 4. 播放页切集：集名里的 `&#39;` 不是分集符，显示时也不再转义一次；尖括号和引号照常转义，地址末尾的 `&` 不影响切集
+        $line = \App\Service\Content\VideoService::playData('mockm3u8', 'It&#39;s$' . $u(1) . '#&#x4E2D;文$' . $u(2) . '#<b>"3"$' . $u(3) . '?a=1&#第4集$' . $u(4), '', 7)[0];
+        $is(array_map(static fn(array $ep): array => array($ep['name'], $ep['play_url']), $line['info']),
+            array(array('It&#39;s', $u(1)), array('&#x4E2D;文', $u(2)), array('&lt;b&gt;&quot;3&quot;', $u(3) . '?a=1&'), array('第4集', $u(4))), 'episodes whose names contain entities');
+
+        // 5. 豆瓣分：库里读回的是 "8.0"，采集来的可能是 8、8.0 或 "8"，同一个分数不算差异；分数真变了仍要报
+        $import = \App\Service\Collection\ApiImportService::class;
+        for ($n = 0; $n <= 99; $n++) {
+            $stored = array('douban_score' => sprintf('%.1f', $n / 10));
+            foreach (array($n / 10, (string)($n / 10), $stored['douban_score']) as $sent) {
+                $new = array('douban_score' => $import::fastDbBuildVodRow(array('vod_douban_score' => $sent), 3)['douban_score']);
+                $is(array($new, $import::fastDbDiffFields($stored, $new), $import::fastDbDiffSnapshot($stored, $new), $import::fastDbDiffFields($stored, array('douban_score' => (float)$sent))),
+                    array($stored, array(), array(), array()), 'score ' . $json($sent) . ' from the source against ' . $json($stored) . ': row, changed fields, snapshot, changed fields for a float');
+            }
+            $is($import::fastDbDiffFields($stored, array('douban_score' => sprintf('%.1f', ($n + 1) % 100 / 10))), array('豆瓣分'), 'a score that changed from ' . $stored['douban_score']);
+        }
+
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            // 6~9 共用的引导：商店清单、下载、改名、剩余内存和清缓存换成可观察的桩，入库、建批次、清理都是真实代码
+            $boot = $dbBoot . <<<'PHP'
+use App\Service\Collection\ApiExecutionService as Api;
+use App\Service\Collection\ApiImportService as Import;
+class Cloud
+{
+    public static function codes($cacheOnly = false) { return array('api' => $GLOBALS['store'] ?? array()); }
+    public static function cloudPayload($cacheOnly = false) { return self::codes(); }
+    public static function storeBase() { return 'https://store.example/'; }
+    public static function storeUrl($url) { return $url; }
+}
+class Main extends Db // 读写都走主库
+{
+    public int $commitFails = 0;      // 接下来几次提交失败，而且事务还开着
+    public array $versions = array(); // 每次提交时的整页缓存版本
+    protected function getReadLink(): ?PDO { return $this->connect(); }
+    public function commit(): bool
+    {
+        $this->versions[] = cache_get('page_content_ver');
+        return $this->commitFails-- > 0 ? false : parent::commit();
+    }
+}
+class_alias('Cloud', 'App\Service\System\CloudOpsService');
+class_alias('Quiet', 'App\Service\System\ContentSchema');
+require_once "$root/core/model/art.php";
+function tag_format(&$row) {}
+eval('namespace App\Service\Collection\Traits;
+function http_download_to_file($url, $dest, ...$more) { file_put_contents($dest, $GLOBALS["remote"]); return array("ok" => true, "error" => "ok"); }
+function rename($from, $to) { return isset($GLOBALS["rename"]) ? $GLOBALS["rename"]($from, $to) : \rename($from, $to); }
+function memory_headroom() { return $GLOBALS["headroom"] ?? \memory_headroom(); }
+function https_request($url, ...$more) { return $GLOBALS["fetch"]($url); }
+function page_cache_bump($force = false) { $GLOBALS["calls"][] = "bump"; return true; }
+function content_cache_delete($prefix, $ids) { $GLOBALS["calls"][] = $prefix . implode(",", (array)$ids); }
+namespace App\Service\Collection;
+function https_request($url, $post = "", $cookie = "", $timeout = 30, $ms = 0, $maxBytes = 0, $context = "", &$httpStatus = null) { $httpStatus = 200; return $GLOBALS["fetch"]($url); }');
+$film = static fn(int $id, string $name, array $more = array()): array => $more + array('vod_id' => $id, 'type_id' => 1, 'type_name' => '电影', 'vod_name' => $name, 'vod_year' => 2020, 'vod_play_from' => 'mockm3u8', 'vod_play_url' => "第1集\$https://v.example/{$id}.m3u8");
+$many = array_map(static fn(int $n): string => str_pad('line' . $n, 22, 'x'), range(1, 12)); // 只放得下 10 条
+$conf0 = array(
+    'cloud_api' => 'https://store.example/', 'tag_num' => 5, 'api_api' => array('vod' => array('uprule' => 'a', 'urlrole' => 0)),
+    'vodplayer' => array_fill_keys(array_merge(array('mockm3u8'), $many), array('status' => '1', 'from' => 'x', 'show' => 'x')),
+    'api' => array('demo' => array('api' => 'https://src.example/api', 'code' => 'demo', 'model' => 0)),
+    'bind' => array('demo' => array(1 => array('cid' => 3, 'name' => '电影', 'unique' => true), 2 => array('cid' => 4, 'name' => '剧集', 'unique' => true)), 'news' => array('资讯' => 5)),
+);
+$n0 = ' INTEGER NOT NULL DEFAULT 0';
+$ddl = $cateDdl . "; INSERT INTO nn_cate (cid, name, model) VALUES (4, '剧集', 0); ALTER TABLE nn_cate ADD seo_title TEXT; ALTER TABLE nn_cate ADD seo_key TEXT; ALTER TABLE nn_cate ADD seo_des TEXT"
+    . "; INSERT INTO nn_kv (k, v) VALUES ('vod_origin_schema_v2', '1'), ('article_tag_schema_v1', '{\"done\":1}')"
+    . '; CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, ' . implode(" TEXT NOT NULL DEFAULT '', ", array_diff(\App\Service\Content\VideoService::allColumns(), array('vid'))) . " TEXT NOT NULL DEFAULT '')"
+    . '; CREATE TABLE nn_vod_vid (vid INTEGER PRIMARY KEY, cid INTEGER); CREATE TABLE nn_vod_sticky (vid INTEGER PRIMARY KEY, cid INTEGER); CREATE TABLE nn_vod_category_guard (vid INTEGER PRIMARY KEY, alias TEXT, cid INTEGER, updated_at INTEGER)'
+    . "; CREATE TABLE nn_vod_origin (source TEXT, remote_id INTEGER, vid INTEGER, alias TEXT, type_id INTEGER, type_name TEXT, type_path TEXT, suggested_cid$n0, source_year TEXT, source_douban_id INTEGER, excluded$n0, mismatch$n0, verified$n0, checked_at$n0, PRIMARY KEY (source, remote_id, vid))"
+    . "; CREATE TABLE nn_api_import_batch (id INTEGER PRIMARY KEY, source_code TEXT, source_name TEXT, uid INTEGER, note TEXT, status$n0, limit_num$n0, last_page$n0, processed_num$n0, imported_num$n0, updated_num$n0, duplicate_num$n0, total_num$n0, create_date$n0, finish_date$n0, rollback_date$n0, rollback_num$n0)"
+    . "; CREATE TABLE nn_api_import_batch_item (id INTEGER PRIMARY KEY, batch_id INTEGER, vid$n0, cid$n0, vod_name TEXT, action_type TEXT, result_status TEXT, diff_fields TEXT, diff_snapshot TEXT, update_scope TEXT NOT NULL DEFAULT '', create_date$n0)"
+    . '; CREATE TABLE nn_art (aid INTEGER PRIMARY KEY, cid INTEGER, name TEXT, pic TEXT, content TEXT, views INTEGER, create_date INTEGER, tag TEXT); CREATE TABLE nn_art_aid (aid INTEGER PRIMARY KEY, cid INTEGER)'
+    . "; CREATE TABLE nn_tag (tagid INTEGER PRIMARY KEY, name TEXT, count$n0); CREATE TABLE nn_tag_art (tagid INTEGER, aid INTEGER, PRIMARY KEY (tagid, aid)); CREATE TABLE nn_tag_id (id INTEGER PRIMARY KEY, tagid INTEGER, vid INTEGER)"
+    . '; CREATE TABLE nn_recycle (id INTEGER PRIMARY KEY, type TEXT, target_id INTEGER, data TEXT, uid INTEGER, create_date INTEGER)';
+$start = static function () use ($fresh, $setConf, $conf0, $ddl): Main {
+    $setConf($conf0);
+    $fresh($ddl);
+    App::set('db', $db = new Main(0));
+    return $db;
+};
+$try = static function (callable $work) { try { return $work(); } catch (Throwable $e) { return $e->getMessage(); } };
+$out = array();
+
+PHP;
+            // 6. 快速采集的批次只读自己的快照副本，中途刷新不影响它；换文件靠改名一步完成，换不上就保留原来的；改名、留副本、存批次都在锁内；清理只删确定没用的
+            $got = $runChildPhp($boot . <<<'PHP'
+$dir = $site . '/runtime/';
+$db = $start();
+$pdo = $db->connect();
+$v = $tags = array();
+foreach (array('v1' => array('甲', 0), 'v2' => array('乙', 10), 'v3' => array('丙', 20)) as $k => list($name, $base)) {
+    $v[$k] = json_encode(array('list' => array_map(static fn(int $i): array => $film($base + $i, $name . $i), range(1, 5))));
+    $tags[hash('sha256', $v[$k])] = $k;
+}
+$files = static fn(): array => array_map(static fn(string $name): string => strtr($name, $tags), array_values(array_diff(scandir($dir), array('.', '..', 'fastdb.lock'))));
+$live = static fn(): string => strtr(hash_file('sha256', $dir . 'demo.json'), $tags);
+$copy = static fn(string $k): string => $dir . 'fastdb_demo_' . hash('sha256', $v[$k]) . '.json';
+$prepare = static fn() => $try(static fn() => (int)Import::prepare('demo', 2, 'skip', 'all', 1, false, false)['batch_id']);
+$run = static fn(int $id, int $page) => $try(static function () use ($id, $page) { $res = Import::fastDbRun('demo', $page, 2, $id); return $res['status'] . ' ' . $res['inserted']; });
+$refresh = static function (string $to) use ($try, $v) { $GLOBALS['remote'] = $v[$to]; return $try(static fn() => count(Import::fastDbLoadList('demo', true, true))); };
+
+// 导到一半：先刷新成新数据，再把当前快照写坏
+file_put_contents($dir . 'demo.json', $v['v1']);
+$id = $prepare();
+$out['refreshed'] = array($run($id, 1), $refresh('v2'), $files());
+file_put_contents($dir . 'demo.json', '{"list":[');
+array_push($out['refreshed'], $run($id, 2), $run($id, 3), $files(), $pdo->query('SELECT name FROM nn_vod ORDER BY vid')->fetchAll(PDO::FETCH_COLUMN));
+
+// 副本没了：当前快照还是原来那份就继续，并补上副本；已经换掉就停下，换回来能接着导。副本内容不对时不用它
+file_put_contents($dir . 'demo.json', $v['v2']);
+$id = $prepare();
+unlink($copy('v2'));
+$out['copy lost'] = array($run($id, 1), $files());
+unlink($copy('v2'));
+array_push($out['copy lost'], $refresh('v3'), $run($id, 2));
+file_put_contents($dir . 'demo.json', $v['v2']);
+$out['copy lost'][] = $run($id, 2);
+file_put_contents($copy('v2'), '{"list":[{}]}');
+array_push($out['copy lost'], $run($id, 3), $files());
+
+// 升级前建的批次：摘要按 json_encode($items) 计算，也没有副本
+$id = $prepare();
+unlink($copy('v2'));
+$state = json_decode($pdo->query("SELECT v FROM nn_kv WHERE k = 'api_batch_state_$id'")->fetchColumn(), true);
+$state['digest'] = hash('sha256', json_encode(json_decode($v['v2'], true)['list']));
+$pdo->prepare("UPDATE nn_kv SET v = ? WHERE k = 'api_batch_state_$id'")->execute(array(json_encode($state)));
+$out['old digest'] = array($run($id, 1), $refresh('v1'), $run($id, 2), $run($id, 3), $files());
+
+// 改名失败：不碰当前快照，不留半成品，也不建批次
+$rename = static fn(): bool => false;
+$count = static fn(): int => (int)$pdo->query('SELECT count(*) FROM nn_api_import_batch')->fetchColumn();
+$before = $count();
+$out['cannot replace'] = array($refresh('v2'), $live(), $files());
+touch($dir . 'demo.json', time() - 7200); // 过期了会自动刷新
+clearstatcache();
+array_push($out['cannot replace'], $try(static fn() => Import::fastDbLoadList('demo', true)[0]['vod_name']), $prepare(), $count() - $before);
+unlink($dir . 'demo.json');
+array_push($out['cannot replace'], $refresh('v2'), $files());
+
+// 换快照、留副本、存批次时，别的进程拿不到锁；做完就放开
+$locked = static function () use ($dir): bool {
+    $h = fopen($dir . 'fastdb.lock', 'c');
+    $free = flock($h, LOCK_EX | LOCK_NB);
+    fclose($h);
+    return !$free;
+};
+$held = array();
+$rename = static function (string $from, string $to) use ($locked, &$held): bool { $held[] = basename($to) === 'demo.json' ? 'refresh' : 'copy'; $held[] = $locked(); return rename($from, $to); };
+$db->before = static function (string $sql) use ($locked, &$held): bool {
+    if (preg_match('/^INSERT INTO \W?nn_api_import_batch\b/', $sql)) array_push($held, 'batch', $locked());
+    return true;
+};
+$out['lock'] = array($refresh('v2'), is_int($prepare()), $held, $locked());
+$db->before = $rename = null;
+$pdo->exec('UPDATE nn_api_import_batch SET status = 1');
+
+// 剩余内存放不下：不读，或读进来也不解码
+file_put_contents($dir . 'demo.json', $v['v1']);
+Import::fastDbGc();
+foreach (array(1000, strlen($v['v2']) + 1000) as $headroom) $out['memory'][] = $refresh('v2');
+$headroom = null;
+array_push($out['memory'], $live(), $files());
+
+// 清理：在事务里或查不到批次时一个都不删；刷新时只删没有批次引用的副本、中断的下载，以及能重新下载、一天没刷新、没有批次在用的旧快照
+$a = str_repeat('a', 64);
+$b = str_repeat('b', 64);
+foreach (array("fastdb_demo_$a.json" => 0, "fastdb_busy_$b.json" => 48, 'demo.json.dl.7.0a1b2c3d.tmp' => 2, 'demo.json.dl.7.0a1b2c3d.tmp.0a1b2c3d4e5f.part' => 2, 'demo.json.dl.8.0a1b2c3d.tmp' => 0,
+    'old.json' => 48, 'mine.json' => 48, 'busy.json' => 48, 'recent.json' => 2, 'fastdb_notes.json' => 48, 'site.lock' => 48) as $name => $hours) {
+    file_put_contents($dir . $name, '{}');
+    touch($dir . $name, time() - $hours * 3600);
+}
+$pdo->exec("INSERT INTO nn_api_import_batch (id, source_code, status) VALUES (90, 'busy', 0); INSERT INTO nn_kv (k, v) VALUES ('api_batch_state_90', '{\"digest\":\"$b\"}')");
+$store = array('old' => array('fast_down' => '/old.json'), 'mine' => array('api' => 'https://mine.example/'), 'busy' => array('fast_down' => '/busy.json'), 'recent' => array('fast_down' => '/recent.json'));
+$all = $files();
+$db->beginTransaction();
+$out['cleanup'][] = Import::fastDbGc(array('old'));
+$db->rollBack();
+$pdo->exec('ALTER TABLE nn_api_import_batch RENAME TO gone');
+$out['cleanup'][] = Import::fastDbGc(array('old'));
+$pdo->exec('ALTER TABLE gone RENAME TO nn_api_import_batch');
+$out['cleanup'][] = $files() === $all;
+$refresh('v1');
+$out['cleanup'][] = array_values(array_diff($all, $files()));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+            $is($got['refreshed'], array('progress 2', 5, array('demo.json', 'fastdb_demo_v1.json'), 'progress 2', 'done 1', array('demo.json'), array('甲1', '甲2', '甲3', '甲4', '甲5')), 'a batch whose source is refreshed halfway: page 1, items refreshed, files, page 2, page 3, files, films');
+            $is($got['copy lost'], array('progress 2', array('demo.json', 'fastdb_demo_v2.json'), 5, '快速采集数据已变化，已导入内容保留；请重新创建批次', 'progress 2', 'done 1', array('demo.json')), 'a batch whose copy is lost: page 1, files, items refreshed, page 2, page 2 with the data back, page 3 with a damaged copy, files');
+            $is($got['old digest'], array('progress 0', 5, 'progress 0', 'done 0', array('demo.json')), 'a batch created before the upgrade: page 1, items refreshed, page 2, page 3, files');
+            $is($got['cannot replace'], array('快速采集数据已下载，但无法写入 runtime 目录，请检查目录权限和磁盘空间', 'v1', array('demo.json'), '甲1', '无法保存本批次的快照副本，请检查 runtime 目录是否可写、磁盘空间是否足够', 0, '快速采集数据已下载，但无法写入 runtime 目录，请检查目录权限和磁盘空间', array()),
+                'a rename that fails: forced refresh, current snapshot, files, first item after an automatic refresh, new batch, batches added, refresh without a snapshot, files');
+            $is($got['lock'], array(5, true, array('refresh', true, 'copy', true, 'batch', true), false), 'snapshot lock: items refreshed, batch created, steps and whether the lock was held, lock held afterwards');
+            foreach (array(0, 1) as $k) propAssert(str_contains((string)$got['memory'][$k], '剩余内存不足以读取'), 'a snapshot that does not fit in memory: ' . $json($got['memory'][$k]));
+            $is(array_slice($got['memory'], 2), array('v1', array('demo.json')), 'after a snapshot that does not fit in memory: current snapshot, files');
+            $is($got['cleanup'], array(0, 0, true, array('demo.json.dl.7.0a1b2c3d.tmp', 'demo.json.dl.7.0a1b2c3d.tmp.0a1b2c3d4e5f.part', 'fastdb_demo_' . str_repeat('a', 64) . '.json', 'old.json')), 'files cleaned up inside a transaction, without the batch table, files unchanged so far, files removed by a refresh');
+
+            // 解码时内存耗尽会直接中断请求：半成品由收尾函数删除。这份数据通过了预先估算，真正解码时才超
+            $got = $runChildPhp($boot . <<<'PHP'
+foreach (array('display_errors' => '0', 'log_errors' => '0', 'memory_limit' => '64M') as $k => $set) ini_set($k, $set);
+$setConf($conf0);
+$remote = '{"list":[' . str_repeat('{"a":1},', 300000) . '{"a":1}]}';
+register_shutdown_function(static function (): void {
+    echo json_encode(array(str_contains((string)(error_get_last()['message'] ?? ''), 'Allowed memory size'), count(glob($GLOBALS['site'] . '/runtime/oom.json.dl.*.tmp'))));
+});
+Import::fastDbLoadList('oom', true, true);
+PHP, $site);
+            $is($got, array(true, 1), 'a snapshot that exhausts the memory while decoding: fatal error, half-finished file at that moment');
+            $is(glob($site . '/runtime/oom.json*'), array(), 'files left after the memory ran out');
+
+            // 7. 视频入库：同页后面的条目按更新后的数据匹配；没有改动的影片不清缓存；来源待确认单独记状态；线路放不下时有提示，再次采集不算变化
+            $got = $runChildPhp($boot . <<<'PHP'
+use App\Service\Collection\ApiBatchItemService as Items;
+use App\Service\Collection\ApiBatchService as Batch;
+$seed = static function (array $films) use (&$db, $start): void {
+    $db = $start();
+    foreach ($films as list($cid, $item, $verified)) {
+        $row = array('vid' => $item['vod_id'], 'cid' => $cid, 'alias' => 'a' . $item['vod_id'], 'name' => $item['vod_name'], 'vod_id' => $item['vod_id'], 'year' => $item['vod_year'], 'douban_score' => '8.0', 'play_from' => $item['vod_play_from'], 'play_url' => $item['vod_play_url']);
+        foreach (array('vod' => $row, 'vod_vid' => array('vid' => $row['vid'], 'cid' => $cid), 'vod_origin' => array('source' => 'demo', 'remote_id' => $row['vid'], 'vid' => $row['vid'], 'alias' => $row['alias'], 'verified' => $verified)) as $table => $data) {
+            $db->connect()->prepare("INSERT INTO nn_$table (" . implode(',', array_keys($data)) . ') VALUES (' . implode(',', array_fill(0, count($data), '?')) . ')')->execute(array_values($data));
+        }
+    }
+};
+$import = static function (array $items, string $mode): array {
+    $GLOBALS['calls'] = $rows = array();
+    $version = cache_get('page_content_ver');
+    $lines = Api::importVideoData(array('data' => $items), 'demo', array('mode' => $mode, 'scope' => 'all'), static function (array $receipts) use (&$rows) { $rows = $receipts; });
+    return array(array_map(static fn(array $row): array => array($row['vod_name'], $row['action_type'], $row['result_status'], (int)$row['vid'], (int)$row['cid']), $rows), $GLOBALS['calls'], cache_get('page_content_ver') === $version, array_map('strip_tags', $lines));
+};
+$table = static fn(string $sql): array => App::get('db')->connect()->query($sql)->fetchAll(PDO::FETCH_NUM);
+$more = array('vod_play_url' => '第1集$https://v.example/2.m3u8#第2集$https://v.example/2-2.m3u8');
+$three = array(array(3, $film(1, '旧片'), 1), array(3, $film(2, '续集'), 1), array(3, $film(5, '待确认'), 0));
+$items = array($film(1, '旧片', array('vod_douban_score' => 8)), $film(2, '续集', $more), $film(5, '待确认'));
+
+$seed($three);
+$out['skip'] = array_slice($import($items, 'skip'), 0, 3);
+$out['skip with a new film'] = array_slice($import(array($items[0], $film(6, '新片')), 'skip'), 0, 3);
+$out['update'] = array_slice($import($items, 'update'), 0, 3);
+$seed($three);
+file_put_contents($site . '/runtime/demo.json', json_encode(array('list' => $items)));
+$preview = Import::fastDbPreview('demo');
+$out['preview'] = array($preview['unchanged'], $preview['updatable'], $preview['origin_pending'], $preview['unbound'], array_column($preview['samples']['origin_pending'], 'vod_name'));
+
+// 《丁》从剧集改到电影后，同页的另一部同名剧集不能再匹配到它
+$pair = array($film(3, '丁'), $film(77, '丁', array('type_id' => 2, 'type_name' => '剧集')));
+$seed(array(array(4, $film(3, '丁'), 1)));
+$out['moved preview'] = array_column(Api::previewFastVideoData($pair, 'demo', 'all'), 'status');
+$out['moved'] = array($import($pair, 'update')[0], array_map('array_values', $table('SELECT vid, cid, play_url FROM nn_vod ORDER BY vid')), $table('SELECT cid, videos FROM nn_cate WHERE cid IN (3, 4) ORDER BY cid'));
+
+$seed(array());
+$wide = $film(8, '多线路', array('vod_play_from' => implode('$$$', $many), 'vod_play_url' => implode('$$$', array_map(static fn(string $code): string => "第1集\$https://v.example/$code.m3u8", $many))));
+$first = $import(array($wide), 'update');
+$out['too many lines'] = array($first[3], $table("SELECT (length(play_from) - length(replace(play_from, '\$\$\$', ''))) / 3 + 1, (length(play_url) - length(replace(play_url, '\$\$\$', ''))) / 3 + 1 FROM nn_vod"), array_slice($import(array($wide), 'update'), 0, 2));
+
+// 回滚：导入后被人工删掉的那部不算在内
+$seed(array(array(3, $film(1, '一'), 1), array(3, $film(2, '二'), 1), array(3, $film(3, '三'), 1)));
+$db->connect()->exec("INSERT INTO nn_api_import_batch (id, source_code, status) VALUES (50, 'demo', 1), (60, 'demo', 1); DELETE FROM nn_vod WHERE vid = 2;"
+    . "INSERT INTO nn_api_import_batch_item (batch_id, vid, cid, vod_name, action_type, result_status) VALUES (50, 1, 3, '一', 'create', 'create'), (50, 2, 3, '二', 'create', 'create'), (50, 3, 3, '三', 'create', 'create'), (60, 0, 0, '甲', 'skip', 'origin_pending'), (60, 0, 0, '乙', 'skip', 'origin_pending'), (60, 0, 0, '丙', 'skip', 'unbound')");
+$res = Batch::rollbackRaw(50);
+$out['rollback'] = array($res['code'], $res['rollback_num'] ?? $res['message'], $table('SELECT status, rollback_num FROM nn_api_import_batch WHERE id = 50'), $table('SELECT count(*) FROM nn_vod'));
+$stats = Items::skipBreakdownBatch(array(60))[60];
+$out['pending'] = array($stats['dominant_label'], array_map(static fn(array $badge): array => array($badge['label'], $badge['count'], Items::paginateFiltered(60, array('action_type' => $badge['filter']))['total']), $stats['items']));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+            $pending = array('待确认', 'skip', 'origin_pending', 0, 0);
+            $is($got['skip'], array(array(array('旧片', 'skip', 'unchanged', 1, 3), array('续集', 'skip', 'skipped_update', 2, 3), $pending), array(), true), 'new films only, page without any: receipts, caches cleared, page cache version kept');
+            $is($got['skip with a new film'], array(array(array('旧片', 'skip', 'unchanged', 1, 3), array('新片', 'create', 'create', 6, 3)), array('bump'), true), 'new films only, page with one: receipts, caches cleared, page cache version kept by the repositories');
+            $is($got['update'], array(array(array('旧片', 'skip', 'unchanged', 1, 3), array('续集', 'update', 'update', 2, 3), $pending), array('vod_2', 'bump'), true), 'new and changed films: receipts, caches cleared, page cache version kept by the repositories');
+            $is($got['preview'], array(1, 1, 1, 0, array('待确认')), 'preview: unchanged, updatable, waiting for confirmation, unbound, samples waiting for confirmation');
+            $is($got['moved preview'], array('updatable', 'importable'), 'preview of a film that changes category and a namesake in its old category');
+            $is($got['moved'], array(array(array('丁', 'update', 'update', 3, 3), array('丁', 'create', 'create', 4, 4)), array(array(3, '3', '第1集$' . $u(3)), array(4, '4', '第1集$' . $u(77))), array(array(3, 1), array(4, 1))), 'a film that changes category and a namesake in its old category: receipts, films, category counts');
+            $is($got['too many lines'], array(array('1、多线路 OK 线路数已达上限'), array(array(10, 10)), array(array(array('多线路', 'skip', 'unchanged', 1, 3)), array())), 'a film with 12 long lines: message, stored lines and address groups, importing it again');
+            $is($got['rollback'], array(0, 2, array(array(2, 2)), array(array(0))), 'rolling back three films of which one is already gone: code, count returned, status and count stored, films left');
+            $is($got['pending'], array('来源待确认', array(array('未绑定分类', 1, 1), array('来源待确认', 2, 2))), 'a batch with films waiting for confirmation: main reason, badges with their counts and filtered rows');
+
+            // 8. 文章入库：一篇提交失败只丢这一篇，不影响后面的；整页缓存在全部提交之后刷新一次。严格模式提交失败时什么都不留，也不刷新
+            $got = $runChildPhp($boot . <<<'PHP'
+$_SERVER['time'] = time();
+foreach (array('one commit fails' => array(1, false), 'all committed' => array(0, false), 'strict' => array(0, true), 'strict, the commit fails' => array(1, true)) as $case => list($fails, $strict)) {
+    $db = $start();
+    cache_set('page_content_ver', 'before', 0);
+    $calls = array();
+    $db->commitFails = $fails;
+    $rows = array_map(static fn(string $name): array => array('type_name' => '资讯', 'art_name' => $name, 'art_pic' => '', 'art_content' => '正文'), array('一', '二', '三'));
+    $lines = $try(static fn() => array_map('strip_tags', Api::importArtData(array('data' => $rows), 'news', $strict)));
+    $pdo = $db->connect();
+    $out[$case] = array($lines, $pdo->query('SELECT name FROM nn_art ORDER BY aid')->fetchAll(PDO::FETCH_COLUMN),
+        array_map('intval', $pdo->query('SELECT (SELECT count(*) FROM nn_art_aid), (SELECT arts FROM nn_cate WHERE cid = 5), (SELECT count FROM nn_tag)')->fetch(PDO::FETCH_NUM)),
+        $db->inTransaction(), array_unique($db->versions), cache_get('page_content_ver'), $calls);
+}
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+            foreach (array(
+                'one commit fails' => array(array('1、一 ERR', '2、二 OK', '3、三 OK'), array('二', '三'), array(2, 2, 2), array('art_1', 'art_2', 'bump')),
+                'all committed' => array(array('1、一 OK', '2、二 OK', '3、三 OK'), array('一', '二', '三'), array(3, 3, 3), array('art_1', 'art_2', 'art_3', 'bump')),
+                'strict' => array(array('1、一 OK', '2、二 OK', '3、三 OK'), array('一', '二', '三'), array(3, 3, 3), array('art_1', 'art_2', 'art_3', 'bump')),
+                'strict, the commit fails' => array('文章采集提交失败，请重试当前页', array(), array(0, 0, 0), array()),
+            ) as $case => list($lines, $names, $counts, $calls)) {
+                $is($got[$case], array($lines, $names, $counts, false, array('before'), 'before', $calls), "article import, {$case}: messages, articles, [index rows, category count, tag count], transaction left open, page cache versions at each commit and afterwards, caches cleared at the end");
+            }
+
+            // 9. 源站数据：响应带 BOM 也能读；分类列表里的坏条目不会中断绑定；带斜杠的分类建成去掉斜杠的名称并能自动绑定，没有名称的不建
+            $got = $runChildPhp($boot . <<<'PHP'
+$db = $start();
+$fetch = static fn(string $url): string => "\xEF\xBB\xBF" . json_encode(array('page' => 1, 'pagecount' => 3, 'limit' => 20, 'total' => 41, 'list' => array($film(1, '甲'))));
+$method = new ReflectionMethod(Api::class, 'fetchJson');
+if (PHP_VERSION_ID < 80100) $method->setAccessible(true);
+$page = $method->invoke(null, 'https://src.example/api', '', 1, '', 'videolist');
+$out['bom'] = array($page['code'], $page['page']['pagecount'] ?? null, array_column($page['data'] ?? array(), 'vod_name'));
+$bad = array('x', null, array('type_name' => array('a')), array('type_id' => 9), array('type_name' => null));
+$fetch = static fn(string $url): string => json_encode(array('class' => str_contains($url, 'ac=list') ? array_merge($bad, array(array('type_id' => 1, 'type_name' => '资讯'))) : $bad));
+$out['classes'] = Api::fetchSourceClassList('https://src.example/api');
+cache_set('api_cls_v2:late', array_merge($bad, array(array('type_name' => '资讯'), array('type_name' => 2024))), 3600);
+$bound = static fn(string $code) => json_decode((string)$db->connect()->query("SELECT v FROM nn_kv WHERE k = 'bind'")->fetchColumn(), true)[$code] ?? null;
+$out['auto bind'] = array($try(static fn() => \App\Service\Collection\ApiArtService::autoBindAll('late', 'https://late.example/api')['success']), $bound('late'));
+
+$db->connect()->exec("INSERT INTO nn_cate (cid, name, model) VALUES (20, '科幻/奇幻', 0)"); // 以前建的，名称里有斜杠
+$store = array('shop' => array('api' => 'https://shop.example/api', 'name' => '商店'));
+$named = array(array(1, 0, '动作/冒险'), array(3, 0, '<b>剧情</b>'), array(4, 0, '科幻/奇幻'), array(11, 1, '警匪/悬疑'));
+$blank = array(array(2, 0, ' / '), array(12, 1, ''), array(21, 2, '孤儿'), array(31, 3, ' '));
+// 分类目录接口给出完整的分类树，普通采集接口里还混着没有名称的分类
+$fetch = static fn(string $url): string => json_encode(array('class' => array_map(static fn(array $c): array => array('type_id' => $c[0], 'type_pid' => $c[1], 'type_name' => $c[2]),
+    str_contains($url, '/fapi/type/') ? $named : array_merge($blank, $named))));
+$cates = static fn(): array => $db->connect()->query('SELECT c.name, c.category, p.name FROM nn_cate c LEFT JOIN nn_cate p ON p.cid = c.cup WHERE c.cid >= 20 ORDER BY c.cid')->fetchAll(PDO::FETCH_NUM);
+foreach (array('first', 'again') as $k) {
+    $setConf($conf0);
+    $db->connect()->exec("DELETE FROM nn_kv WHERE k IN ('api', 'bind', 'vodplayer')");
+    $res = $try(static fn() => Import::fastCat('shop', true, false));
+    $out['categories'][$k] = array($res, array_map(static fn(array $b): array => array($b['cid'], $b['name']), $bound('shop') ?? array()), $cates());
+}
+$type = array('type' => 1, 'model' => 1, 'display' => 0, 'nav_display' => 1, 'create_date' => 0, 'alias' => '');
+Import::buildCategoryTree(array(0 => array('x', array('type_id' => 1, 'type_name' => '时政/要闻'), array('type_id' => 2, 'type_name' => array('a')))), $type, null, true);
+$out['article category'] = array_slice($cates(), count($out['categories']['again'][2]));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+            $is($got['bom'], array(1, 3, array('甲')), 'a page that starts with a BOM: code, pages, films');
+            $is($got['classes'], array(array('type_id' => 1, 'type_name' => '资讯')), 'class list whose first response has no usable row');
+            $is($got['auto bind'], array(true, array('资讯' => 5)), 'binding a cached class list with malformed rows: success, stored binding');
+            $tree = array(array('科幻/奇幻', 0, null), array('动作冒险', 1, null), array('警匪悬疑', 0, '动作冒险'), array('剧情', 0, null));
+            foreach ($got['categories'] as $k => list($result, $bound, $created)) {
+                $is($created, $tree, "categories created from the class list, {$k}: name, kind, parent");
+                // 以前建的「科幻/奇幻」照旧保留、不另建重复分类；它的名称对不上，要改名或手动绑定
+                $is(array($result, $bound), array(array('bound' => 3, 'skipped' => 5), array(1 => array(21, '动作/冒险'), 11 => array(22, '警匪/悬疑'), 3 => array(23, '<b>剧情</b>'))), "categories bound to the class list, {$k}: counts, stored binding");
+            }
+            $is($got['article category'], array(array('时政/要闻', 0, null)), 'article categories created');
+        }
+
+        // 10. 出站请求：相对跳转的解析，以及真实的 http.php 连本机临时服务。临时服务的两个端口当作两个来源；域名解析换成固定结果，
+        //     系统自己解析不了这些域名，所以请求能到达临时服务，就说明那一跳固定的正是检查过的地址
+        foreach (array(
+            array('http://[::1]:8080/a/b', '/c', 'http://[::1]:8080/c'),
+            array('https://site.example:8443/a/b.html?x=/y/z', 'c.jpg', 'https://site.example:8443/a/c.jpg'),
+            array('https://site.example/a', 'HTTP://other.example/x', 'HTTP://other.example/x'),
+            array('/a/b', '/c', '/c'),
+            array('', 'c.jpg', 'c.jpg'),
+        ) as list($base, $to, $want)) $is(http_url_resolve($base, $to), $want, "{$to} redirected from '{$base}'");
+        if (extension_loaded('curl') && function_exists('stream_socket_server')) {
+            $got = $runChildPhp(<<<'PHP'
+putenv('no_proxy=*');
+// 临时服务一次应答一个请求，按 [端口序号, 方法, 地址, Cookie, Authorization, 正文, 是否多出 X-Evil 头] 记下来；怎么应答由地址里的参数决定。标准输入关闭时退出
+file_put_contents($site . '/server.php', <<<'SERVER'
+<?php
+$watch = array(stream_socket_server('tcp://127.0.0.1:0'), stream_socket_server('tcp://127.0.0.1:0'), 'in' => STDIN);
+echo json_encode(array_map(static fn(int $n): int => (int)substr(strrchr(stream_socket_get_name($watch[$n], false), ':'), 1), array(0, 1))), "\n";
+while (true) {
+    $ready = $watch;
+    $none = null;
+    if (!stream_select($ready, $none, $none, 30) || isset($ready['in'])) exit;
+    foreach ($ready as $n => $listener) {
+        if (!$client = @stream_socket_accept($listener, 1)) continue;
+        stream_set_timeout($client, 5);
+        for ($head = ''; !str_ends_with($head, "\r\n\r\n") && is_string($line = fgets($client)); ) $head .= $line;
+        $field = static fn(string $name): string => preg_match("/^$name: *([^\r]*)/mi", $head, $m) ? $m[1] : '';
+        $size = (int)$field('Content-Length');
+        list($method, $target) = explode(' ', $head . '  ');
+        parse_str((string)parse_url('http://x' . $target, PHP_URL_QUERY), $q);
+        file_put_contents($argv[1], json_encode(array($n, $method, $target, $field('Cookie'), $field('Authorization'), $size ? stream_get_contents($client, $size) : '', $field('X-Evil') !== '')) . "\n", FILE_APPEND);
+        usleep(1000 * (int)($q['wait'] ?? 0));
+        @fwrite($client, 'HTTP/1.1 ' . ($q['code'] ?? 200) . " X\r\nConnection: close\r\n" . (isset($q['to']) ? "Location: {$q['to']}\r\n" : '') . "\r\n" . str_repeat('x', (int)($q['size'] ?? 2)));
+        usleep(1000 * (int)($q['hold'] ?? 0)); // 正文已经发完，晚一点才收尾
+        fclose($client);
+    }
+}
+SERVER);
+$server = proc_open(array(PHP_BINARY, '-d', 'display_errors=stderr', $site . '/server.php', $site . '/requests'), array(array('pipe', 'r'), array('pipe', 'w'), array('file', $site . '/server.err', 'w')), $pipes);
+list($p0, $p1) = json_decode((string)fgets($pipes[1]), true);
+list($a, $b) = array("http://a.example:$p0", "http://b.example:$p1");
+
+$dns = array('a.example' => array('127.0.0.1'), 'b.example' => array('127.0.0.1')); // 每查一次用掉一个结果，最后一个一直有效
+$source = (string)file_get_contents($root . '/core/func/misc.php');
+$at = (int)strpos($source, 'function https_request(');
+eval('namespace Net;
+    function dns_get_record($host, $type) {
+        $list = &$GLOBALS["dns"][rtrim($host, ".")];
+        return $type === DNS_A && $list ? array(array("ip" => count($list) > 1 ? array_shift($list) : $list[0])) : array();
+    }
+    function gethostbyname($host) { return $host; }
+' . substr((string)file_get_contents($root . '/core/func/http.php'), 5) . substr($source, $at, strpos($source, "\n}", $at) + 2 - $at));
+$requests = static function () use ($site): array {
+    $rows = is_file("$site/requests") ? array_map(static fn(string $line): array => json_decode($line, true), file("$site/requests")) : array();
+    @unlink("$site/requests");
+    return $rows;
+};
+$to = static fn(string $url, int $code = 302): string => "/?code=$code&to=" . rawurlencode($url);
+$chain = static function (int $hops, int $wait) use ($to): string {
+    for ($url = "/end?wait=$wait"; $hops > 1; $hops--) $url = $to($url) . "&wait=$wait";
+    return $url;
+};
+$out = array();
+
+// 出厂设置：内网地址一律拒绝，只有明确配置的来源例外；例外只对这一个来源有效，跳出去就重新检查
+App::set('conf', array('es_private_origin' => $a, 'cloud_api' => $a));
+$out['blocked'][] = array(Net\https_request($a . '/'), array_values(Net\https_request_multi(array($a . '/', $b . '/'))), Net\http_download_to_file($a . '/', $site . '/none/file')['error'], count($requests()));
+foreach (array('/next', $b . '/next', 'file:///etc/passwd', "gopher://a.example:$p0/_x") as $next) $out['hops'][] = array(Net\https_request($a . $to($next), '', '', 5, 0, 0, 'es'), count($requests()));
+// 建好句柄之后、发出请求之前又查了一次解析：这时变成内网地址，就不会连过去
+$dns['flip.example'] = array('8.8.8.8', '127.0.0.1');
+$out['rebind'] = array(Net\https_request("http://flip.example:$p0/"), $dns['flip.example'], count($requests()));
+mkdir($site . '/dl');
+$download = static function (string $url, int $total = 0, string $context = '', array $hosts = array()) use ($site, $requests): array {
+    $res = Net\http_download_to_file($url, "$site/dl/file", 4096, 5, 5, '', $total, $context, $hosts);
+    $files = array_map('basename', glob("$site/dl/*"));
+    array_map(static fn(string $f): bool => unlink("$site/dl/$f"), $files);
+    return array($res['error'], $res['http_code'], $files, count($requests()), $res['ok'] ? array($res['bytes'], $res['sha256']) : null);
+};
+$out['download']['to another private origin'] = $download($a . $to($b . '/next'), 0, 'cloud');
+
+// 以下允许连本机：跳转后的方法、正文、Cookie 和登录头
+App::set('conf', array('outbound_block_private' => 0, 'outbound_allow_private_override' => 1));
+foreach (array(301, 302, 303, 307, 308) as $code) {
+    foreach (array('/next', $b . '/next') as $next) {
+        $status = null;
+        $body = Net\https_request($a . $to($next, $code), 'k=v', 'sid=1', 5, 0, 0, '', $status);
+        $url = $a . $to($next, $code);
+        $ch = Net\_curl_setup($url);
+        curl_setopt_array($ch, array(CURLOPT_POSTFIELDS => 'k=v', CURLOPT_COOKIE => 'sid=1', CURLOPT_HTTPHEADER => array('Authorization: Bearer t')));
+        $out['redirect'][] = array($code, $next === '/next', $body, $status, Net\outbound_curl_exec($ch, $url, 5), array_map(static fn(array $row): array => array($row[0], $row[1], $row[3], $row[4], $row[5]), $requests()));
+    }
+}
+foreach (array('https_request' => array($a, '', "sid=1\r\nX-Evil: 1"), 'http_get' => array($a, "sid=1\r\nX-Evil: 1")) as $fn => $args) {
+    ("Net\\$fn")(...$args);
+    list($row) = $requests();
+    $out['cookie'][$fn] = array($row[3], $row[6]);
+}
+foreach (array(200, 404, 500) as $code) {
+    $status = null;
+    $out['status'][] = array(Net\https_request("$a/?code=$code", '', '', 5, 0, 0, '', $status), $status, count($requests()));
+}
+// 总时限由所有跳转共用。限时 1 秒时每跳至少给 1 秒，所以第二跳能走完，第三跳不再发出
+foreach (array('1 second, 3 hops of 0.6 seconds' => array(600, 1, 0), '250 ms, 3 hops of 150 ms' => array(150, 250, 1), '10 seconds, 3 hops of 150 ms' => array(150, 10000, 1)) as $case => list($wait, $timeout, $ms)) {
+    $out['deadline'][$case] = array(Net\https_request($a . $chain(3, $wait), '', '', $timeout, $ms), count($requests()));
+}
+// 并发请求：总量正好用满不算超出，哪怕收尾来得晚；多一个字节才中止
+$multi = static function (array $sizes, int $total, int $parallel, int $hold = 0) use ($a, $requests): array {
+    $urls = array();
+    foreach ($sizes as $n => $size) $urls[] = "$a/$n?hold=$hold&size=$size";
+    return array(array_map(static fn($body) => $body === false ? false : strlen($body), array_values(Net\https_request_multi($urls, 5, 5, 4096, $parallel, $total))), count($requests()));
+};
+$out['budget'] = array($multi(array(1024, 1024, 1), 2048, 1, 100), $multi(array(1024, 1024), 2048, 2, 100), $multi(array(1024, 1025, 1), 2048, 1), $multi(array(5000, 10), 100000, 1));
+$out['multi hops'] = array(array_values(Net\https_request_multi(array($a . $to($b . '/next'), $a . $to('file:///etc/passwd')), 5)), count($requests()));
+// 下载
+foreach (array('a file behind a redirect' => array($a . $to($b . '/f?size=3000')), 'not modified' => array($a . '/?code=304&size=0'), 'a redirect without an address' => array($a . '/?code=302'), 'not found' => array($a . '/?code=404'),
+    'too big' => array($a . '/?size=5000'), 'a redirect to a host that is not allowed' => array($a . $to($b . '/next'), 0, '', array('a.example')), 'a host that is not allowed' => array($a . '/', 0, '', array('b.example')),
+    'out of time' => array($a . $chain(3, 600), 1)) as $case => $args) $out['download'][$case] = $download(...$args);
+$out['download']['no such directory'] = array(Net\http_download_to_file($a . '/', $site . '/none/file')['error'], count($requests()));
+array_map('fclose', $pipes);
+proc_close($server);
+$out['server errors'] = (string)file_get_contents($site . '/server.err');
+echo json_encode($out);
+PHP, $site);
+            $is($got['server errors'], '', 'errors in the test server');
+            $is($got['blocked'], array(array(false, array(false, false), 'ssrf', 0)), 'a private address with the default settings: request, parallel requests, download into a missing directory, requests sent');
+            $is($got['hops'], array(array('xx', 2), array(false, 1), array(false, 1), array(false, 1)), 'redirects from the one trusted private origin to itself, to another private origin, to file: and to gopher:, body and requests sent');
+            $is($got['rebind'], array(false, array('127.0.0.1'), 0), 'a name that turns private after the first check: body, lookups left, requests sent');
+            foreach ($got['redirect'] as list($code, $same, $body, $status, $signed, $sent)) {
+                $what = "a POST answered with {$code} to " . ($same ? 'the same origin' : 'another origin');
+                $is(array($body, $status, $signed), array('xx', 200, 'xx'), "{$what}: body, status, body of the signed request");
+                $next = $same ? ($code >= 307 ? array('POST', 'k=v') : array('GET', '')) : array('GET', '');
+                $is($sent, array(
+                    array(0, 'POST', 'sid=1', '', 'k=v'), array($same ? 0 : 1, $next[0], $same ? 'sid=1' : '', '', $next[1]),
+                    array(0, 'POST', 'sid=1', 'Bearer t', 'k=v'), array($same ? 0 : 1, $next[0], $same ? 'sid=1' : '', $same ? 'Bearer t' : '', $next[1]),
+                ), "{$what}: origin, method, cookie, authorization and body of each request");
+            }
+            $is($got['cookie'], array_fill_keys(array('https_request', 'http_get'), array('sid=1X-Evil: 1', false)), 'a cookie with a line break: cookie sent, extra header sent');
+            $is($got['status'], array(array('xx', 200, 1), array('xx', 404, 1), array('xx', 500, 1)), 'an answer: body, status, requests sent');
+            foreach ($got['deadline'] as $case => list($body, $sent)) {
+                $late = !str_starts_with($case, '10 seconds');
+                propAssert($body === ($late ? false : 'xx') && ($late ? $sent <= 2 : $sent === 3), "a limit of {$case}: body " . $json($body) . ", {$sent} requests");
+            }
+            $is($got['budget'], array(array(array(1024, 1024, false), 2), array(array(1024, 1024), 2), array(array(1024, false, false), 2), array(array(false, 10), 2)), 'parallel requests that use up the total exactly, the same two at a time, one byte over the total, one body over its own limit: sizes, requests sent');
+            $is($got['multi hops'], array(array('xx', false), 3), 'parallel requests redirected to another origin and to file:, bodies and requests sent');
+            propAssert(array_shift($got['download']['out of time']) === 'timeout' && $got['download']['out of time'][1] === array() && $got['download']['out of time'][2] <= 2, 'a download out of time: ' . $json($got['download']['out of time']));
+            unset($got['download']['out of time']);
+            $is($got['download'], array(
+                'to another private origin' => array('ssrf', 302, array(), 1, null),
+                'a file behind a redirect' => array('ok', 200, array('file'), 2, array(3000, hash('sha256', str_repeat('x', 3000)))),
+                'not modified' => array('http_error', 304, array(), 1, null),
+                'a redirect without an address' => array('http_error', 302, array(), 1, null),
+                'not found' => array('http_error', 404, array(), 1, null),
+                'too big' => array('too_big', 200, array(), 1, null),
+                'a redirect to a host that is not allowed' => array('host_not_allowed', 302, array(), 1, null),
+                'a host that is not allowed' => array('host_not_allowed', 0, array(), 0, null),
+                'no such directory' => array('open_failed', 0),
+            ), 'downloads: error, status, files left, requests sent, [size, hash]');
+        }
+
+        // 11. 上传图片、FTP 与本地清理、缩略图。FTP 换成 $onUpload，来源站换成 $web，其余都是真实代码
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true) && function_exists('openssl_encrypt') && function_exists('imagecreatefromstring') && function_exists('finfo_open')) {
+            mkdir($site . '/img/upload', 0755, true);
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\System\StorageService as Store;
+use App\Service\System\ThumbnailService as Thumb;
+$setConf(array('auth_key' => str_repeat('ab', 32), 'upload_url' => '/upload/'));
+$ready = new ReflectionProperty(App\Service\System\AttachmentSchema::class, 'ready');
+if (PHP_VERSION_ID < 80100) $ready->setAccessible(true);
+$ready->setValue(null, true);
+eval(str_replace('class AttachmentStorage', 'class StorageBase', substr((string)file_get_contents($root . '/core/app/Service/System/AttachmentStorage.php'), 5)));
+class FtpStub extends App\Service\System\StorageBase
+{
+    public static function upload(array $c, string $path, string $file, ?callable $onUploaded = null): string
+    {
+        ($GLOBALS['onUpload'])($path);
+        if ($onUploaded) $onUploaded();
+        return $c['public_url'] . '/' . $path;
+    }
+}
+class_alias('FtpStub', 'App\Service\System\AttachmentStorage');
+$ftp = array('backend' => 'ftp', 'host' => 'ftp.example', 'user' => 'u', 'password' => xn_encrypt('p'), 'public_url' => 'https://cdn.example', 'keep_local' => 0);
+$start = static function (array $storage) use ($fresh): PDO {
+    $memo = &kv_request_cache();
+    $memo = array();
+    return $fresh("INSERT INTO nn_kv (k, v) VALUES ('attachment_storage', '" . json_encode($storage) . "'); CREATE TABLE nn_attachments (id INTEGER PRIMARY KEY, url_hash TEXT UNIQUE, url TEXT, origin_hash TEXT, origin TEXT, path TEXT, backend TEXT, profile TEXT, bytes INTEGER, sha256 TEXT, created INTEGER, stored_id INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE nn_attachment_transfers (job_id INTEGER, source_hash TEXT, path TEXT, origin TEXT, bytes INTEGER, sha256 TEXT, uploaded INTEGER, updated INTEGER, PRIMARY KEY (job_id, source_hash));
+        CREATE TABLE nn_attachment_jobs (id INTEGER PRIMARY KEY, options TEXT, state TEXT, phase INTEGER, scan_cursor INTEGER, scanned INTEGER, created INTEGER, updated INTEGER, stats_ready INTEGER, pending_count INTEGER, done_count INTEGER, failed_count INTEGER, skipped_count INTEGER, reused_count INTEGER);
+        CREATE TABLE nn_attachment_items (id INTEGER PRIMARY KEY, job_id INTEGER, kind TEXT, record_id INTEGER, field TEXT, title TEXT, source TEXT, source_hash TEXT, asset_id INTEGER, state TEXT, error TEXT, started_at INTEGER, finished_at INTEGER, elapsed_ms INTEGER, result_url TEXT, sort_id INTEGER);
+        CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, name TEXT, pic TEXT, pic_slide TEXT, content TEXT); CREATE TABLE nn_art (aid INTEGER PRIMARY KEY, name TEXT, pic TEXT, content TEXT); CREATE TABLE nn_cate (cid INTEGER PRIMARY KEY, name TEXT, content TEXT);
+        CREATE TABLE nn_ad (id INTEGER PRIMARY KEY, name TEXT, img_url TEXT); CREATE TABLE nn_recycle (id INTEGER PRIMARY KEY, type TEXT, target_id INTEGER, data TEXT)")->connect();
+};
+$files = static function () use ($site): array {
+    $list = array();
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$site/upload", FilesystemIterator::SKIP_DOTS)) as $f) $list[] = substr((string)$f, strlen($site) + 1);
+    sort($list);
+    return $list;
+};
+$logged = static function () use ($site): array {
+    $list = array();
+    foreach (glob("$site/log/*/attachment_error.php") as $f) {
+        foreach (file($f, FILE_IGNORE_NEW_LINES) as $line) $list[] = rtrim(substr((string)strrchr($line, "\t"), 1));
+        unlink($f);
+    }
+    return $list;
+};
+$draw = static function (string $type, int $w = 8, int $h = 6, ?callable $paint = null): string {
+    $im = $type === 'gif' ? imagecreate($w, $h) : imagecreatetruecolor($w, $h);
+    if ($paint) $paint($im);
+    else imagefill($im, 0, 0, (int)imagecolorallocate($im, 200, 0, 0));
+    ob_start();
+    ("image$type")($im);
+    return (string)ob_get_clean();
+};
+// 只有文件头是真的 PNG：尺寸任意，没有像素数据
+$png = static function (int $w, int $h): string {
+    $out = "\x89PNG\r\n\x1a\n";
+    foreach (array('IHDR' => pack('NNC5', $w, $h, 8, 2, 0, 0, 0), 'IDAT' => (string)gzcompress(''), 'IEND' => '') as $type => $data) $out .= pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+    return $out;
+};
+$out = array();
+
+// 两个入口存同一份内容：[存成什么扩展名, 地址就是路径, 内容没变]，被拒绝时是 false
+$save = static function (string $data, string $name, array $more = array(), string $dir = 'poster', string $url = '/') use ($site): array {
+    file_put_contents("$site/incoming", $data);
+    $ext = pathinfo($name, PATHINFO_EXTENSION);
+    $list = array(Store::saveUploadedFile($more + array('name' => $name, 'tmp_name' => "$site/incoming", 'error' => 0, 'size' => strlen($data)), $dir, 5242880, false, 'jpg'));
+    if (!$more) $list[] = Store::saveBinary($data, $ext ?: 'jpg', $dir);
+    return array_map(static fn($res) => $res === false ? false : array(pathinfo($res['path'], PATHINFO_EXTENSION), $res['url'] === $url . $res['path'], file_get_contents("$site/{$res['path']}") === $data), $list);
+};
+$pdo = $start(array('backend' => 'local'));
+$svg = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><script>alert(1)</script></svg>';
+foreach (array('a PNG named .jpg' => array($draw('png'), 'a.jpg'), 'a JPEG named .png' => array($draw('jpeg'), 'a.png'), 'a JPEG named .JPEG' => array($draw('jpeg'), 'a.JPEG'), 'a GIF named .webp' => array($draw('gif'), 'a.webp'),
+    'a WebP named .gif' => array(base64_decode('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'), 'a.gif'), 'a PNG without an extension' => array($draw('png'), 'a'), 'a PNG of 10000 x 2500' => array($png(10000, 2500), 'a.png')) as $case => $args) $out['saved'][$case] = $save(...$args);
+$out['records'] = array(count($files()), $pdo->query('SELECT path FROM nn_attachments ORDER BY path')->fetchAll(PDO::FETCH_COLUMN) === $files());
+foreach (array('an SVG' => array($svg, 'a.svg'), 'an SVG named .png' => array($svg, 'a.png'), 'a script named .jpg' => array('<?php echo 1;', 'a.jpg'), 'a script that starts like a GIF' => array('GIF89a<?php echo 1;', 'a.gif'), 'a BMP named .png' => array($draw('bmp'), 'a.png'), 'a PNG named .php' => array($draw('png'), 'a.php'),
+    'a PNG of 10001 x 1' => array($png(10001, 1), 'a.png'), 'a PNG of 1 x 10001' => array($png(1, 10001), 'a.png'), 'a PNG of 10000 x 2501' => array($png(10000, 2501), 'a.png'), 'a PNG of 0 x 8' => array($png(0, 8), 'a.png'),
+    'a directory outside upload' => array($draw('png'), 'a.png', array(), '../x'), 'an upload error' => array($draw('png'), 'a.png', array('error' => 1)), 'more than 5 MB' => array($draw('png'), 'a.png', array('size' => 5242881))) as $case => $args) $out['rejected'][$case] = array_unique($save(...$args), SORT_REGULAR);
+array_push($out['records'], count($files()), $logged());
+
+// FTP：失败时本地文件和刚登记的记录都撤掉；记录撤不掉也照样报原来的错误
+$down = static function (): void { throw new RuntimeException('FTP down'); };
+foreach (array('it works' => array($ftp, static function (): void {}), 'it is down' => array($ftp, $down), 'its password cannot be decrypted' => array(array('password' => 'x') + $ftp, $down),
+    'it is down and the record cannot be removed' => array($ftp, static function () use ($down): void { App::get('db')->connect()->exec('ALTER TABLE nn_attachments RENAME TO gone'); $down(); })) as $case => list($storage, $onUpload)) {
+    foreach (array('saveUploadedFile', 'saveBinary') as $k => $entry) {
+        $pdo = $start($storage);
+        array_map(static fn(string $f): bool => unlink("$site/$f"), $files());
+        file_put_contents("$site/incoming", $draw('png'));
+        $res = $k ? Store::saveBinary($draw('png'), 'png') : Store::saveUploadedFile(array('name' => 'a.png', 'tmp_name' => "$site/incoming", 'size' => 1), '', 5242880, false);
+        $rows = $case === 'it is down and the record cannot be removed' ? null : $pdo->query('SELECT backend FROM nn_attachments ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+        $out['ftp'][$case][$entry] = array($res === false ? false : $res['url'] === 'https://cdn.example/' . $res['path'], count($files()), $rows, preg_replace('/(failed: SQLSTATE).*/', '$1', $logged()));
+    }
+}
+
+// 图片任务传到 FTP 后不留本地副本：地址已经换好，本地文件清理不掉（这里是中途坏了）时这一项仍算完成
+foreach (array('done' => static function (): void {}, 'the local copy cannot be cleaned up' => static fn(string $path) => file_put_contents("$site/$path", 'broken'), 'FTP is down' => $down) as $case => $onUpload) {
+    $pdo = $start($ftp);
+    array_map(static fn(string $f): bool => unlink("$site/$f"), $files());
+    $path = 'upload/images/aa/' . md5($case) . '.png';
+    is_dir(dirname("$site/$path")) || mkdir(dirname("$site/$path"), 0755, true);
+    file_put_contents("$site/$path", $draw('png'));
+    App\Service\System\AttachmentService::record("/$path", '', $path, 'local', array('bytes' => filesize("$site/$path"), 'sha256' => hash_file('sha256', "$site/$path")));
+    $options = array('target' => 'ftp', 'keep_local' => 0, 'assets' => array(), 'mode' => 'page', 'storage' => xn_encrypt(json_encode(array('password' => 'p') + $ftp)));
+    foreach (array('vod' => array(1, '片', "/$path", '', ''), 'attachment_jobs' => array(7, json_encode($options), 'running', 2, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0),
+        'attachment_items' => array(9, 7, 'vod', 1, 'pic', '片', "/$path", hash('sha256', "/$path"), 0, 'pending', '', 0, 0, 0, null, -9)) as $table => $row) $pdo->prepare("INSERT INTO nn_$table VALUES (" . implode(',', array_fill(0, count($row), '?')) . ')')->execute($row);
+    $job = App\Service\System\AttachmentJobService::step(7);
+    clearstatcache();
+    $out['job'][$case] = array($job['state'], array_filter($job['counts']), $pdo->query('SELECT state, error FROM nn_attachment_items')->fetch(PDO::FETCH_NUM), str_replace($path, '*', $pdo->query('SELECT pic FROM nn_vod')->fetchColumn()), is_file("$site/$path"), $logged());
+}
+
+// 缩略图：$fetched、$asked 记下取了几次图、几次问到剩余内存
+eval('namespace App\Service\System;
+function outbound_url_safe($url) { return !str_contains($url, "private"); }
+function https_request($url, ...$more) { $GLOBALS["fetched"]++; return $GLOBALS["web"][$url] ?? false; }
+function memory_headroom(): int { $GLOBALS["asked"]++; return $GLOBALS["room"] ?? \memory_headroom(); }');
+$fetched = $asked = 0;
+$thumb = static function (string $data, int $w = 300, ?int $room = null, string $host = 'img') use (&$web, &$fetched, &$asked, $site): array {
+    static $n = 0;
+    $url = "https://$host.example/" . ++$n . '.jpg';
+    $web = array($url => $data);
+    list($GLOBALS['room'], $fetched, $asked) = array($room, 0, 0);
+    $rel = Thumb::generate($url, $w);
+    return array($rel === null ? null : imagecreatefromjpeg("$site/$rel"), $fetched, $asked, $url);
+};
+$size = static fn(array $res) => $res[0] ? array(imagesx($res[0]), imagesy($res[0])) : null;
+$photo = $draw('jpeg', 1200, 600);
+$out['sizes'] = array_map($size, array('1200 x 600' => $thumb($photo), '1200 x 600, asked for 5000' => $thumb($photo, 5000), '1200 x 600, asked for 10' => $thumb($photo, 10), '100 x 80' => $thumb($draw('png', 100, 80)), '900 x 1' => $thumb($draw('png', 900, 1))));
+// 左半边红色、右半边透明（透明像素本身是黑色）：右半边要变成白色
+$half = static function ($im): void {
+    if (imageistruecolor($im)) { imagealphablending($im, false); imagesavealpha($im, true); $clear = imagecolorallocatealpha($im, 0, 0, 0, 127); }
+    else { $clear = imagecolorallocate($im, 0, 0, 0); imagecolortransparent($im, $clear); }
+    imagefilledrectangle($im, 0, 0, 399, 199, $clear);
+    imagefilledrectangle($im, 0, 0, 199, 199, imagecolorallocate($im, 200, 0, 0));
+};
+foreach (array('png', 'gif') as $type) {
+    list($im) = $thumb($draw($type, 400, 200, $half));
+    foreach (array(75, 225) as $x) $out['colors'][$type][] = array_map(static fn(string $k): int => (int)round(imagecolorsforindex($im, imagecolorat($im, $x, 75))[$k] / 10), array('red', 'green', 'blue'));
+}
+// 解码要用的内存：每像素 5 字节、每行至少 4KB，PNG 每像素再加 4 字节；差一个字节都不解码
+foreach (array('png' => 1000 * 800 * 9, 'jpeg' => 1000 * 800 * 5, 'gif' => 1000 * 800 * 5) as $type => $need) {
+    $data = $draw($type, 1000, 800);
+    foreach (array(-1, 0) as $extra) $out['memory'][$type][] = $size($thumb($data, 300, $need + 240 * 4096 + $extra));
+}
+if (function_exists('memory_reset_peak_usage')) {
+    foreach (array('png' => 9, 'jpeg' => 5, 'gif' => 5) as $type => $each) {
+        $data = $draw($type, 2000, 1500);
+        memory_reset_peak_usage();
+        $before = memory_get_usage();
+        $thumb($data);
+        $peak = memory_get_peak_usage() - $before;
+        $out['peak'][$type] = $peak <= 2000 * 1500 * $each + 225 * 4096 + 65536 ? 0 : $peak;
+    }
+}
+foreach (array('16 million pixels' => $png(4000, 4000), 'more than 16 million pixels' => $png(4000, 4001), 'a BMP' => $draw('bmp'), 'an SVG' => $svg, 'text' => 'x', 'no answer' => '') as $case => $data) $out['refused'][$case] = array_slice($thumb($data), 0, 3);
+$out['refused']['a private address'] = array_slice($thumb($photo, 300, null, 'private'), 0, 3);
+$url = 'https://img.example/once.jpg';
+$web = array($url => $photo);
+$rel = 'upload/thumb/' . substr(sha1("$url|300"), 0, 2) . '/' . sha1("$url|300") . '.jpg';
+$state = static fn(): array => array(Thumb::hasThumb($url), Thumb::url($url) === "/$rel");
+$fetched = 0;
+$out['once'] = array($state(), Thumb::generate($url) === $rel, Thumb::generate($url) === $rel, $fetched, $state());
+file_put_contents("$site/$rel", '');
+$out['empty'] = array(Thumb::hasThumb($url), Thumb::generate($url) === $rel, $fetched, Thumb::hasThumb($url), glob("$site/upload/thumb/*/*.tmp.*"));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/img');
+            foreach (array('a PNG named .jpg' => 'png', 'a JPEG named .png' => 'jpg', 'a JPEG named .JPEG' => 'jpg', 'a GIF named .webp' => 'gif', 'a WebP named .gif' => 'webp', 'a PNG without an extension' => 'png', 'a PNG of 10000 x 2500' => 'png') as $case => $ext) {
+                $is($got['saved'][$case], array(array($ext, true, true), array($ext, true, true)), "{$case}, uploaded and from memory: [extension, URL matches the path, same bytes]");
+            }
+            $is($got['records'], array(14, true, 14, array()), 'saved pictures: files, one record each, files after the refused ones, errors logged (nothing is written before the checks)');
+            foreach ($got['rejected'] as $case => $res) $is($res, array(false), "{$case} is saved");
+            foreach ($got['ftp'] as $case => $entries) {
+                foreach ($entries as $entry => $res) {
+                    $note = ($entry === 'saveBinary' ? 'storage binary' : 'storage upload') . ' finalize failed: ';
+                    $is($res, array(
+                        'it works' => array(true, 1, array('local', 'ftp'), array()),
+                        'it is down' => array(false, 0, array(), array($note . 'FTP down')),
+                        'its password cannot be decrypted' => array(false, 0, array(), array($note . 'FTP 密码无法解密，请重新保存')),
+                        'it is down and the record cannot be removed' => array(false, 0, null, array('attachment record cleanup failed: SQLSTATE', $note . 'FTP down')),
+                    )[$case], "{$entry} with FTP storage, {$case}: URL on the FTP domain, local files, records, log");
+                }
+            }
+            $damaged = '图片格式无效、超过 8MB 或单边/像素尺寸超限';
+            $is($got['job'], array(
+                'done' => array('finished', array('done' => 1), array('done', ''), 'https://cdn.example/*', false, array()),
+                'the local copy cannot be cleaned up' => array('finished', array('done' => 1), array('done', ''), 'https://cdn.example/*', true, array('attachment item #9 local cleanup deferred: ' . $damaged)),
+                'FTP is down' => array('finished', array('failed' => 1), array('failed', 'FTP down'), '/*', true, array('attachment item #9 failed: FTP down')),
+            ), 'moving a picture to FTP without keeping it: job, counts, item, address in the film, local file kept, log');
+            $is($got['sizes'], array('1200 x 600' => array(300, 150), '1200 x 600, asked for 5000' => array(600, 300), '1200 x 600, asked for 10' => array(60, 30), '100 x 80' => array(100, 80), '900 x 1' => array(300, 1)), 'thumbnail sizes');
+            $is($got['colors'], array_fill_keys(array('png', 'gif'), array(array(20, 0, 0), array(26, 26, 26))), 'thumbnails of a half transparent picture: red half, transparent half (tenths of each channel)');
+            $is($got['memory'], array_fill_keys(array('png', 'jpeg', 'gif'), array(null, array(300, 240))), 'thumbnails with one byte too little memory, and with just enough');
+            $is($got['peak'] ?? array(), isset($got['peak']) ? array_fill_keys(array('png', 'jpeg', 'gif'), 0) : array(), 'memory used beyond the estimate');
+            $is($got['refused'], array('16 million pixels' => array(null, 1, 1), 'more than 16 million pixels' => array(null, 1, 0), 'a BMP' => array(null, 1, 0), 'an SVG' => array(null, 1, 0), 'text' => array(null, 1, 0), 'no answer' => array(null, 1, 0), 'a private address' => array(null, 0, 0)), 'pictures without a thumbnail: result, downloads, memory checks');
+            $is(array($got['once'], $got['empty']), array(array(array(false, false), true, true, 1, array(true, true)), array(false, true, 2, true, array())), 'one thumbnail asked for twice, then emptied: [exists, URL points to it] before, results, downloads and state after; exists, result, downloads, exists again, half-written files');
+        }
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P101: 同一段业务代码在 SQLite、PostgreSQL、MySQL 上结果相同：表、列、索引的检查与按连接区分的备忘，db_new() 的 sqlite 与 proxy，整行覆盖，数据库缓存的写入、回收与清空，
+//       各 Service 的引号与分页，聚合条件与重复影片，文章标签；建表语句统一 utf8mb4；主题 1、6 详情页切换线路后还原播放按钮
+// =========================================================================
+runProperty('P101', 'Same results on SQLite, PostgreSQL and MySQL: metadata probes, the database behind a proxy, cache table writes and cleanup, quoted names and paging in services, aggregate conditions, duplicate films and article tags; utf8mb4 tables; the resume button after switching lines', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot) {
+    $root = rtrim(APP_PATH, '/\\');
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $site = sys_get_temp_dir() . '/p101_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site, 0755);
+    try {
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            // 三种数据库的替身，数据都在 SQLite 文件里。sqlite 原样执行；pgsql 和 mysql 先按真库的规矩挑错，真库不认的写法记进 $refused 并报错，
+            // 认的换成 SQLite 能执行的写法再执行。驱动会吞掉报错、只写日志，所以每一段最后都要核对 $refused 和错误日志是空的
+            $boot = $dbBoot . <<<'PHP'
+if (class_exists('Pdo\Sqlite')) { class SqliteBase extends Pdo\Sqlite {} } else { class SqliteBase extends PDO {} } // PDO::sqliteCreateFunction() 从 8.5 起弃用
+class Sim extends SqliteBase
+{
+    public static array $sent = array();    // 收到的语句
+    public static array $refused = array(); // 其中真库会报错的
+    private string $dialect;
+    public function __construct(string $file, string $dialect)
+    {
+        parent::__construct('sqlite:' . $file, null, null, PdoDriver::connOptions('sqlite'));
+        $this->dialect = $dialect;
+        $this->raw('PRAGMA synchronous = OFF');
+        $add = method_exists($this, 'createFunction') ? 'createFunction' : 'sqliteCreateFunction';
+        $this->$add('regexp', static fn($pattern, $text): int => (int)preg_match("/$pattern/u", (string)$text), 2);
+        $this->$add('concat', static fn(...$parts): string => implode('', $parts));
+        // 系统表按库里真实的表、列和索引生成
+        if ('pgsql' === $dialect) $this->raw(<<<'SQL'
+ATTACH DATABASE ':memory:' AS information_schema;
+CREATE TABLE information_schema.tables AS SELECT 'public' AS table_schema, name AS table_name FROM main.sqlite_master WHERE type IN ('table', 'view');
+CREATE TABLE information_schema.columns AS SELECT 'public' AS table_schema, m.name AS table_name, c.name AS column_name, c.pk AS pk,
+    CASE WHEN c.type LIKE 'varchar(%' THEN 'character varying' WHEN c.type LIKE 'char(%' THEN 'character' ELSE lower(c.type) END AS data_type,
+    CASE WHEN c.type LIKE '%char(%' THEN CAST(substr(c.type, instr(c.type, '(') + 1) AS INTEGER) END AS character_maximum_length
+    FROM main.sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type IN ('table', 'view');
+CREATE TABLE information_schema.pg_indexes AS SELECT 'public' AS schemaname, tbl_name AS tablename, name AS indexname FROM main.sqlite_master WHERE type = 'index';
+SQL);
+    }
+    /** 准备数据用，不算业务代码发出的语句 */
+    public function raw(string $sql): void { parent::exec($sql); }
+    private function adapt(string $sql): string
+    {
+        self::$sent[] = $sql;
+        if ('sqlite' === $this->dialect) return $sql;
+        list($bad, $swap) = 'pgsql' === $this->dialect
+            ? array('/`|\bLIMIT\s+\d+\s*,|\bIGNORE\b|\bREPLACE\s+INTO\b|\bDUPLICATE\s+KEY\b|^\s*(?:SHOW|DESCRIBE|PRAGMA)\b|\bREGEXP\b|\b(?:rowid|sqlite_master)\b|\bSET\s+\w+\.|^\s*DELETE\b[^(]*\bLIMIT\b/i', array(
+                '/^SELECT a\.attname.* FROM pg_index i .*$/s' => "SELECT column_name AS attname, (data_type = 'integer' AND (SELECT COUNT(*) FROM columns p WHERE p.table_name = c.table_name AND p.pk > 0) = 1) AS auto FROM columns c WHERE pk > 0 AND table_name = ?",
+                '/\bctid\b/' => 'rowid', '/\bcurrent_schema\(\)/' => "'public'", '/ ~ /' => ' REGEXP ',
+            ))
+            : array('/"|\bON\s+CONFLICT\b|\bOR\s+IGNORE\b|^\s*PRAGMA\b|\b(?:ctid|rowid|sqlite_master|NUMERIC)\b|\|\|| ~ /i', array(
+                '/^(DELETE FROM (\S+) WHERE )(.* LIMIT \d+)$/' => '$1rowid IN (SELECT rowid FROM $2 WHERE $3)', '/\bINSERT IGNORE\b/' => 'INSERT OR IGNORE', '/\bON DUPLICATE KEY UPDATE\b/' => 'ON CONFLICT DO UPDATE SET',
+                '/^SHOW TABLES LIKE /' => 'SELECT name FROM sqlite_master WHERE name LIKE ', '/^SHOW COLUMNS FROM `(\w+)`$/' => "SELECT name FROM pragma_table_info('$1')",
+                '/^DESCRIBE `(\w+)` `(\w+)`$/' => "SELECT name AS Field, type AS Type FROM pragma_table_info('$1') WHERE name = '$2'",
+                '/^SHOW INDEX FROM `(\w+)` WHERE Key_name = /' => "SELECT name AS Key_name FROM pragma_index_list('$1') WHERE name = ",
+            ));
+        if (preg_match($bad, (string)preg_replace("/'(?:[^']|'')*'/", "''", $sql), $m)) {
+            self::$refused[] = $sql;
+            throw new PDOException('syntax error at or near ' . $m[0]);
+        }
+        // SQLite 不认 TRUNCATE 和带括号的 UNION 分段；聚合结果与绑定值比较时，另外两种库按数字比
+        $swap += array('/^TRUNCATE TABLE /' => 'DELETE FROM ', '/(^|\) UNION ALL )\(SELECT/' => '$1SELECT * FROM (SELECT', '/( HAVING \w+\([^()]*\) \S+ )\?/' => '$1CAST(? AS NUMERIC)');
+        return (string)preg_replace(array_keys($swap), array_values($swap), $sql);
+    }
+    public function exec(string $statement): int|false { return parent::exec($this->adapt($statement)); }
+    public function query(string $query, ?int $fetchMode = null, mixed ...$args): PDOStatement|false { return parent::query($this->adapt($query)); }
+    public function prepare(string $query, array $options = array()): PDOStatement|false { return parent::prepare($this->adapt($query), $options); }
+}
+class SimDb extends PdoDriver
+{
+    public function __construct(string $file, string $dialect) { parent::__construct(array('type' => $dialect, 'master' => array('name' => $file, 'tablepre' => 'nn_'))); }
+    public function connect(): ?PDO { return $this->wlink ??= new Sim($this->conf['master']['name'], $this->type); }
+}
+// 建库；返回的连接只用来准备和核对数据
+$make = static function (string $name, string $ddl) use ($site): PDO {
+    $raw = new PDO("sqlite:$site/$name.db", null, null, array(PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_NUM));
+    $raw->exec("PRAGMA synchronous = OFF; $ddl");
+    return $raw;
+};
+$table = static fn(string $name, string $key, string $texts, string $ints, string $more = ''): string => "CREATE TABLE nn_$name ($key INTEGER PRIMARY KEY"
+    . preg_replace('/(\w+) ?/', ", $1 TEXT NOT NULL DEFAULT ''", $texts) . preg_replace('/(\w+) ?/', ', $1 INTEGER NOT NULL DEFAULT 0', $ints) . "$more); ";
+$read = static fn(PDO $raw, string $sql): array => array_map(static fn(array $row): array => array_map('strval', $row), $raw->query($sql)->fetchAll());
+// 取走到目前为止的语句；查 PostgreSQL 主键的那句已由 P97 检查
+$sent = static function (string $only = '//'): array {
+    list($list, Sim::$sent) = array(Sim::$sent, array());
+    return array_values(array_filter($list, static fn(string $sql): bool => !str_contains($sql, 'FROM pg_index i') && preg_match($only, $sql) === 1));
+};
+$call = static fn(string $class, string $method, ...$args) => Closure::bind(static fn() => $class::$method(...$args), null, $class)(); // 私有静态方法
+$errors = static fn(): array => array(Sim::$refused, implode('', array_map('file_get_contents', glob($site . '/log/*/*error*.php') ?: array())));
+$out = array('sql' => array());
+
+PHP;
+            $dialects = array('sqlite', 'pgsql', 'mysql');
+            $each = static function (string $name, string $code) use ($runChildPhp, $boot, $site, $dialects): array {
+                $got = array();
+                foreach ($dialects as $type) {
+                    mkdir("$site/$name-$type", 0755);
+                    $got[$type] = $runChildPhp($boot . "\$type = '$type';\n" . $code, "$site/$name-$type");
+                }
+                return $got;
+            };
+            $q = static fn(string $type, string $sql): string => 'mysql' === $type ? str_replace('"', '`', $sql) : $sql; // 期望的语句按双引号写，MySQL 换成反引号
+
+            // 1. 表、列、索引的检查：各查各的系统表，别的 schema 里的同名对象不算；名字不合法时不查库
+            $got = $runChildPhp($boot . <<<'PHP'
+use App\Service\Account\SessionService;
+$setConf(array());
+$make('session', 'CREATE TABLE nn_session (sid varchar(128) PRIMARY KEY, code char(32), uid INTEGER, note TEXT, raw); CREATE INDEX uid_note ON nn_session (uid, note);
+CREATE TABLE nn_other (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX other_v ON nn_other (v); CREATE VIEW nn_view AS SELECT sid FROM nn_session');
+$make('empty', 'CREATE TABLE nn_x (id INTEGER)');
+foreach (array('sqlite', 'pgsql', 'mysql') as $type) {
+    App::set('db', $db = new SimDb("$site/session.db", $type));
+    if ('pgsql' === $type) $db->connect()->raw("INSERT INTO tables VALUES ('other', 'nn_elsewhere'); INSERT INTO columns (table_schema, table_name, column_name, data_type) VALUES ('other', 'nn_session', 'elsewhere', 'text'); INSERT INTO pg_indexes VALUES ('other', 'nn_session', 'elsewhere')");
+    $found = array(db_find_table('nn_session'), db_find_field('nn_session', 'sid'), db_find_index('nn_session', 'uid_note'));
+    $out['sql'][$type] = $sent();
+    $types = array_map(static fn(string $f) => db_column_type('nn_session', $f), array('sid', 'code', 'uid', 'note', 'raw', 'none'));
+    $out['probes'][$type] = array(
+        'found' => $found,
+        'tables' => array_map('db_find_table', array('nn_view', 'nn_none', 'nn_elsewhere', "nn'x", '', null)),
+        'fields' => array_map(static fn($f): bool => db_find_field('nn_session', $f), array('raw', 'none', 'elsewhere')),
+        'indexes' => array_map(static fn(string $i): bool => db_find_index('nn_session', $i), array('other_v', 'none', 'elsewhere')),
+        'types' => $types,
+        'lengths' => array_map(static fn($v): int => SessionService::parseColumnLen($v), $types),
+    );
+    $sent();
+    $out['bad names'][$type] = array(db_find_field('nn_session', 'a`b"c'), db_find_field('nn_session', "sid\n"), db_find_field('nn_session', array('sid')), db_find_field('nn"x', 'sid'), db_column_type("nn_session\n", 'sid'), db_find_index(null, 'uid_note'), db_find_index('nn_session', 'a"b'), $sent());
+}
+$out['errors'] = $errors();
+
+// 备忘按连接和数据库类型区分；确认存在的结果跨请求共享，键里带数据库类型和库名。每项为 [是否存在, 查了几次库]
+$probe = static function (PdoDriver $db) use ($sent): array { App::set('db', $db); $sent(); return array(db_find_table('nn_other'), count($sent())); };
+list($a, $b, $c) = array(new SimDb("$site/session.db", 'sqlite'), new SimDb("$site/empty.db", 'sqlite'), new SimDb("$site/session.db", 'pgsql'));
+$c->connect()->raw('DELETE FROM information_schema.tables');
+$out['memo'] = array($probe($a), $probe($b), $probe($c), $probe($a), $probe($b), $probe($c), $probe(new SimDb("$site/session.db", 'sqlite')));
+// 连接释放后，它的对象编号分给了连着另一个库的新连接
+$first = new SimDb("$site/session.db", 'sqlite');
+$id = spl_object_id($first);
+$out['reused id'] = array($probe($first));
+App::set('db', $b);
+unset($first);
+$hold = array();
+do { $hold[] = $next = new SimDb("$site/empty.db", 'sqlite'); } while (spl_object_id($next) !== $id && count($hold) < 1000);
+array_push($out['reused id'], spl_object_id($next) === $id, $probe($next));
+
+// 没有连接；连接不是 PdoDriver，没有 conf 或 conf 的内容不对
+$all = static fn(): array => array(db_find_table('nn_session'), db_find_field('nn_session', 'sid'), db_column_type('nn_session', 'sid'), db_find_index('nn_session', 'uid_note'));
+unset($_SERVER['db']);
+$out['no connection'] = array($all());
+$_SERVER['db'] = null;
+$out['no connection'][] = $all();
+class Bare { public function quote($v) { return "'$v'"; } public function sql_find_one($sql) { return preg_match("/ LIKE '(\w+)'$/", $sql, $m) ? array($m[1]) : false; } }
+class BareConf extends Bare { public $conf; public function __construct($conf) { $this->conf = $conf; } }
+foreach (array(new Bare(), new BareConf(null), new BareConf('x'), new BareConf(array('master' => 'x'))) as $i => $stub) {
+    $_SERVER['db'] = $stub;
+    $out['no conf'][] = db_find_table('nn_bare' . $i);
+}
+
+// db_new()：proxy 只表示经连接池连接，真正的数据库类型要保留下来，驱动和连接池都按它拼引号和 DSN
+$node = array('host' => 'h', 'name' => "$site/session.db", 'tablepre' => 'nn_');
+$proxy = static fn(array $c): array => array('type' => 'proxy', 'proxy' => $c + array('master' => $node));
+$pool = fn() => $this->pool;
+$dsn = fn() => $this->buildDsn(array('host' => 'h', 'name' => 'n'));
+foreach (array(
+    'proxy.type' => $proxy(array('type' => 'pgsql', 'driver' => 'sqlite')),
+    'proxy.driver' => $proxy(array('driver' => ' Postgres ')),
+    'proxy.driver after a useless proxy.type' => $proxy(array('type' => 'proxy', 'driver' => 'sqlite')),
+    'proxy.master.type' => $proxy(array('type' => '', 'master' => array('type' => 'sqlite') + $node)),
+    'driver next to db.type' => array('type' => 'proxy', 'driver' => 'pgsql', 'master' => $node),
+    'pdo_mysql' => $proxy(array('type' => 'pdo_mysql')),
+    'not text' => $proxy(array('type' => array('pgsql'))),
+    'nothing' => $proxy(array()),
+) as $case => $c) {
+    $db = db_new($c);
+    $out['proxy'][$case] = array(get_class($db), $db->type, $db->qi('a'), Closure::bind($dsn, Closure::bind($pool, $db, ProxyDriver::class)(), ConnectionPool::class)());
+}
+foreach (array('sqlite' => array('type' => 'sqlite', 'master' => $node), 'sqlite in its own section' => array('type' => 'sqlite', 'sqlite' => array('master' => $node)), 'proxy in front of sqlite' => $proxy(array('driver' => 'sqlite'))) as $case => $c) {
+    App::set('db', $db = db_new($c));
+    $out['sqlite'][$case] = array(get_class($db), $db->type, db_find_table('nn_other'), db_column_type('nn_session', 'sid'), db_table('other')->insert(array('v' => $case)), (int)$db->sql_find_one('SELECT COUNT(*) AS n FROM nn_other')['n']);
+}
+$out['postgres'] = db_new(array('type' => 'postgres', 'master' => $node))->type;
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+            $is($got['sql'], array(
+                'sqlite' => array("SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name = 'nn_session'", 'PRAGMA table_info("nn_session")', 'PRAGMA index_list("nn_session")'),
+                'pgsql' => array("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'nn_session'",
+                    "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'nn_session' AND column_name = 'sid'",
+                    "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'nn_session' AND indexname = 'uid_note'"),
+                'mysql' => array("SHOW TABLES LIKE 'nn_session'", 'DESCRIBE `nn_session` `sid`', "SHOW INDEX FROM `nn_session` WHERE Key_name = 'uid_note'"),
+            ), 'statements probing a table, a column and an index');
+            foreach ($dialects as $type) {
+                $is($got['probes'][$type], array(
+                    'found' => array(true, true, true),
+                    'tables' => array(true, false, false, false, false, false),
+                    'fields' => array(true, false, false),
+                    'indexes' => array(false, false, false),
+                    'types' => $type === 'pgsql' ? array('character varying(128)', 'character(32)', 'integer', 'text', false, false) : array('varchar(128)', 'char(32)', 'INTEGER', 'TEXT', false, false),
+                    'lengths' => array(128, 32, 0, 0, 0, 0),
+                ), "{$type} probes");
+                $is($got['bad names'][$type], array(false, false, false, false, false, false, false, array()), "{$type} probes with illegal names: results, statements");
+            }
+            $is($got['errors'], array(array(), ''), 'probes: refused statements, errors logged');
+            $is($got['memo'], array(array(true, 1), array(false, 1), array(false, 1), array(true, 0), array(false, 0), array(false, 0), array(true, 0)), 'one table looked up through three connections twice, then through a new connection: [exists, statements]');
+            $is($got['reused id'], array(array(true, 0), true, array(false, 1)), 'a new connection with the object id of a closed one: old result, same id, new result');
+            $is(array($got['no connection'], $got['no conf']), array(array_fill(0, 2, array(false, false, false, false)), array(true, true, true, true)), 'probes without a connection, and through objects without usable settings');
+            $behind = array('pgsql' => array('ProxyDriver', 'pgsql', '"a"', 'pgsql:host=h;port=5432;dbname=n'), 'sqlite' => array('ProxyDriver', 'sqlite', '"a"', 'sqlite:n'), 'mysql' => array('ProxyDriver', 'mysql', '`a`', 'mysql:host=h;port=3306;dbname=n;charset=utf8mb4'));
+            $is($got['proxy'], array('proxy.type' => $behind['pgsql'], 'proxy.driver' => $behind['pgsql'], 'proxy.driver after a useless proxy.type' => $behind['sqlite'], 'proxy.master.type' => $behind['sqlite'],
+                'driver next to db.type' => $behind['pgsql'], 'pdo_mysql' => $behind['mysql'], 'not text' => $behind['mysql'], 'nothing' => $behind['mysql']), 'db_new() with a proxy: class, type, quoted name, DSN of the pool');
+            $is($got['sqlite'], array('sqlite' => array('PdoDriver', 'sqlite', true, 'varchar(128)', 1, 1), 'sqlite in its own section' => array('PdoDriver', 'sqlite', true, 'varchar(128)', 2, 2), 'proxy in front of sqlite' => array('ProxyDriver', 'sqlite', true, 'varchar(128)', 3, 3)),
+                'db_new() with SQLite: class, type, table found, column type, inserted id, rows');
+            $is($got['postgres'], 'pgsql', 'db_new() with postgres');
+
+            // 2. 整行覆盖与数据库缓存：过期记录每次最多回收 200 行，删满就说明还有积压，下次接着删；没删满则 5 分钟内不再删
+            $text = 'it\'s "x" \\ ?';
+            $kept = array('forever', 'later', 'p_n');
+            foreach ($each('write', '$text = ' . var_export($text, true) . ";\n" . <<<'PHP'
+require_once "$root/core/cache/cache_mysql.php";
+$setConf(array());
+$raw = $make('site', "CREATE TABLE nn_cache (k varchar(32) PRIMARY KEY, v text, expiry INTEGER NOT NULL DEFAULT 0); CREATE TABLE nn_x (\"order\" TEXT, \"count\" INTEGER, name TEXT);
+INSERT INTO nn_x VALUES ('a', 1, 'O''Brien \"x\"'), ('a', 3, 'O''Brien \"x\"'), ('b', 9, 'y')");
+App::set('db', $db = new SimDb("$site/site.db", $type));
+$refused = static function (callable $work): bool { try { $work(); return false; } catch (InvalidArgumentException $e) { return true; } };
+
+$out['replace'] = array(false !== db_replace('cache', array('k' => 'a', 'v' => 'old', 'expiry' => 0)), false !== db_replace('cache', array('v' => $text, 'k' => 'a', 'expiry' => 5)), $read($raw, 'SELECT k, v, expiry FROM nn_cache'));
+$out['sql']['replace'] = $sent();
+$out['nothing to replace'] = array(db_replace('cache', array('bad col' => 1)), db_replace('cache', array()), $refused(static fn() => db_replace('ca"che', array('k' => 'x'))), $sent());
+$raw->exec('DELETE FROM nn_cache');
+
+// set() 每次有 1/50 的机会回收，用固定的随机种子决定抽中或抽不中
+$seed = static function (bool $hit): int { for ($s = 1; ; $s++) { mt_srand($s); if ((1 === mt_rand(1, 50)) === $hit) return $s; } };
+$seeds = array($seed(false), $seed(true));
+$cache = new cache_mysql(array('db' => $db, 'cachepre' => 'p_'));
+$set = static function (int $gc, string $key, $value, int $ttl = 0) use ($cache, $seeds): bool { mt_srand($seeds[$gc]); return $cache->set($key, $value, $ttl); };
+$long = str_repeat('k', 40);
+$out['cache'] = array($set(0, 'a', array('n' => 1), 60), $set(0, 'a', array('n' => $text)), $set(0, $long, 'x'), $cache->get('a'), $cache->get($long), $cache->has('a'), $cache->get('none'),
+    $read($raw, 'SELECT k, expiry FROM nn_cache ORDER BY k'), $cache->delete('a'), $cache->delete('a'), $cache->get('a'));
+$raw->exec("DELETE FROM nn_cache; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) INSERT INTO nn_cache SELECT 'old' || i, '1', 5 FROM n; INSERT INTO nn_cache VALUES ('forever', '1', 0), ('later', '1', " . (time() + 1000) . ')');
+$sent();
+foreach (array(0, 1, 1, 1) as $i => $gc) {
+    if ($i === 3) $raw->exec("INSERT INTO nn_cache VALUES ('old', '1', 5)");
+    $set($gc, 'n', 1);
+    $out['expired'][] = array((int)$read($raw, "SELECT COUNT(*) FROM nn_cache WHERE k LIKE 'old%'")[0][0], array_column($read($raw, "SELECT k FROM nn_cache WHERE k NOT LIKE 'old%' ORDER BY k"), 0));
+}
+$out['sql']['expired'] = preg_replace('/\b\d{10}\b/', 'NOW', $sent('/^DELETE/'));
+$out['clear'] = array($cache->clear(), $read($raw, 'SELECT k FROM nn_cache'));
+$out['sql']['clear'] = $sent();
+
+// 列名是保留字，值里有引号
+$cond = array('order' => 'a', 'count' => array('>' => 0), 'name' => array('O\'Brien "x"', 'z'));
+$sort = array('count' => -1, 'order' => 1);
+$out['sql']['conditions'] = array(db_cond_to_sqladd($cond), db_orderby_to_sqladd($sort + array('x"y' => 1)));
+$out['conditions'] = array(array_map('intval', array_column($db->find('x', $cond, $sort, 2, 1, '', array('count')), 'count')), $refused(static fn() => db_cond_to_sqladd(array('a"b' => 1))), db_orderby_to_sqladd(array('x"y' => 1)));
+$out['sql']['page'] = preg_replace('/ +/', ' ', $sent());
+$out['truncate'] = array(db_truncate('x'), $read($raw, 'SELECT name FROM nn_x'));
+$out['sql']['truncate'] = $sent();
+$out['errors'] = $errors();
+$out['truncate a missing table'] = $db->truncate('nn_none');
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP) as $type => $res) {
+                $sql = $res['sql'];
+                unset($res['sql']);
+                $is($res, array(
+                    'replace' => array(true, true, array(array('a', $text, '5'))),
+                    'nothing to replace' => array(false, false, true, array()),
+                    'cache' => array(true, true, true, array('n' => $text), 'x', true, null, array(array(md5('p_' . str_repeat('k', 40)), '0'), array('p_a', '0')), true, true, null),
+                    'expired' => array(array(250, $kept), array(50, $kept), array(0, $kept), array(1, $kept)),
+                    'clear' => array(true, array()),
+                    'conditions' => array(array(1), true, ''),
+                    'truncate' => array(true, array()),
+                    'errors' => array(array(), ''),
+                    'truncate a missing table' => false,
+                ), "{$type}: replacing rows, the cache table, conditions and emptying tables");
+                $upsert = static fn(string $cols): string => "INSERT INTO \"nn_cache\" ({$cols}) VALUES (?,?,?) ON CONFLICT (\"k\") DO UPDATE SET \"v\" = EXCLUDED.\"v\", \"expiry\" = EXCLUDED.\"expiry\"";
+                $old = '"expiry" > 0 AND "expiry" < NOW LIMIT 200';
+                $rowId = array('sqlite' => 'rowid', 'pgsql' => 'ctid')[$type] ?? '';
+                $where = $q($type, ' WHERE "order"=\'a\' AND "count" > 0 AND "name" IN (') . '\'O\'\'Brien "x"\',\'z\')';
+                $order = $q($type, ' ORDER BY "count"  DESC ,"order"  ASC ');
+                $empty = $type === 'sqlite' ? 'DELETE FROM' : 'TRUNCATE TABLE';
+                $is($sql, array(
+                    'replace' => $type === 'pgsql' ? array($upsert('"k","v","expiry"'), $upsert('"v","k","expiry"'))
+                        : array($q($type, 'REPLACE INTO nn_cache ("k","v","expiry") VALUES (') . "'a','old',0)", $q($type, 'REPLACE INTO nn_cache ("v","k","expiry") VALUES (') . '\'it\'\'s "x" \\ ?\',\'a\',5)'),
+                    'expired' => array_fill(0, 2, $q($type, 'DELETE FROM "nn_cache" WHERE ' . ($rowId === '' ? $old : "{$rowId} IN (SELECT {$rowId} FROM \"nn_cache\" WHERE {$old})"))),
+                    'clear' => array($q($type, "{$empty} \"nn_cache\"")),
+                    'conditions' => array($where, $order),
+                    'page' => array(preg_replace('/ +/', ' ', $q($type, 'SELECT "count" FROM "nn_x"') . $where . $order) . ($type === 'pgsql' ? 'LIMIT 1 OFFSET 1' : 'LIMIT 1,1')),
+                    'truncate' => array($q($type, "{$empty} \"nn_x\"")),
+                ), "{$type}: the statements for them");
+            }
+
+            // 3. 各 Service：筛选统计、首页频道、子栏目最新、标签、热词、批次明细、采集查重、聚合条件与重复影片
+            foreach ($each('services', <<<'PHP'
+use App\Repository\RepositoryFactory;
+use App\Service\Admin\HotManageService;
+use App\Service\Block\VodBlockService;
+use App\Service\Collection\ApiBatchItemService;
+use App\Service\Collection\ApiBatchService;
+use App\Service\Collection\ApiExecutionService;
+use App\Service\Content\CateService;
+use App\Service\Content\KeywordService;
+use App\Service\Content\TagFlowService;
+use App\Service\Content\VideoService;
+use App\Service\Front\TypeService;
+$setConf(array('tag_num' => 5, 'url_rewrite_on' => 0, 'route' => array_combine(array('vod', 'art', 'tag', 'list', 'cate'), array('vod', 'art', 'tag', 'list', 'cate'))));
+\App\Service\System\ThrottleService::$storeDir = $site . '/throttle';
+$_SERVER['lang'] += array_fill_keys(array('month_ago', 'day_ago', 'hour_ago', 'minute_ago', 'second_ago'), '');
+$raw = $make('site', "CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0); INSERT INTO nn_kv (k, v) VALUES ('content_schema_v1', '1'), ('article_tag_schema_v1', '{\"done\":1}'); "
+    . $table('vod', 'vid', implode(' ', array_diff(VideoService::allColumns(), array('vid', 'cid', 'status', 'views', 'favorites', 'likes', 'create_date'))), 'cid status views favorites likes create_date')
+    . $table('art', 'aid', 'name tag pic', 'cid views favorites likes create_date') . $table('vod_vid', 'vid', '', 'cid') . $table('art_aid', 'aid', '', 'cid')
+    . $table('tag', 'tagid', 'name', 'count', ', UNIQUE (name)') . $table('tag_id', 'id', '', 'tagid vid', ', UNIQUE (tagid, vid)') . $table('tag_art', 'id', '', 'tagid aid', ', UNIQUE (tagid, aid)')
+    . $table('search_hot', 'id', 'keyword', 'count create_time update_time', ', UNIQUE (keyword)') . $table('api_import_batch', 'id', 'source_code', 'status')
+    . $table('api_import_batch_item', 'id', 'vod_name action_type result_status diff_fields diff_snapshot update_scope', 'batch_id vid cid create_date')
+    . "INSERT INTO nn_vod (vid, cid, name, status, views, area, lang, year) VALUES (1, 2, '甲', 0, 10, '美国', '英语', '2024'), (2, 2, '甲', 0, 50, '美国', '英语', '2024'), (3, 2, '乙', 1, 30, '香港', '粤语', '2023'), (4, 3, '甲', 0, 40, '中国大陆', '国语', '2024'),
+        (5, 3, '丙', 0, 20, '', '', ''), (6, 6, '丁', 0, 5, '日本', '日语', '2022'), (7, 6, '乙', 0, 70, '日本', '日语', '2022'), (8, 4, '戊', 0, 99, '', '', ''), (9, 3, '己', 2, 100, '', '', ''); INSERT INTO nn_vod_vid SELECT vid, cid FROM nn_vod WHERE status = 0;
+        INSERT INTO nn_art (aid, cid, name, views) VALUES (1, 8, '早', 5), (2, 8, '晚', 3), (3, 10, '午', 1); INSERT INTO nn_art_aid SELECT aid, cid FROM nn_art; INSERT INTO nn_tag (tagid, name, count) VALUES (3, '动作', 9);
+        INSERT INTO nn_search_hot (id, keyword, count, update_time) VALUES (1, 'a1', 5, 1), (2, 'a2', 9, 1), (3, 'a3', 7, 1), (4, 'a4', 7, 1), (5, 'b1', 8, 1);
+        INSERT INTO nn_api_import_batch_item (id, batch_id, vod_name, action_type, result_status, diff_fields) VALUES (1, 7, '甲', 'skip', 'unchanged', ''), (2, 7, '乙', 'update', 'update', '[\"播放地址\",\"封面\"]'), (3, 7, '丙', 'skip', 'skip', ''),
+        (4, 7, '丁', 'skip', 'unbound', ''), (5, 7, '戊', 'create', 'create', ''), (6, 7, '甲二', 'skip', 'unchanged', ''), (7, 8, '己', 'skip', 'origin_pending', '')");
+// 1、5 是影视频道，7、9 是文章频道；4 号栏目不开放
+list($gid, $grouplist, $catelist) = array(0, array(0 => array('allowread' => 1)), array());
+foreach (array(1 => array(0, 0, 1), 2 => array(1, 0, 0), 3 => array(1, 0, 0), 4 => array(1, 0, 0), 5 => array(0, 0, 1), 6 => array(5, 0, 0), 7 => array(0, 1, 1), 8 => array(7, 1, 0), 9 => array(0, 1, 1), 10 => array(9, 1, 0)) as $cid => list($cup, $model, $category))
+    $catelist[$cid] = array('cid' => $cid, 'cup' => $cup, 'type' => 1, 'model' => $model, 'category' => $category, 'name' => "c$cid", 'alias' => '', 'url' => "/c$cid", 'videos' => 0, 'accesson' => $cid === 4 ? 1 : 0, 'accesslist' => array());
+App::set('db', $db = new SimDb("$site/site.db", $type));
+
+$out['facets'] = $call(TypeService::class, 'rawFacets', array(3, 2))['rows'];
+$out['default channel'] = TypeService::defaultCid($catelist);
+$out['sql']['facets'] = $sent('/GROUP BY/');
+$nav = array_intersect_key($catelist, array(1 => 0, 5 => 0, 7 => 0, 9 => 0));
+$pick = static fn(array $channels): array => array_map(static fn(array $ch): array => array($ch['videos'] ?? $ch['arts'], array_keys($ch['list']), array_map(static fn(array $v): int => (int)($v['vid'] ?? $v['aid']), $ch['top'])), $channels);
+$out['channels'] = array($pick(VodBlockService::channels('vod', $nav, $catelist, 2, 2)), $pick(VodBlockService::channels('art', $nav, $catelist, 1, 1)));
+$out['sql']['channels'] = $sent('/UNION ALL/');
+$out['latest'] = array_map(static fn(int $dir): array => array_keys($call(CateService::class, 'cateTopRows', 'vod_vid', 'vid', array(2, 3, 6), 1, $dir)), array(-1, 1));
+$out['sql']['latest'] = $sent();
+
+$out['tags'] = array_map(static fn(int $i): array => array_map(static fn(string $map): array => json_decode($map, true), TagFlowService::postBatch(array(1 => '科幻,动作', 2 => '动作, 冒险 ,科幻'), false)), array(1, 2));
+array_push($out['tags'], $read($raw, 'SELECT tagid, name, count FROM nn_tag ORDER BY tagid'), $read($raw, 'SELECT tagid, vid FROM nn_tag_id ORDER BY tagid, vid'));
+$out['sql']['tags'] = array_slice($sent('/nn_tag(?:_id)?\W/'), 0, 4);
+
+$words = static function (string $word) use ($call): array { $page = $call(HotManageService::class, 'findPage', $word, 2, 2); return array((int)$page['count'], array_values(array_column($page['rows'], 'keyword'))); };
+$out['hot words'] = array($words('a'), $words(''));
+$out['sql']['hot words'] = $sent('/ LIKE .* LIMIT /');
+foreach (array(array('192.0.2.1', '新词 &amp; x'), array('192.0.2.1', '新词 &amp; x'), array('192.0.2.2', '新词 &amp; x'), array('192.0.2.3', 'a1')) as list($_SERVER['REMOTE_ADDR'], $word)) KeywordService::record($word); // 第二次还在限速内
+$out['recorded words'] = $read($raw, 'SELECT keyword, count, update_time > 1 FROM nn_search_hot WHERE id = 1 OR id > 5 ORDER BY id');
+$out['sql']['recorded words'] = array_values(array_unique($sent('/^INSERT/')));
+
+$items = static function (array $filters, int $page): array { $res = ApiBatchItemService::paginateFiltered(7, $filters, $page, 2); return array($res['total'], $res['page'], $res['totalpage'], array_map('intval', array_column($res['items'], 'id'))); };
+$out['batch items'] = array($items(array(), 2));
+$out['sql']['batch items'] = $sent('/ LIMIT /');
+array_push($out['batch items'], $items(array('action_type' => 'skip'), 2), $items(array('field_group' => 'play'), 1), $items(array('keyword' => '甲'), 1), $items(array('action_type' => 'no_player'), 9));
+$out['batch skips'] = array_map(static fn(array $s): array => array($s['total'], $s['dominant_key'] ?? ''), ApiBatchItemService::skipBreakdownBatch(array(7, 8, 99)));
+$out['batch columns'] = array(ApiBatchService::itemSupportsField('result_status'), ApiBatchService::itemSupportsField('none'));
+
+// 聚合条件：数字按数字比，文本按文本比；写法不在白名单里的一律拒绝
+$vod = static fn(): QueryBuilder => RepositoryFactory::vod()->builder();
+$having = static function (string $expr, string $op, $value) use ($vod): array {
+    $query = $vod()->select(array('name'))->groupBy('name')->having($expr, $op, $value)->orderBy('name');
+    return array(substr($query->toSql(), strpos($query->toSql(), ' HAVING ') + 8), array_column($query->get(), 'name'));
+};
+$out['having'] = array($having('count(*)', '>', 1), $having('COUNT(vid)', '>=', 3), $having('Count(distinct cid)', '>', 1), $having('sum(views)', '>=', 100), $having('AVG(views)', '>', 33.3), $having('Min(views)', '>', 30), $having('max(views)', '<=', 50), $having('name', '>', '己'));
+$out['wrongly accepted'] = array();
+foreach (array('COUNT(*); DROP TABLE nn_vod', 'COUNT(*) OR 1=1', 'RAND()', 'a+b', 't.col', 'COUNT(t.col)', 'COUNT( * )', 'COUNT(*) ', "COUNT(*)\n", "name\n", 'COUNT(DISTINCT *)', 'COUNT(DISTINCT cid,vid)', 'SUM(*)', 'SUM(DISTINCT views)', 'COUNT(`vid`)', 'COUNT("vid")', 'GROUP_CONCAT(name)', 'SLEEP(5)', '1', '') as $expr) {
+    try { $vod()->having($expr, '>', 1); $out['wrongly accepted'][] = $expr; } catch (InvalidArgumentException $e) {}
+}
+foreach (array('> 0 OR 1 =', 'IN', '') as $op) {
+    try { $vod()->having('COUNT(*)', $op, 1); $out['wrongly accepted'][] = $op; } catch (InvalidArgumentException $e) {}
+}
+$sent();
+$out['duplicates'] = VideoService::findDuplicates();
+$out['sql']['duplicates'] = $sent();
+
+// 采集查重：片名前带全角空格的旧记录靠 LIKE 找回来，片名里的 % 和 _ 不当通配符
+$raw->exec("INSERT INTO nn_vod (vid, cid, name) VALUES (10, 2, '\u{3000}旧 100%_=片'), (11, 2, '\u{3000}旧 1000__片')");
+$film = static fn(int $id, string $name): array => array('vod_id' => $id, 'type_id' => 1, 'type_name' => '电影', 'vod_name' => $name);
+$index = array('ids' => array(1 => 2), 'names' => array('电影' => 2), 'legacy' => array(), 'pending' => array(), 'pendingIds' => array());
+$out['stored films'] = array_map('array_keys', $call(ApiExecutionService::class, 'findExistingVideos', array($film(1, '甲'), $film(2, '旧 100%_=片'), $film(3, '没有')), $index));
+$out['sql']['stored films'] = array_map(static fn(string $sql): string => (string)strstr($sql, ' OR ', true), array_slice($sent('/ LIKE /'), 0, 1));
+$out['errors'] = $errors();
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP) as $type => $res) {
+                $sql = $res['sql'];
+                $having = $res['having'];
+                unset($res['sql'], $res['having']);
+                $is($res, array(
+                    'facets' => array(array('', '', '', 1), array('中国大陆', '国语', '2024', 1), array('美国', '英语', '2024', 2)),
+                    'default channel' => 1,
+                    'channels' => array(array(1 => array(4, array(5, 4), array(2, 4)), 5 => array(2, array(7, 6), array(7, 6))), array(7 => array(2, array(2), array(1)), 9 => array(1, array(3), array(3)))),
+                    'latest' => array(array(2, 5, 7), array(1, 4, 6)),
+                    'tags' => array_merge(array_fill(0, 2, array(1 => array(4 => '科幻', 3 => '动作'), 2 => array(3 => '动作', 5 => '冒险', 4 => '科幻'))),
+                        array(array(array('3', '动作', '2'), array('4', '科幻', '2'), array('5', '冒险', '1')), array(array('3', '1'), array('3', '2'), array('4', '1'), array('4', '2'), array('5', '2')))),
+                    'hot words' => array(array(4, array('a3', 'a1')), array(5, array('a4', 'a3'))),
+                    'recorded words' => array(array('a1', '6', '1'), array('新词 &amp; x', '2', '1')),
+                    'batch items' => array(array(6, 2, 3, array(4, 3)), array(4, 2, 2, array(3, 1)), array(1, 1, 1, array(2)), array(2, 1, 1, array(6, 1)), array(1, 1, 1, array(3))),
+                    'batch skips' => array(7 => array(4, 'unchanged'), 8 => array(1, 'origin_pending'), 99 => array(0, '')),
+                    'batch columns' => array(true, false),
+                    'wrongly accepted' => array(),
+                    'duplicates' => array(array('group_vid' => 1, 'name' => '甲', 'vids' => array(1, 2, 4), 'count' => 3, 'states' => array(3)), array('group_vid' => 3, 'name' => '乙', 'vids' => array(3, 7), 'count' => 2, 'states' => array(1 => 1, 0 => 1))),
+                    'stored films' => array('2:甲' => array(1, 2), '2:旧 100%_=片' => array(10)),
+                    'errors' => array(array(), ''),
+                ), "{$type}: results of the services");
+                $mark = $type === 'sqlite' ? 'CAST(? AS NUMERIC)' : '?';
+                $want = array();
+                foreach (array(array('COUNT(*) >', array('乙', '甲')), array('COUNT("vid") >=', array('甲')), array('COUNT(DISTINCT "cid") >', array('乙', '甲')), array('SUM("views") >=', array('乙', '己', '甲')),
+                    array('AVG("views") >', array('乙', '己', '戊', '甲')), array('MIN("views") >', array('己', '戊')), array('MAX("views") <=', array('丁', '丙', '甲')), array('"name" >', array('戊', '甲'))) as list($expr, $names)) {
+                    $want[] = array($q($type, $expr . ' ' . ($expr === '"name" >' ? '?' : $mark) . ' ORDER BY "name" ASC'), $names);
+                }
+                $is($having, $want, "{$type}: aggregate conditions and the names they keep");
+                $union = static fn(string $outer, string ...$parts): string => $q($type, implode(' UNION ALL ', array_map(static fn(string $part): string => $type === 'sqlite' ? "SELECT {$outer} FROM ({$part})" : "({$part})", $parts)));
+                $latest = static fn(string $id, string $index, string $marks, int $n): string => "SELECT ? AS ch_cid, \"{$id}\" FROM \"nn_{$index}\" WHERE \"cid\" IN ({$marks}) ORDER BY \"{$id}\" DESC LIMIT {$n}";
+                $top = static fn(string $id, string $table, string $marks, string $status, int $n): string => "SELECT ? AS ch_cid, \"{$id}\" FROM \"nn_{$table}\" WHERE \"cid\" IN ({$marks}){$status} ORDER BY \"views\" DESC LIMIT {$n}";
+                $each1 = static fn(string $dir): array => array_fill(0, 3, "SELECT \"vid\", \"cid\" FROM \"nn_vod_vid\" WHERE \"cid\" = ? ORDER BY \"vid\" {$dir} LIMIT 1");
+                $insert = array('sqlite' => 'INSERT OR IGNORE INTO', 'pgsql' => 'INSERT INTO', 'mysql' => 'INSERT IGNORE INTO')[$type];
+                $skip = $type === 'pgsql' ? ' ON CONFLICT DO NOTHING' : '';
+                $is($sql, array(
+                    'facets' => array($q($type, 'SELECT "area", "lang", "year", COUNT(*) AS n FROM "nn_vod" WHERE cid IN (2,3) AND "status" IN (0) GROUP BY "area", "lang", "year"'), $q($type, 'SELECT cid, COUNT(*) AS n FROM "nn_vod" WHERE "status" IN (0) GROUP BY cid')),
+                    'channels' => array(
+                        $union('ch_cid, "vid"', $latest('vid', 'vod_vid', '?,?,?', 2), $latest('vid', 'vod_vid', '?,?', 2)), $union('ch_cid, "vid"', $top('vid', 'vod', '?,?,?', ' AND "status" IN (0)', 2), $top('vid', 'vod', '?,?', ' AND "status" IN (0)', 2)),
+                        $union('ch_cid, "aid"', $latest('aid', 'art_aid', '?,?', 1), $latest('aid', 'art_aid', '?,?', 1)), $union('ch_cid, "aid"', $top('aid', 'art', '?,?', '', 1), $top('aid', 'art', '?,?', '', 1)),
+                    ),
+                    'latest' => array($union('"vid", "cid"', ...$each1('DESC')), $union('"vid", "cid"', ...$each1('ASC'))),
+                    'tags' => array($q($type, 'SELECT "tagid", "name" FROM "nn_tag" WHERE "name" IN (?,?,?) ORDER BY "tagid" ASC'), $q($type, "{$insert} \"nn_tag\" (\"name\",\"count\") VALUES (?,?),(?,?){$skip}"),
+                        $q($type, 'SELECT "tagid", "name" FROM "nn_tag" WHERE "name" IN (?,?) ORDER BY "tagid" ASC'), $q($type, "{$insert} \"nn_tag_id\" (\"tagid\",\"vid\") VALUES (?,?),(?,?),(?,?),(?,?),(?,?){$skip}")),
+                    'hot words' => array($q($type, 'SELECT "id", "keyword", "count", "create_time", "update_time" FROM "nn_search_hot" WHERE "keyword" LIKE ? ORDER BY "count" DESC, "update_time" DESC, "id" DESC ') . ($type === 'pgsql' ? 'LIMIT 2 OFFSET 2' : 'LIMIT 2,2')),
+                    'recorded words' => array($type === 'mysql' ? 'INSERT INTO `nn_search_hot` (`keyword`,`count`,`create_time`,`update_time`) VALUES (?,1,?,?) ON DUPLICATE KEY UPDATE `count`=`count`+1,`update_time`=?'
+                        : 'INSERT INTO "nn_search_hot" (keyword,count,create_time,update_time) VALUES (?,1,?,?) ON CONFLICT (keyword) DO UPDATE SET count = "nn_search_hot".count + 1, update_time = ?'),
+                    'batch items' => array($q($type, 'SELECT "id","batch_id","vid","cid","vod_name","action_type","result_status","diff_fields","diff_snapshot","update_scope","create_date" FROM "nn_api_import_batch_item" WHERE "batch_id" = ? ORDER BY "id" DESC LIMIT 2 OFFSET 2')),
+                    'duplicates' => array($q($type, "SELECT \"name\",COUNT(*) as count FROM \"nn_vod\" GROUP BY \"name\" HAVING COUNT(*) > {$mark} ORDER BY \"count\" DESC LIMIT 200"), $q($type, 'SELECT "vid","name","status" FROM "nn_vod" WHERE "name" IN (?,?) ORDER BY "vid" ASC')),
+                    'stored films' => array($q($type, 'SELECT vid,cid,name FROM "nn_vod" WHERE cid IN (?) AND (name LIKE ? ESCAPE \'=\'')),
+                ), "{$type}: statements of the services");
+            }
+
+            // 4. 文章标签：升级前按影片自己保存的标签核对绑定；同名标签已换了 ID 时跳过；迁移、同步和重算重复执行结果不变
+            foreach ($each('tags', <<<'PHP'
+use App\Service\Content\ArticleTagService as Tags;
+$setConf(array('tag_num' => 5));
+$raw = $make('site', "CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0); INSERT INTO nn_kv (k, v) VALUES ('content_schema_v1', '1'); " . $table('vod', 'vid', 'tag', 'cid status') . $table('art', 'aid', 'tag', 'cid')
+    . $table('tag', 'tagid', 'name', 'count', ', UNIQUE (name)') . $table('tag_id', 'id', '', 'tagid vid', ', UNIQUE (tagid, vid)') . $table('tag_art', 'id', '', 'tagid aid', ', UNIQUE (tagid, aid)')
+    // 3、4、5 号的绑定其实来自同号的文章：影片自己的标签里没有 12 号
+    . "INSERT INTO nn_vod (vid, cid, tag) VALUES (1, 2, '{\"12\":\"x\"}'), (2, 2, '{\"12\" : \"x\", \"1\" :\"y\"}'), (3, 2, '{\"112\":\"x\"}'), (4, 2, ''), (5, 2, '{\"5\":\"12\"}'), (11, 2, '{\"21\":\"甲\"}');
+    INSERT INTO nn_tag_id (tagid, vid) VALUES (12, 1), (12, 2), (1, 2), (12, 3), (12, 4), (12, 5), (21, 10), (21, 11), (22, 99); INSERT INTO nn_tag (tagid, name, count) VALUES (3, '动作', 9), (9, '同名', 0)");
+list($gid, $grouplist, $catelist) = array(0, array(0 => array('allowread' => 1)), array(2 => array('cid' => 2, 'name' => '电影', 'accesson' => 0)));
+App::set('db', $db = new SimDb("$site/site.db", $type));
+$out['before the upgrade'] = array(Tags::visibleCount(12), Tags::visibleCount(1));
+$out['sql']['before the upgrade'] = $call(Tags::class, 'legacyVideoCondition');
+$raw->exec("INSERT INTO nn_kv (k, v) VALUES ('article_tag_schema_v1', '{\"done\":1}')");
+$out['after the upgrade'] = array(Tags::visibleCount(12), $call(Tags::class, 'legacyVideoCondition'));
+
+$sent();
+foreach (array(1, 2) as $i) Tags::ensureNames(array(3 => '改名', 5 => '新\'标签"', 7 => '同名'));
+$out['names'] = $read($raw, 'SELECT tagid, name, count FROM nn_tag ORDER BY tagid');
+$out['sql']['names'] = $sent('/^INSERT/')[0];
+$state = static fn(): array => array($read($raw, 'SELECT tagid, aid FROM nn_tag_art ORDER BY tagid, aid'), $read($raw, 'SELECT tagid, vid FROM nn_tag_id WHERE tagid > 20 ORDER BY tagid, vid'), $read($raw, 'SELECT tagid, count FROM nn_tag WHERE tagid > 20 ORDER BY tagid'));
+foreach (array(1, 2) as $i) Tags::migrateRows(array(array('aid' => 10, 'tag' => '{"21":"甲","22":"乙"}'), array('aid' => 11, 'tag' => '{"21":"甲"}')));
+$out['migrated'] = $state();
+$out['sql']['migrated'] = array_slice($sent('/^(?:INSERT|DELETE|UPDATE)/'), 0, 4);
+foreach (array(1, 2) as $i) Tags::sync(10, array(22 => '乙', 23 => '丙'));
+$out['synced'] = $state();
+$out['sql']['synced'] = array_slice($sent('/^(?:INSERT|DELETE)/'), 0, 3);
+Tags::sync(10, array());
+$out['cleared'] = $state();
+$out['errors'] = $errors();
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP) as $type => $res) {
+                $sql = $res['sql'];
+                unset($res['sql']);
+                $videos = array(array('21', '11'), array('22', '99'));
+                $is($res, array(
+                    'before the upgrade' => array(2, 1),
+                    'after the upgrade' => array(5, ''),
+                    'names' => array(array('3', '动作', '9'), array('5', '新\'标签"', '0'), array('9', '同名', '0')),
+                    'migrated' => array(array(array('21', '10'), array('21', '11'), array('22', '10')), $videos, array(array('21', '3'), array('22', '2'))),
+                    'synced' => array(array(array('21', '11'), array('22', '10'), array('23', '10')), $videos, array(array('21', '2'), array('22', '2'), array('23', '1'))),
+                    'cleared' => array(array(array('21', '11')), $videos, array(array('21', '2'), array('22', '1'), array('23', '0'))),
+                    'errors' => array(array(), ''),
+                ), "{$type}: article tags [article links, video links, totals]");
+                $insert = array('sqlite' => 'INSERT OR IGNORE INTO', 'pgsql' => 'INSERT INTO', 'mysql' => 'INSERT IGNORE INTO')[$type];
+                $names = $q($type, "{$insert} \"nn_tag\" (tagid,name,\"count\") VALUES (?,?,0)");
+                $links = static fn(int $n): string => $q($type, "{$insert} \"nn_tag_art\" (tagid,aid) VALUES " . implode(',', array_fill(0, $n, '(?,?)'))) . ($type === 'pgsql' ? ' ON CONFLICT (tagid,aid) DO NOTHING' : '');
+                $skip = $type === 'pgsql' ? ' ON CONFLICT DO NOTHING' : '';
+                $is($sql, array(
+                    'before the upgrade' => array('sqlite' => " AND replace(c.tag,' ','') LIKE '%\"' || r.tagid || '\":%'", 'pgsql' => " AND c.tag ~ CONCAT('\"',r.tagid,'\"[[:space:]]*:')", 'mysql' => " AND c.tag REGEXP CONCAT('\"',r.tagid,'\"[[:space:]]*:')")[$type],
+                    'names' => $names . ',(?,?,0)' . $skip,
+                    'migrated' => array($names . ',(?,?,0)' . $skip, $links(3), $q($type, 'DELETE FROM "nn_tag_id" WHERE (vid=? AND tagid IN (?,?))'),
+                        $q($type, 'UPDATE "nn_tag" AS t SET "count"=(SELECT COUNT(DISTINCT v.vid) FROM "nn_tag_id" v WHERE v.tagid=t.tagid)+(SELECT COUNT(*) FROM "nn_tag_art" a WHERE a.tagid=t.tagid) WHERE t.tagid IN (?,?)')),
+                    'synced' => array($names . $skip, $q($type, 'DELETE FROM "nn_tag_art" WHERE aid=? AND tagid NOT IN (?,?)'), $links(2)),
+                ), "{$type}: statements for article tags");
+            }
+        }
+
+        // 5. 上面没有执行到的语句也不能写死反引号或 `LIMIT 起点,条数`（KeywordService 和 cache_mysql 的 MySQL 分支除外）
+        foreach (array('Front/TypeService', 'Block/VodBlockService', 'Content/TagFlowService', 'Content/CateService', 'Content/ArticleTagService', 'Admin/HotManageService', 'Collection/ApiBatchItemService', 'Collection/ApiBatchService', 'Collection/Traits/ApiVideoImportTrait') as $file) {
+            $strings = '';
+            foreach (token_get_all((string)file_get_contents("{$root}/core/app/Service/{$file}.php")) as $tok) {
+                if (is_array($tok) && in_array($tok[0], array(T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE), true)) $strings .= $tok[1] . "\n";
+            }
+            if ($file === 'Content/TagFlowService') { // 清理标签名时要去掉的标点里有一个反引号，与加引号无关
+                $strings = str_replace("'`'", '', $strings, $n);
+                $is($n, 1, 'lone backticks in TagFlowService, the one in its punctuation list');
+            }
+            propAssert($strings !== '' && !str_contains($strings, '`'), "{$file} quotes a name with backticks on every database");
+            propAssert(!preg_match('/\bLIMIT\s*\d*[\'"]?\s*,/i', $strings), "{$file} pages with LIMIT offset,rows on every database");
+        }
+
+        // 6. 建表语句：每张表都是 utf8mb4
+        $sql = (string)preg_replace('/^\s*(?:#|--).*$/m', '', (string)file_get_contents("{$root}/core/install/install.sql"));
+        $tables = preg_match_all('/^CREATE TABLE (?:IF NOT EXISTS )?`(\w+)`.*?^\)([^;]*);/ms', $sql, $m, PREG_SET_ORDER);
+        $is($tables, preg_match_all('/\bCREATE TABLE\b/i', $sql), 'tables parsed from install.sql');
+        propAssert($tables > 30, "install.sql creates only {$tables} tables");
+        foreach ($m as list(, $name, $options)) propAssert(preg_match('/\bCHARSET=utf8mb4\b/', $options) === 1, "{$name} is not a utf8mb4 table:{$options}");
+        propAssert(!preg_match('/\butf8(?:mb3)?(?:_\w+)?\b/i', $sql, $m), 'install.sql still uses ' . ($m[0] ?? ''));
+
+        // 7. 主题 1、6 详情页：有观看记录时按钮是「继续播放」。刚打开页面保持不变；切换线路后链接换成该线路的第一集，文字还原，续播标记和提示一起去掉
+        $fn = static fn(string $js, string $name): string => preg_match('/\bfunction ' . $name . '\([^)]*\)\s*(\{(?:[^{}]++|(?1))*+\})/', $js, $m) === 1 ? $m[1] : '';
+        foreach (array(1 => array('firstPlayBtn', 'syncFirstPlay', 'activate'), 6 => array('playNow', 'syncPlayNow', 'activateSource')) as $n => list($btn, $sync, $switch)) {
+            $file = "{$root}/template/niuniucms_template{$n}/js/theme.js";
+            if (!is_file($file)) continue;
+            $js = (string)file_get_contents($file);
+            propAssert(preg_match("/if \({$btn}\.hasAttribute\('data-nn-resumed'\)\) \{\s*if \(keepResume\) return;\s*var label = {$btn}\.querySelector\('span'\) \|\| {$btn};\s*label\.textContent = {$btn}\.getAttribute\('data-nn-default-label'\) \|\| '[^']+';"
+                . "\s*{$btn}\.removeAttribute\('data-nn-resumed'\);\s*{$btn}\.removeAttribute\('title'\);\s*\}\s*{$btn}\.setAttribute\('href', href\);/", $fn($js, $sync)) === 1, "template{$n} does not restore the play button when its link moves to another line");
+            $is(array(substr_count($js, "{$sync}(idx, keepResume);"), substr_count($js, "{$switch}(idx, false);"), substr_count($js, "{$switch}(0, true);")), array(1, 1, 1), "template{$n}: calls passing keepResume on, dropping it on a click, keeping it on load");
+            $resume = $fn($js, 'initDetailResumeAndStrips');
+            $at = array_map(static fn(string $code) => strpos($resume, $code), array("ctaEl.setAttribute('data-nn-resumed', '1');", "ctaEl.setAttribute('data-nn-default-label', ((span || ctaEl).textContent || '').trim());", 'span.textContent = epLabel;', "ctaEl.textContent = '';"));
+            propAssert(!in_array(false, $at, true) && $at[1] < min($at[2], $at[3]), "template{$n} does not remember the default label before replacing it");
+        }
+    } finally {
+        rmdir_recusive($site);
+    }
+});
+
+// =========================================================================
+// P102: 爬虫验证（普通访客、仿冒与真实的爬虫、内网、关键词里的空白项、搜狗手机浏览器、IPv4 映射地址）和设置页说明；宿主机路径守卫；
+//       采集配置在 SQLite、PostgreSQL、MySQL 上的写入；没写值的 HTML 属性；服务器配置拒绝的文件和目录
+// =========================================================================
+runProperty('P102', 'Crawler checks for visitors, forged and genuine crawlers, and their settings page; the host path guard; collection settings on SQLite, PostgreSQL and MySQL; HTML attributes without a value; files and directories the server samples refuse', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot) {
+    $root = rtrim(APP_PATH, '/\\');
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $site = sys_get_temp_dir() . '/p102_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site, 0755);
+    try {
+        // 1. 爬虫验证。先登记固定的 DNS 记录：地址反查出的主机名，以及这个主机名正查出的地址
+        $ptr = $hosts = array();
+        $dns = static function (string $ip, string $host, ?array $ips = null) use (&$ptr, &$hosts): void {
+            $ptr[$ip] = $host;
+            $hosts[strtolower(rtrim($host, '.'))] = $ips ?? array($ip);
+        };
+        $dns('203.0.113.21', 'host-21.evil.test');
+        $dns('203.0.113.22', 'crawl-22.googlebot.com', array('66.249.66.22'));
+        $dns('203.0.113.23', 'evilgooglebot.com');
+        $dns('203.0.113.24', 'googlebot.com.evil.test');
+        $dns('66.249.66.1', 'Crawl-1.Googlebot.com.', array('198.51.100.7', '66.249.66.1'));
+        foreach (array(2, 3, 4) as $n) $dns("66.249.66.{$n}", "crawl-{$n}.googlebot.com");
+        $dns('2001:4860:4801:10::1', 'crawl-v6.googlebot.com', array('2001:4860:4801:0010:0:0:0:1'));
+        $chrome = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+        $google = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)';
+        $baidu = 'Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)';
+        // 每项为：访客地址、User-Agent、配置、逐次访问的结果（429 是被拦）、一共查了哪些 DNS 记录
+        $cases = array(
+            // 没有自称爬虫的访客不查 DNS，照常受 IP 限流
+            'Chrome' => array('203.0.113.1', $chrome, array('ip_limit' => 2), array('passed', 'passed', 429), array()),
+            'Firefox' => array('203.0.113.2', 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0', array(), array('passed'), array()),
+            'iPhone' => array('203.0.113.3', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1', array(), array('passed'), array()),
+            'Chrome over IPv6' => array('2400:3200:1::9', $chrome, array(), array('passed'), array()),
+            'the Sogou mobile browser' => array('203.0.113.5', 'Mozilla/5.0 (Linux; U; Android 14; zh-cn) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0 Mobile Safari/537.36 SogouMSE,SogouMobileBrowser/7.32', array(), array('passed'), array()),
+            // 列表里的空白项不算命中任何人，关键词前后的空格不影响识别
+            'Chrome with nothing but blank keywords' => array('203.0.113.6', $chrome, array('bot_list' => array('', '  ', null, "\t")), array('passed'), array()),
+            'Chrome with some blank keywords' => array('203.0.113.7', $chrome, array('bot_list' => array('', 'Googlebot', ' ')), array('passed'), array()),
+            'a forged Googlebot with some blank keywords' => array('203.0.113.8', $google, array('bot_list' => array('', ' Googlebot ', ' ')), array(429), array('203.0.113.8')),
+            // 仿冒的：没有反查记录、反查域不对、主机名正查不到这个地址。拦下之后的惩罚期内不再查 DNS
+            'a forged Googlebot' => array('203.0.113.11', $google, array(), array(429, 429), array('203.0.113.11')),
+            'a forged googlebot in lower case' => array('203.0.113.12', strtolower($google), array(), array(429), array('203.0.113.12')),
+            'a forged Baiduspider' => array('203.0.113.21', $baidu, array(), array(429), array('203.0.113.21')),
+            'a forged Sogou spider' => array('203.0.113.13', 'Sogou web spider/4.0(+http://www.sogou.com/docs/help/webmasters.htm#07)', array(), array(429), array('203.0.113.13')),
+            'a reverse record that googlebot.com does not confirm' => array('203.0.113.22', $google, array(), array(429), array('203.0.113.22', 'crawl-22.googlebot.com')),
+            'a reverse record under evilgooglebot.com' => array('203.0.113.23', $google, array(), array(429), array('203.0.113.23')),
+            'a reverse record under googlebot.com.evil.test' => array('203.0.113.24', $google, array(), array(429), array('203.0.113.24')),
+            'a Google address claiming to be Baiduspider' => array('66.249.66.2', $baidu, array(), array(429), array('66.249.66.2')),
+            'a keyword without a registered domain' => array('203.0.113.15', 'FooBot/1.0', array('bot_list' => array('Googlebot', 'FooBot')), array(429), array()),
+            'no User-Agent' => array('203.0.113.16', '', array(), array(429), array()),
+            // 设置页说的办法：真正的 DuckDuckBot 通不过核验时，从列表里删掉它就按普通访客处理
+            'DuckDuckBot failing the check' => array('203.0.113.25', 'DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)', array(), array(429), array('203.0.113.25')),
+            'DuckDuckBot after its keyword is removed' => array('203.0.113.26', 'DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)', array('bot_list' => array('Googlebot', 'Baiduspider')), array('passed'), array()),
+            // 旧配置里的 verify_dns 不管写什么都一样核验
+            'a forged Googlebot with verify_dns off' => array('203.0.113.17', $google, array('verify_dns' => false), array(429), array('203.0.113.17')),
+            'a forged Googlebot with verify_dns on' => array('203.0.113.18', $google, array('verify_dns' => true), array(429), array('203.0.113.18')),
+            // 真实的爬虫通过核验以后，照样受 IP 和 Session 限流
+            'Googlebot up to the IP limit' => array('66.249.66.1', $google, array('ip_limit' => 2), array('passed', 'passed', 429), array_merge(...array_fill(0, 3, array('66.249.66.1', 'crawl-1.googlebot.com')))),
+            'Googlebot up to the session limit' => array('66.249.66.3', $google, array('session_limit' => 1), array('passed', 429), array_merge(...array_fill(0, 2, array('66.249.66.3', 'crawl-3.googlebot.com')))),
+            'Googlebot over IPv6' => array('2001:4860:4801:10::1', $google, array(), array('passed'), array('2001:4860:4801:10::1', 'crawl-v6.googlebot.com')),
+            // 双栈监听时的 IPv4 映射地址按里面的 IPv4 判断，不当成内网
+            'Googlebot on a mapped address' => array('::ffff:66.249.66.4', $google, array(), array('passed'), array('66.249.66.4', 'crawl-4.googlebot.com')),
+            'a forged Googlebot on a mapped address' => array('::ffff:203.0.113.19', $google, array(), array(429), array('203.0.113.19')),
+            'a forged Googlebot with verification off' => array('203.0.113.20', $google, array('verify_robot' => false), array('passed'), array()),
+        );
+        foreach (array('127.0.0.1', '10.1.2.3', '172.16.5.5', '192.168.1.9', '::1', 'fd00::5') as $ip) $cases["Googlebot from {$ip}"] = array($ip, $google, array(), array('passed'), array());
+        // 出厂列表里的每个关键词都登记了反查域，对得上的都放行
+        $builtin = (include "{$root}/core/config/throttle.php")['bot_list'];
+        $names = array('Googlebot' => 'crawl-5.googlebot.com', 'Baiduspider' => 'baiduspider-5.crawl.baidu.com', 'bingbot' => 'msnbot-5.search.msn.com', 'YandexBot' => 'spider-5.yandex.com', 'Sogou' => 'sogouspider-5.crawl.sogou.com', '360Spider' => 'spider-5.so.com', 'DuckDuckBot' => 'crawl-5.duckduckgo.com');
+        $is($builtin, array_keys($names), 'built-in keywords');
+        $n = 40;
+        foreach ($names as $bot => $host) {
+            $dns($ip = '198.51.100.' . ++$n, $host);
+            $cases["a genuine {$bot}"] = array($ip, "Mozilla/5.0 (compatible; {$bot}/2.0; spider)", array(), array('passed'), array($ip, $host));
+        }
+        $code = <<<'PHP'
+spl_autoload_register(static function ($class) use ($root) {
+    if (str_starts_with($class, 'Psr\\')) require_once "$root/core/psr/" . str_replace('\\', '/', substr($class, 4)) . '.php';
+});
+foreach (array('func/security', 'func/http', 'cache/CacheInterface', 'cache/StaticCache', 'cache/MultiLayerCache', 'cache/cache') as $f) require_once "$root/core/$f.php";
+$g_multi_cache = new MultiLayerCache(array(array('driver' => 'static')));
+App\Service\System\ThrottleService::$storeDir = "$site/throttle";
+App::set('conf', $conf = array('cdn_on' => 0, 'log_path' => "$site/log/"));
+// 中间件在命令行下整体放行：在它的命名空间内换成 Web 环境，接住状态码；默认解析器用到的两个函数也换成固定的记录
+eval('namespace App\Middleware;
+    const PHP_SAPI = "fpm-fcgi";
+    function header($line) {}
+    function http_response_code($code) { $GLOBALS["status"] = $code; }
+    function gethostbyaddr($ip) { $GLOBALS["asked"][] = $ip; return $GLOBALS["ptr"][$ip] ?? $ip; }
+    function outbound_host_ips($host) { $GLOBALS["asked"][] = $host; return $GLOBALS["hosts"][$host] ?? false; }');
+class Offline extends App\Middleware\ThrottleMiddleware
+{
+    protected function reverseDns(string $ip): string { $GLOBALS['asked'][] = $ip; return $GLOBALS['ptr'][$ip] ?? ''; }
+    protected function forwardDns(string $host): array { $GLOBALS['asked'][] = $host; return $GLOBALS['hosts'][$host] ?? array(); }
+}
+list($class, $cases, $ptr, $hosts) = json_decode(file_get_contents("$site/cases.json"), true);
+$next = new class implements Psr\Http\Server\RequestHandlerInterface { public function handle($request) { return 'passed'; } };
+$_SERVER['SCRIPT_FILENAME'] = APP_PATH . 'index.php';
+$out = array();
+foreach ($cases as $name => list($ip, $ua, $config, $want)) {
+    session_id('p102-' . count($out));
+    $_SERVER['REMOTE_ADDR'] = $_SERVER['ip'] = $ip;
+    $_SERVER['HTTP_USER_AGENT'] = $ua;
+    $asked = $results = array();
+    foreach ($want as $visit) {
+        ob_start();
+        $result = (new $class($config + array('enable' => true, 'verify_robot' => true, 'session_limit' => 100000, 'ip_limit' => 100000, 'ip_window' => 600)))->process(null, $next);
+        $results[] = '' === ob_get_clean() ? $result : $status; // 被拦时一定要有提示页
+    }
+    $out[$name] = array($results, $asked);
+}
+$check = Closure::bind(function (string $ip): bool { return $this->isCrawler('', $ip); }, new $class(), App\Middleware\ThrottleMiddleware::class);
+$out['empty'] = array($check('203.0.113.30'), $check('10.0.0.1'));
+echo json_encode($out);
+PHP;
+        foreach (array('Offline' => 'an injected resolver', 'App\Middleware\ThrottleMiddleware' => 'the default resolver') as $class => $how) {
+            mkdir($dir = "{$site}/" . strlen($class), 0755);
+            file_put_contents("{$dir}/cases.json", $json(array($class, $cases, $ptr, $hosts)));
+            $got = $runChildPhp($code, $dir);
+            foreach ($cases as $name => $case) $is($got[$name], array($case[3], $case[4]), "{$name}, {$how}");
+            $is($got['empty'], array(false, true), "an empty User-Agent from outside and from the local network, {$how}");
+        }
+
+        // 2. 设置页：不再说命中关键词就不受限流；列出的内置关键词与出厂配置、中间件默认值一致；没有内联脚本
+        $page = (string)file_get_contents("{$root}/core/admin/html/set_throttle.html");
+        foreach (array('不受限流', 'User-Agent 白名单') as $old) propAssert(!str_contains($page, $old), "set_throttle.html still says {$old}");
+        foreach (array('爬虫验证关键词', '命中关键词不会免除 Session / IP 限流', '公网请求要通过 DNS 正反向核验（FCrDNS），仿冒的爬虫会被拦截', '没有登记反查域，开启验证后，含有它们的请求一律拒绝', '真正的 <code>DuckDuckBot</code> 也可能被拒') as $say) propAssert(str_contains($page, $say), "set_throttle.html does not say {$say}");
+        propAssert(preg_match('~内置支持核验的关键词：(.+?)。~u', $page, $m) === 1 && preg_match_all('~<code>([^<]+)</code>~', $m[1], $m) > 0, 'set_throttle.html no longer lists the built-in keywords');
+        $is($m[1], $builtin, 'keywords listed on the settings page');
+        $is((new ReflectionProperty(\App\Middleware\ThrottleMiddleware::class, 'botList'))->getDefaultValue(), $builtin, 'keywords the middleware falls back to');
+        propAssert(!preg_match('~<script(?![^>]*\ssrc=)|\son\w+\s*=|javascript:~i', $page), 'set_throttle.html has an inline script');
+
+        // 3. 宿主机路径守卫：root 用户目录也算泄漏；网站目录、网址和变量里的 root 不算。样例拼出来写，全仓搜索宿主机路径时才不会搜到这里
+        $home = '/' . 'root/';
+        propAssert(!str_contains((string)file_get_contents("{$root}/core/model/session.php"), $home), 'core/model/session.php still names a directory on the host');
+        foreach (array('tools', 'core') as $dir) mkdir("{$site}/guard/{$dir}", 0755, true);
+        copy("{$root}/tools/code_guard.php", "{$site}/guard/tools/code_guard.php");
+        $guard = static function (array $lines) use ($site): string {
+            file_put_contents("{$site}/guard/core/x.php", "<?php\n" . implode("\n", $lines) . "\n");
+            $proc = proc_open(array(PHP_BINARY, "{$site}/guard/tools/code_guard.php"), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes);
+            propAssert(is_resource($proc), 'cannot start the guard');
+            $out = (string)stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            proc_close($proc);
+            return preg_match('/\[\w+\] host-abs-path\s+count=\d+/', $out, $m) === 1 ? (string)preg_replace('/\s+/', ' ', $m[0]) : $out;
+        };
+        $is($guard(array("// 原文件在 {$home}backup-*", "\$f = '{$home}.ssh/id';", "\$c = \"cp {$home}a.sql .\";")), '[FAIL] host-abs-path count=3', 'paths under the home directory of root');
+        $is($guard(array("// 见 /var/www{$home}a.php", '$f = "$root/core/a.php" . $webroot . "/b";', "\$u = 'https://example.com{$home}';", '// chroot/a')), '[PASS] host-abs-path count=0', 'other paths with root in them');
+
+        // 4. 采集配置写库：SQLite 上真跑；PostgreSQL 和 MySQL 也用 SQLite 文件代跑，但先按真库的规矩挑错
+        if (class_exists('PDO') && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            $got = $runChildPhp($dbBoot . <<<'PHP'
+use App\Service\Collection\CollectionCategoryService as Cates;
+class Wire extends PDO
+{
+    public static array $sent = array();
+    private string $dialect;
+    public function __construct(string $file, string $dialect)
+    {
+        parent::__construct("sqlite:$file", null, null, PdoDriver::connOptions('sqlite'));
+        $this->dialect = $dialect;
+    }
+    public function prepare(string $query, array $options = array()): PDOStatement|false
+    {
+        self::$sent[] = $query;
+        $bad = array('sqlite' => '/(?!)/', 'pgsql' => '/`|\bREPLACE\b/i', 'mysql' => '/"|\bON\s+CONFLICT\b/i')[$this->dialect];
+        if (preg_match($bad, $query, $m)) throw new PDOException('syntax error at or near ' . $m[0]);
+        return parent::prepare('sqlite' === $this->dialect ? $query : str_replace(' FOR UPDATE', '', $query), $options); // 行锁只有 SQLite 不认，不能替它去掉
+    }
+}
+class WireDb extends PdoDriver
+{
+    public function __construct(private string $file, string $type) { parent::__construct(array('type' => $type, 'master' => array('name' => $file, 'tablepre' => 'nn_'))); }
+    public function connect(): ?PDO { return $this->wlink ??= new Wire($this->file, $this->type); }
+}
+$out = array();
+foreach (array('sqlite', 'pgsql', 'postgres', 'mysql') as $type) {
+    App::set('db', $db = new WireDb("$site/$type.db", $type));
+    $setConf(array('bind' => array('x' => 1))); // bind 只在配置里有，库里还没有
+    $pdo = $db->connect();
+    $pdo->exec("CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0); INSERT INTO nn_kv VALUES ('api', '{\"old\":\"旧源\"}', 99), ('other', '\"keep\"', 77)");
+    $rows = static fn(): array => array_map(static fn(array $row): array => array_map('strval', $row), $pdo->query('SELECT k, v, expiry FROM nn_kv ORDER BY k')->fetchAll(PDO::FETCH_NUM));
+    $memo =& kv_request_cache();
+    $memo = Wire::$sent = array();
+    $given = null;
+    $saved = Cates::updateKvKeys(array('bind', 'api', 'api', "bad key'"), static function (array $current) use (&$given): array {
+        $given = $current;
+        return array('api' => $current['api'] + array('new' => "O'Neil \"采集\" \\ `x`"), 'bind' => array('y' => 2), 'other' => array('changed'));
+    });
+    $result = array('type' => $db->type, 'saved' => $saved, 'given' => $given, 'sent' => Wire::$sent, 'rows' => $rows(), 'conf' => array(App::get('conf')['api'] ?? null, App::get('conf')['bind']));
+    $memo = array(); // 换一个请求再读
+    $result['read back'] = array(kv_get('api'), kv_get('bind'), kv_get('other'));
+    // 回调中止、第二项编码失败（第一项已经写进事务）、回调抛异常：都不留下改动，事务也要结束
+    $before = $rows();
+    $result['aborted'] = array(
+        Cates::updateKvKeys(array('api'), static fn(array $current): ?array => null),
+        Cates::updateKvKeys(array('api', 'bind'), static fn(array $current): array => array('api' => array('lost' => 1), 'bind' => array("\xB1"))),
+        Cates::updateKvKeys(array('api'), static function (array $current): array { throw new RuntimeException('stop'); }),
+        $rows() === $before, $pdo->inTransaction(),
+    );
+    unset($memo);
+    $out[$type] = $result;
+}
+echo json_encode($out);
+PHP, $site);
+            $api = array('old' => '旧源', 'new' => "O'Neil \"采集\" \\ `x`");
+            foreach (array('sqlite' => 'sqlite', 'pgsql' => 'pgsql', 'postgres' => 'pgsql', 'mysql' => 'mysql') as $name => $type) {
+                $table = $type === 'mysql' ? '`nn_kv`' : '"nn_kv"';
+                $want = array(
+                    'type' => $type, 'saved' => true, 'given' => array('api' => array('old' => '旧源'), 'bind' => array('x' => 1)),
+                    'sent' => array(
+                        "SELECT k,v FROM {$table} WHERE k IN (?,?) ORDER BY k" . ($type === 'sqlite' ? '' : ' FOR UPDATE'),
+                        $type === 'pgsql' ? "INSERT INTO {$table} (k, v, expiry) VALUES (?, ?, 0) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expiry = 0" : "REPLACE INTO {$table} (k,v,expiry) VALUES (?,?,0)",
+                    ),
+                    'rows' => array(array('api', (string)json_encode($api, JSON_UNESCAPED_UNICODE), '0'), array('bind', '{"y":2}', '0'), array('other', '"keep"', '77')),
+                    'conf' => array($api, array('y' => 2)), 'read back' => array($api, array('y' => 2), 'keep'),
+                    'aborted' => array(false, false, false, true, false),
+                );
+                foreach ($want as $what => $value) $is($got[$name][$what], $value, "collection settings on {$name}, {$what}");
+            }
+        }
+        // 这个文件里 MySQL 专有的写法只剩上面核对过的两处
+        $strings = '';
+        foreach (token_get_all((string)file_get_contents("{$root}/core/app/Service/Collection/CollectionCategoryService.php")) as $tok) {
+            if (is_array($tok) && in_array($tok[0], array(T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE), true)) $strings .= $tok[1] . "\n";
+        }
+        $is(preg_match_all('/`|\bFOR UPDATE\b|\bREPLACE INTO\b|\bIGNORE\b|\bDUPLICATE KEY\b|\bGET_LOCK\b|\bSHARE MODE\b|\bBINARY\b|\bLIMIT\s*\d*[\'"]?\s*,/i', $strings, $m) ? $m[0] : array(), array('FOR UPDATE', 'REPLACE INTO'), 'MySQL syntax in CollectionCategoryService');
+
+        // 5. 没写值的属性（<a href>）与写成空值的结果相同，也不触发 PHP 的弃用提示；旁边的危险属性照样去掉，正常的属性和正文保留
+        $notices = array();
+        set_error_handler(static function (int $no, string $msg) use (&$notices): bool { $notices[$msg] = true; return true; });
+        try {
+            for ($i = 0; $i < 300; $i++) {
+                $tag = $r->pick(array('a', 'img', 'p', 'div', 'span', 'font', 'table', 'td'));
+                $bare = $empty = '';
+                for ($n = $r->range(1, 4); $n > 0; $n--) {
+                    $name = $r->pick(array('href', 'src', 'style', 'width', 'height', 'size', 'border', 'class', 'face', 'color', 'alt', 'label', 'title', 'target', 'type', 'wmode', 'value', 'cellpadding', 'allowfullscreen', 'align', 'valign', 'name', 'onclick', 'onerror', 'data-x', 'srcdoc', 'formaction', 'HREF', 'OnLoad'));
+                    $bare .= " {$name}";
+                    $empty .= " {$name}=\"\"";
+                }
+                $clean = xn_html_safe("<{$tag}{$bare}>正文</{$tag}>");
+                $is($clean, xn_html_safe("<{$tag}{$empty}>正文</{$tag}>"), "<{$tag}{$bare}> and the same attributes with empty values");
+                propAssert(str_contains($clean, '正文') && !preg_match('/\s(?:on\w+|data-x|srcdoc|formaction)\b/i', $clean), "<{$tag}{$bare}> became {$clean}");
+            }
+            foreach (array(
+                '<a href onclick="alert(1)" title="说明">正文</a>' => array('title="说明"', '正文</a>'),
+                '<a target href="javascript:alert(1)">正文</a>' => array('正文</a>'),
+                '<img alt src="/upload/a.jpg" onerror=alert(1)>' => array('src="/upload/a.jpg"'),
+                '<p style onmouseover=alert(1) align="center">正文</p>' => array('align="center"', '正文</p>'),
+            ) as $html => $keep) {
+                $clean = xn_html_safe($html);
+                propAssert(!preg_match('/\son\w+|alert|javascript/i', $clean), "{$html} became {$clean}");
+                foreach ($keep as $part) propAssert(str_contains($clean, $part), "{$html} lost {$part}: {$clean}");
+            }
+        } finally {
+            restore_error_handler();
+        }
+        $is(array_keys($notices), array(), 'PHP notices for attributes without a value');
+
+        // 6. 服务器配置：放进网站目录的数据库、压缩包和编辑器备份，依赖目录，任意层级的隐藏目录，三份都拒绝；页面、图片和样式照常
+        $confs = array();
+        foreach (array('.htaccess.example', '.skills/deploy/nginx.conf.example', 'docker/nginx.conf') as $file) $confs[$file] = (string)preg_replace('/^\h*#.*$/m', '', (string)file_get_contents("{$root}/{$file}"));
+        // nginx 的取舍顺序：精确匹配、带 ^~ 的最长前缀、按出现顺序的第一条正则、最长前缀；选中的块里还嵌着 location 的，再找一层
+        $nginx = static function (string $conf, string $uri) use (&$nginx): bool {
+            preg_match_all('/\blocation\s+(?:(=|~\*?|\^~)\s+)?(\S+)\s*(\{(?:[^{}]++|(?3))*\})/', $conf, $blocks, PREG_SET_ORDER);
+            $exact = $prefix = $regex = null;
+            foreach ($blocks as $loc) {
+                if ($loc[1] === '=') $exact ??= $loc[2] === $uri ? $loc : null;
+                elseif (str_starts_with($loc[1], '~')) $regex ??= preg_match('~' . $loc[2] . '~' . ($loc[1] === '~*' ? 'i' : ''), $uri) === 1 ? $loc : null;
+                elseif (str_starts_with($uri, $loc[2]) && strlen($loc[2]) > strlen($prefix[2] ?? '')) $prefix = $loc;
+            }
+            $hit = $exact ?? (($prefix[1] ?? '') === '^~' ? $prefix : $regex ?? $prefix);
+            if ($hit === null) return false;
+            $body = substr($hit[3], 1, -1);
+            return preg_match('/^\s*deny all;/', $body) === 1 || $nginx($body, $uri);
+        };
+        $apache = static function (string $conf, string $uri): bool {
+            propAssert(preg_match('/^<FilesMatch "(.+)">$/m', $conf, $files) === 1 && preg_match_all('/^\h*RewriteRule (\S+) - \[F,L,NC\]$/m', $conf, $rules) > 3, '.htaccess.example has another layout, update this test');
+            foreach ($rules[1] as $rule) if (preg_match('~' . $rule . '~i', ltrim($uri, '/')) === 1) return true;
+            return preg_match('~' . $files[1] . '~', basename($uri)) === 1;
+        };
+        $lists = array();
+        foreach ($confs as $file => $conf) {
+            $refuses = $file === '.htaccess.example' ? $apache : $nginx;
+            foreach (array('sql', 'sqlite', 'sqlite3', 'db', 'db3', 'sqlite-wal', 'sqlite3-shm', 'db-journal', 'bak', 'old', 'orig', 'save', 'swp', 'swo', 'log', 'env', 'tar', 'tgz', 'tar.gz', 'tar.bz2', 'tar.xz', 'sql.zst', 'zip', 'rar', '7z', 'php~', 'html~') as $ext) {
+                foreach (array('', 'static/', 'template/default/') as $dir) {
+                    $uri = "/{$dir}site." . ($r->bool() ? strtoupper($ext) : $ext);
+                    propAssert($refuses($conf, $uri), "{$file} serves {$uri}");
+                }
+            }
+            foreach (array('/vendor/autoload.php', '/Vendor/composer/installed.php', '/graphify-out/graph.html', '/.git/HEAD', '/template/niuniucms_template1/.git/config', '/static/.svn/entries', '/upload/.hidden/a.jpg',
+                '/upload/2026/site.sqlite', '/upload/2026/site.DB-wal', '/upload/2026/site.tar.xz', '/upload/2026/a.php', '/core/config/config.php', '/data/config.php', '/runtime/log/a.php', '/tools/code_guard.php') as $uri) {
+                propAssert($refuses($conf, $uri), "{$file} serves {$uri}");
+            }
+            foreach (array('/', '/index.php', '/admin.php', '/vod-1.html', '/vendors-1.html', '/graphify-outline.html', '/types-1_~2009_.html', '/static/js/app.js', '/static/js/vendor/a.js', '/static/css/db.css', '/static/img/logo.png', '/template/default/js/portal.js', '/upload/2026/a.jpg', '/robots.txt', '/favicon.ico') as $uri) {
+                propAssert(!$refuses($conf, $uri), "{$file} refuses {$uri}");
+            }
+            $lists[$file] = preg_match('/\\\\\.\((bak\|old\|\S+?\\\\x7e)\)\$/', $conf, $m) === 1 ? $m[1] : "none in {$file}";
+        }
+        propAssert(count(array_unique($lists)) === 1, 'the three extension lists differ: ' . $json($lists));
+    } finally {
+        rmdir_recusive($site);
     }
 });
 

@@ -122,7 +122,7 @@ trait VideoQueryTrait
         foreach ($tag_fmt as $_tag => $_tagname) {
             $tagarr[] = array(
                 'name' => $_tagname,
-                'url' => url($route_tag . '-' . $_tag),
+                'url' => url($route_tag . '-' . $_tag, '', FALSE),
             );
         }
         return $tagarr;
@@ -237,7 +237,8 @@ trait VideoQueryTrait
             $tagarr = array();
             $route_tag = $conf['route']['tag'] ?? '';
             foreach ($video['tag_fmt'] as $_tag => $_tagname) {
-                $tagurl = url($route_tag . '-' . $_tag);
+                // 结果进共享缓存：后台页面触发填充时也必须是前台地址，否则改名后的后台入口会写进前台页面
+                $tagurl = url($route_tag . '-' . $_tag, '', FALSE);
                 $tagarr[] = array(
                     'name' => $_tagname,
                     'url' => $tagurl

@@ -208,7 +208,7 @@ trait ContentQueryTrait
 
     /**
      * 分类列表页索引（带缓存 + 大页码半页翻转，见私有 indexPageByCid）。
-     * 取列仅 [id 列]、键为 id 列，缓存键 = queryListIndexCachePrefix()+cid_page_pagesize，TTL 600s。
+     * 取列仅 [id 列]、键为 id 列，缓存键 = queryListIndexCachePrefix()+cid_page_pagesize+内容版本，TTL 600s。
      * @param int $cid
      * @param int $page
      * @param int $pagesize
@@ -224,15 +224,15 @@ trait ContentQueryTrait
 // 半页翻转优化：大页码时从尾部倒查再反转（原 VideoService 私有方法搬入，Art 侧内联逻辑同源）
     /**
      * 分类索引分页的「半页翻转」实现：三层取数 = 请求内 static 缓存 → 分布式缓存 cache_get
-     * （键 = $cachePrefix + cid_page_pagesize，TTL 600s）→ 回源 $queryFn。
+     * （键 = $cachePrefix + cid_page_pagesize + 内容版本，TTL 600s）→ 回源 $queryFn。
      * 翻转策略只在 **$page 大于 100** 时干重活（C-12 修复：常态分页不再白付一次 COUNT）：
      *  - 取 total 算总页数；若**后半页深度超过 $limitpage(5000) 且当前页还没进尾部窗口**，
      *    把 page 钳到 5000 —— 深分页只给你第 5000 页的内容，属**刻意封顶**而非 bug（再深的页没有产品意义）；
      *  - 若 page 落在后半区，改用镜像页码 `totalpage - page + 1` **反向查**（升序取镜像页）再
      *    array_reverse 保留键翻回来 —— 用「小 offset 扫描 + PHP 反转」替代「大 offset 深扫」（技术债 #12 的缓解）。
      * 语义坑：**空结果返回 NULL 而不是空数组**（listIndexByCid / descIndexByCid 的「空= NULL」契约由此而来），
-     * 且 NULL **不写缓存** ⇒ 空分类每次都会回源；缓存键只含 cid/page/pagesize，内容变化靠 TTL 600s 兜，
-     * 发布新内容后前台列表页最多滞后 10 分钟（要即时生效请清缓存/升键版本，不要改这里加脏标记）。
+     * 且 NULL **不写缓存** ⇒ 空分类每次都会回源。缓存键带内容版本（page_cache_version()，内容表写入时推进），
+     * 发布、编辑、移动、删除后下一次请求就换新键，后台按栏目筛选的列表和前台都不会再看到旧的一页；旧键按 TTL 600s 过期。
      * @param string $cachePrefix 缓存键前缀（区分「最新索引」与「倒序索引」两条链，互不串数据）
      * @param int|string $cid 分类 ID（进缓存键，也决定回源条件）
      * @param int $page 页码（1 起；内部可能被钳制或改成镜像页）
@@ -243,7 +243,7 @@ trait ContentQueryTrait
     private static function indexPageByCid(string $cachePrefix, $cid, int $page, int $pagesize, $queryFn)
     {
         $cidKey = is_array($cid) ? md5(implode(',', array_map('intval', $cid))) : (string)$cid;
-        $key = $cachePrefix . $cidKey . '_' . $page . '_' . $pagesize;
+        $key = $cachePrefix . $cidKey . '_' . $page . '_' . $pagesize . '_v' . (function_exists('page_cache_version') ? page_cache_version() : '0');
         static $cache = array();
         if (isset($cache[$key])) return $cache[$key];
         $rows = cache_get($key);

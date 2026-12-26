@@ -320,9 +320,12 @@ if ($conf['url_rewrite_on'] > 1 && !in_array($route, $alias_reservation, true)) 
     if ($alias_cid) {
         $alias_cate = cate_read($alias_cid);
         if (is_array($alias_cate) && !empty($alias_cate)) {
+            // 只认站内会生成的地址：栏目 /别名、/别名/list_页码、/别名/list_页码/排序，文章 /别名/文章，影片 /别名/影片、/别名/影片/线路/集数。
+            // 其余写法不改写路由，下面按未知路由回 404，免得同一页有无数个地址都返回 200
             $alias_param1 = param(1);
             $alias_param = explode('_', $alias_param1);
-            if (!$alias_param1 || ('list' == $alias_param[0] && isset($alias_param[1]) && is_numeric($alias_param[1]))) {
+            $alias_max_key = max(array_filter(array_keys($_REQUEST), 'is_int')); // 最后一个路径段的序号；?utm_source=x 这类具名参数不算
+            if ('' === $alias_param1 ? 0 === $alias_max_key : (2 === count($alias_param) && 'list' == $alias_param[0] && is_numeric($alias_param[1]) && $alias_max_key <= 2)) {
                 $route = $_REQUEST[0] = 1 == $alias_cate['category'] ? $route_cate : $route_list;
                 $origParam2 = param(2, '');
                 $_REQUEST[1] = $alias_cid;
@@ -332,19 +335,11 @@ if ($conf['url_rewrite_on'] > 1 && !in_array($route, $alias_reservation, true)) 
                     }
                     $_REQUEST[2] = $alias_param[1];
                 }
-            } else {
-                if ($alias_cate['model'] == 1) {
-                    $route = $_REQUEST[0] = $route_art;
-                } else {
-                    $param2 = param(2, '');
-                    $param3 = param(3, '');
-                    if (str_contains($param2, '_')) {
-                        $route = $_REQUEST[0] = $route_type;
-                    } elseif ($param3 == '') {
-                        $route = $_REQUEST[0] = $route_vod;
-                    } else {
-                        $route = $_REQUEST[0] = $route_play;
-                    }
+            } elseif ('' !== $alias_param1 && 'list' !== $alias_param[0]) { // list 开头而上面不认的是写错的列表地址，不能当成文章或影片
+                if (1 === $alias_max_key) {
+                    $route = $_REQUEST[0] = 1 == $alias_cate['model'] ? $route_art : $route_vod;
+                } elseif (1 != $alias_cate['model'] && 3 === $alias_max_key && '' !== param(2, '') && '' !== param(3, '')) {
+                    $route = $_REQUEST[0] = $route_play;
                 }
             }
         }

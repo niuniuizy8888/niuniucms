@@ -143,6 +143,22 @@ class AttachmentService
                 if ($info===null && !$redownload && $local !== '' && is_file($local)) {
                     try { $info = AttachmentStorage::imageInfo($local); } catch (\Throwable $e) { /* Recover invalid copies from their source. */ }
                 }
+                if ($info!==null) {
+                    if (!preg_match('~^(?:https?:)?//~i',$origin)) $origin = preg_match('~^(?:https?:)?//~i',$source) ? $source : '';
+                    if ($target === 'ftp') {
+                        // Another task may clean up this local copy at any moment, so FTP only
+                        // reads a private snapshot. The checkpoint is saved under the same lock:
+                        // once it is released, cleanup can already see that the file is needed.
+                        $tmp = AttachmentStorage::temporary();
+                        $kept = AttachmentSchema::lock('delete:'.$path,static function() use($tmp,$local,$path,$origin,$info,$jobId,$source) {
+                            if (!self::snapshot($local,$tmp,$info['sha256'])) return false;
+                            AttachmentTransferState::downloaded($jobId,$source,$path,$origin,$info);
+                            return true;
+                        });
+                        // Cleaned up in the meantime: fetch it again from its source below.
+                        if (!$kept) $info=null;
+                    }
+                }
                 if ($info===null) {
                     $download=preg_match('~^(?:https?:)?//~i',$origin)&&AttachmentStorage::localPath($origin)===''?$origin:$source;
                     if(!preg_match('~^(?:https?:)?//~i',$download)||AttachmentStorage::localPath($download)!=='') {
@@ -150,7 +166,7 @@ class AttachmentService
                         if(!$original) throw new \RuntimeException('这张图片没有原始下载地址，无法重新下载；原图已保留，可使用普通同步或重新上传');
                         $download=$original;
                     }
-                    $tmp = AttachmentStorage::temporary();
+                    $tmp = $tmp ?? AttachmentStorage::temporary();
                     if ($prefetched !== null && $prefetched !== '') {
                         if (strlen($prefetched) > AttachmentStorage::MAX_BYTES || file_put_contents($tmp, $prefetched) === false) throw new \RuntimeException('图片预取内容无法保存');
                         $info = AttachmentStorage::imageInfo($tmp);
@@ -158,26 +174,44 @@ class AttachmentService
                     $path = 'upload/images/' . substr($info['sha256'],0,2) . '/' . $info['sha256'] . '.' . $info['ext'];
                     $local = AttachmentStorage::absolute($path);
                     if (!is_dir(dirname($local))) mkdir(dirname($local),0755,true);
+                    $origin = $download;
                     // Identical bytes keep one file. Replace a damaged file only after
                     // its replacement has downloaded and passed image validation.
-                    AttachmentSchema::lock('delete:'.$path,static function() use($tmp,$local,$info) {
-                        if ((!is_file($local)||hash_file('sha256',$local)!==$info['sha256']) && !rename($tmp,$local)) throw new \RuntimeException('无法保存图片，请检查 upload 目录权限');
+                    AttachmentSchema::lock('delete:'.$path,static function() use($tmp,$local,$path,$origin,$info,$target,$jobId,$source) {
+                        if (!is_file($local)||hash_file('sha256',$local)!==$info['sha256']) self::store($tmp,$local,$target === 'ftp');
                         AttachmentStorage::publish($local);
+                        if ($target === 'ftp') AttachmentTransferState::downloaded($jobId,$source,$path,$origin,$info);
                     });
-                    $origin = $download;
                 }
-                if (!preg_match('~^(?:https?:)?//~i',$origin)) $origin = preg_match('~^(?:https?:)?//~i',$source) ? $source : '';
                 if ($target === 'ftp') {
                     self::rememberSource($source,self::record('/'.$path,$origin,$path,'local',$info),$existing);
-                    AttachmentTransferState::downloaded($jobId,$source,$path,$origin,$info);
                     AttachmentTransferState::uploading($jobId,$source);
                 }
-                $url = $target === 'ftp' ? AttachmentStorage::upload($settings, $path, $local, static fn()=>AttachmentTransferState::uploaded($jobId,$source)) : '/' . $path;
+                $url = $target === 'ftp' ? AttachmentStorage::upload($settings, $path, $tmp, static fn()=>AttachmentTransferState::uploaded($jobId,$source)) : '/' . $path;
                 if ($target === 'ftp') AttachmentTransferState::verified($jobId,$source);
                 // Even when FTP upload fails, the downloaded local original remains available.
                 return self::rememberSource($source,self::record($url, $origin, $path, $target, $info, $target === 'ftp' ? $settings : []),$existing)+['reused'=>$target==='local'&&$tmp===null];
             } finally { if ($tmp && is_file($tmp)) @unlink($tmp); }
         });
+    }
+
+    /** Copy a managed picture for private use. False when it is gone or no longer holds the expected bytes. */
+    private static function snapshot(string $file, string $tmp, string $sha256): bool
+    {
+        clearstatcache(true,$file);
+        if (!is_file($file)) return false;
+        if (!@copy($file,$tmp)) throw new \RuntimeException('无法复制本地图片，请检查目录权限或磁盘空间');
+        return hash_equals($sha256,(string)hash_file('sha256',$tmp));
+    }
+
+    /** Put downloaded bytes in place by rename, so nobody ever reads a half-written picture. */
+    private static function store(string $tmp, string $local, bool $keepTmp): void
+    {
+        // FTP still reads $tmp afterwards, so a second copy is moved instead.
+        $move = $keepTmp ? AttachmentStorage::temporary() : $tmp;
+        try {
+            if (($keepTmp && !@copy($tmp,$move)) || !rename($move,$local)) throw new \RuntimeException('无法保存图片，请检查 upload 目录权限');
+        } finally { if ($keepTmp && is_file($move)) @unlink($move); }
     }
 
     private static function rememberSource(string $source, array $asset, $existing): array
@@ -200,6 +234,15 @@ class AttachmentService
         return true;
     }
 
+    /** Same file on the same FTP account. public_url and tls only change how it is reached, not which file it is. */
+    private static function sameRemote(array $profile, string $cipher): bool
+    {
+        $other = json_decode((string)xn_decrypt($cipher),true);
+        if (!is_array($other)) return true; // An unreadable profile must not authorize remote deletion.
+        $endpoint = static fn(array $c): array => [strtolower(trim((string)($c['host']??''))),(int)($c['port']??21),(string)($c['user']??''),trim((string)($c['directory']??''),'/')];
+        return $endpoint($profile)===$endpoint($other);
+    }
+
     private static function reuseFtp(array $asset, array $settings): ?array
     {
         try {
@@ -219,9 +262,16 @@ class AttachmentService
         $info = AttachmentStorage::imageInfo(AttachmentStorage::absolute($path));
         self::record('/'.$path, '', $path, 'local', $info);
         if (($publicCfg['backend'] ?? 'local') === 'ftp') {
-            $c = AttachmentStorage::settings(true);
-            // The editor has not saved its reference yet: keep the local copy here.
-            $asset = self::transfer('/'.$path, 'ftp', $c);
+            try {
+                $c = AttachmentStorage::settings(true);
+                // The editor has not saved its reference yet: keep the local copy here.
+                $asset = self::transfer('/'.$path, 'ftp', $c);
+            } catch (\Throwable $e) {
+                // StorageService 随后会删掉这个本地文件：刚登记的记录一并撤销，否则附件管理里会多出一张打不开的图片
+                try { AttachmentSchema::sql('DELETE FROM '.AttachmentSchema::table('attachments')." WHERE url_hash=? AND backend='local'",[hash('sha256','/'.$path)]); }
+                catch (\Throwable $undo) { xn_log('attachment record cleanup failed: '.$undo->getMessage(),'attachment_error'); }
+                throw $e;
+            }
             return ['path'=>$path, 'url'=>$asset['url']];
         }
         return ['path'=>$path, 'url'=>'/'.$path];
@@ -370,18 +420,25 @@ class AttachmentService
             // Check old index rows again before either local or remote deletion.
             $file = $asset['path'] !== '' ? AttachmentStorage::absolute($asset['path']) : '';
             if ($file !== '' && file_exists($file)) AttachmentStorage::imageInfo($file);
+            // One file can have several rows (another public domain, TLS switched on, another
+            // spelling of the local URL). Only the last of them may remove the file itself.
+            $siblings = $asset['path'] !== '' ? AttachmentSchema::sql("SELECT backend,profile FROM $table WHERE id<>? AND backend IN ('local','ftp') AND path=?",[$id,$asset['path']])->fetchAll(\PDO::FETCH_ASSOC) : [];
+            $keepRemote=false;
             if ($asset['backend'] === 'ftp') {
                 $profile = json_decode((string)xn_decrypt($asset['profile']), true);
                 if (!is_array($profile)) throw new \RuntimeException('FTP 配置无法解密，请检查站点密钥');
-                AttachmentStorage::removeRemote($profile, $asset['path']);
+                foreach ($siblings as $row) if ($row['backend']==='ftp' && self::sameRemote($profile,(string)$row['profile'])) { $keepRemote=true; break; }
+                if (!$keepRemote) AttachmentStorage::removeRemote($profile, $asset['path']);
             }
-            $keepLocal=$asset['backend']==='ftp' && (self::referenced($asset,true) || AttachmentSchema::sql("SELECT id FROM $table WHERE id<>? AND backend='local' AND path=? LIMIT 1",[$id,$asset['path']])->fetchColumn());
+            $keepLocal=$file!=='' && is_file($file) && ($siblings || ($asset['backend']==='ftp' && self::referenced($asset,true)));
             if ($asset['path'] !== '' && !$keepLocal) {
                 if (is_file($file) && !unlink($file)) throw new \RuntimeException('本地图片删除失败');
             }
             AttachmentSchema::sql('DELETE FROM ' . $table . ' WHERE id=?',[$id]);
             AttachmentSchema::sql('UPDATE '.$table.' SET stored_id=0 WHERE stored_id=?',[$id]);
-            return ['message'=>$keepLocal?'FTP 图片已删除；仍被使用或单独管理的本地副本已保留':'图片已删除'];
+            if ($keepRemote) return ['message'=>'附件记录已删除；远程图片仍被其他附件记录使用，已保留'];
+            if ($keepLocal) return ['message'=>$asset['backend']==='ftp'?'FTP 图片已删除；仍被使用或单独管理的本地副本已保留':'附件记录已删除；图片文件仍被其他附件记录使用，已保留'];
+            return ['message'=>'图片已删除'];
             });
             });
         });

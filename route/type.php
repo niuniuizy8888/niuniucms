@@ -1,17 +1,26 @@
 <?php
 !defined('DEBUG') and exit('Access Denied.');
-// 页面级缓存 1800s（仅 DEBUG=0 线上模式启用）
-$cacheKey = "page_type_" . md5(page_cache_uri_key($_SERVER['REQUEST_URI']) . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
-if (page_cache_start($cacheKey)) return;
 
 // hook route_type_start.php
 
 $page = param(2, 1);
 // 发布前检查修复（C-3）：深分页钳制（route/list.php 同款）
-$page = max(1, intval($page)); // 越界由 TypeService 按真实总页数 302 钳制
+$page = max(1, intval($page));
+// 上限以内的越界页由 TypeService 按真实总页数 302 到末页；超过上限的直接 404，不查库、不碰缓存（缺省 100 与 TypeService 一致）。
+// JSON 接口照旧由 TypeService 返回空列表和 redirect，客户端据此知道已经翻完，这种请求也不进缓存
+$pageAllowed = $page <= max(1, intval($conf['listsize'] ?? 100));
+if (!$pageAllowed && !$json) {
+    http_response_code(404);
+    include _include(APP_PATH . '404.html');
+    return;
+}
 $type = param(1, '', FALSE);
 $fallbackCid = intval(param('cid', 0));
-$data = \App\Service\Front\TypeService::build($type, intval($page), $fallbackCid, $conf, $catelist, $areaarray, $yeararray, $langarray);
+// 页面级缓存 1800s（仅 DEBUG=0 线上模式启用）。键取拆解后的筛选条件，与 build() 用的是同一份：
+// 多余的段、同一取值的不同编码写法、无关的查询参数都不会生成新键
+$cacheKey = "page_type_" . md5(serialize(\App\Service\Front\TypeService::parseFilter($type, $fallbackCid)) . '_p' . $page . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
+if ($pageAllowed && page_cache_start($cacheKey)) return;
+$data = \App\Service\Front\TypeService::build($type, $page, $fallbackCid, $conf, $catelist, $areaarray, $yeararray, $langarray);
 
 
 // hook route_type_data_after.php

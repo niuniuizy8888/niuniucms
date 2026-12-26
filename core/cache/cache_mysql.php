@@ -139,12 +139,13 @@ class cache_mysql implements CacheInterface
         if (mt_rand(1, 50) !== 1) return;          // 叠加概率，进一步压低频率
         $lastGc = $now;
         try {
-            // 用既有助手（自带表名前缀 + 列名白名单校验 + 字面量转义），条件形态由
-            // db_cond_to_sqladd 归一：array('expiry' => array('>' => 0, '<' => $now))
-            //   ⇒ `DELETE FROM {pre}cache WHERE \`expiry\` > 0 AND \`expiry\` < N AND 1=1 LIMIT 200`
-            $n = db_exec('DELETE FROM ' . $this->db->tablepre . $this->table
-                . db_cond_to_sqladd(array('expiry' => array('>' => 0, '<' => $now)), $this->db)
-                . ' AND 1=1 LIMIT 200', $this->db);
+            $tbl = $this->db->qi($this->db->tablepre . $this->table);
+            $exp = $this->db->qi('expiry');
+            $where = "$exp > 0 AND $exp < $now LIMIT 200";
+            // DELETE … LIMIT 只有 MySQL 支持；PostgreSQL、SQLite 先选出 200 行的行标识再删
+            $rowId = array('pgsql' => 'ctid', 'postgres' => 'ctid', 'sqlite' => 'rowid')[$this->db->type] ?? '';
+            if ($rowId !== '') $where = "$rowId IN (SELECT $rowId FROM $tbl WHERE $where)";
+            $n = db_exec("DELETE FROM $tbl WHERE $where", $this->db);
             // 积压自适应：删满 200 行说明还有过期积压 ⇒ 撤掉 5 分钟门，只留 1/50 概率，
             // 回收能力变为「平均每 50 次写删 200 行」，恒大于写入速率 ⇒ 表行数有界（无 Redis 主机 MySQL 层成为主力后必需）
             if (is_int($n) && $n >= 200) $lastGc = 0;

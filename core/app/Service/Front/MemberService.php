@@ -22,7 +22,7 @@ class MemberService
         $model = '1' == $model ? 1 : 0;
         if ('like' == $type) {
             self::requireReadableContent($aid, $model, $tokenExtra);
-            if (\App\Service\Content\LikeService::check($aid, $uid, $model)) nn_message(0, '已点赞', $tokenExtra);
+            if (\App\Service\Content\LikeService::check($aid, $uid, $model)) nn_message(1, '已点赞', $tokenExtra); // 1=早已点过：前端只改状态，不再把数字加 1
             // add 撞唯一键失败（并发重复）时不再自增计数（审计修复）
             $r = \App\Service\Content\LikeService::add($aid, $uid, $model);
             $r and \App\Service\Content\LikeService::incrementCounter($aid, $model);
@@ -70,7 +70,7 @@ class MemberService
         $model = '1' == $model ? 1 : 0;
         if ('favorite' == $type) {
             self::requireReadableContent($aid, $model, $tokenExtra);
-            if (\App\Service\Content\FavoriteService::check($aid, $uid, $model)) nn_message(0, '已收藏', $tokenExtra);
+            if (\App\Service\Content\FavoriteService::check($aid, $uid, $model)) nn_message(1, '已收藏', $tokenExtra); // 1=早已收藏：前端只改状态，不再把数字加 1
             // add 撞唯一键失败（并发重复）时不再自增计数（审计修复）
             $r = \App\Service\Content\FavoriteService::add($aid, $uid, $model);
             $r and \App\Service\Content\FavoriteService::incrementCounter($aid, $model);

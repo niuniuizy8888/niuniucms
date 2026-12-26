@@ -386,7 +386,8 @@ class ContentQueryRepository
      *
      * 返回 NULL = 通道不可用/失败（开关关闭、未建 ft_name 索引、MariaDB 无 ngram、
      * 表缺失、驱动异常等），调用方一律回退 LIKE——失败语义与旧路径完全一致。
-     * 词长 <2 字符（ngram 最小 token=2）也返回 NULL 走 LIKE。
+     * 关键词里没有索引查得到的部分（单字、Man 这类只由停用词二字组构成的词）也返回 NULL 走 LIKE。
+     * 多个词的拆法与 LIKE 通道相同（keywordTerms）：每个词都要出现，不要求连在一起。
      * 列/表/主键均为调用方内部常量 + 正则白名单，关键字走 ? 绑定，无注入面。
      */
     private function fulltextSearch(string $table, string $idCol, string $keyword, int $limit, array $col, $d = NULL, ?array $cids = NULL)
@@ -399,17 +400,22 @@ class ContentQueryRepository
         }
         $db = $d ?: ($_SERVER['db'] ?? NULL);
         if (!$db || !method_exists($db, 'prepare_execute')) return NULL;
-        $len = function_exists('mb_strlen') ? mb_strlen($keyword, 'UTF-8') : strlen($keyword);
-        if ($len < 2) return NULL;
-        // BOOLEAN 短语模式剔除操作符元字符后包双引号，避免 NATURAL LANGUAGE 模式返回局部二元组误命中；
-        // 再加 `name LIKE ?` 精确护栏，确保结果与纯 LIKE 100% 一致同时走 ngram 倒排索引（实测冷查提速 17.9x）。
-        $boolBody = trim((string)preg_replace('/[+\-><()~*"@]+/', ' ', $keyword));
-        $boolLen = function_exists('mb_strlen') ? mb_strlen($boolBody, 'UTF-8') : strlen($boolBody);
-        if ($boolLen < 2) return NULL;
-        $likeKw = $this->normalizeKeyword($keyword);
-        if ($likeKw === '') return NULL;
+        // BOOLEAN 模式下每一段都是必须出现的短语（+"…"），避免 NATURAL LANGUAGE 模式返回局部二元组误命中。
+        // 短语里夹着标点就对不上索引（哈利·波特、T-800、&amp;），所以每个词先在标点处断开；带音标的字母和四字节生僻字
+        // 同样断开，索引和 LIKE 对它们的处理不一致。InnoDB 默认停用词里有 a、i、on 等，含停用词的二字组不入索引，
+        // 一个可查的二字组都没有的段（单字、Man、to）写进 MATCH 会让整个查询落空，只交给下面的 LIKE。
+        // 再加每词一个 `name LIKE ?` 精确护栏，确保结果与纯 LIKE 100% 一致同时走 ngram 倒排索引（实测冷查提速 17.9x）。
+        $terms = $this->keywordTerms($keyword);
+        $must = array();
+        foreach ($terms as $term) {
+            foreach (preg_split('/(?:[^\p{L}\p{Nd}]|(?![a-z])\p{Latin}|[\x{10000}-\x{10FFFF}])+/iu', $term, -1, PREG_SPLIT_NO_EMPTY) ?: array() as $part) {
+                if (preg_match('/(?!.?[ai]|be|by|de|en|o[fnr]|to)../iu', $part)) $must[] = '+"' . $part . '"';
+            }
+        }
+        if (!$must) return NULL;
         $cidSql = '';
-        $params = array('"' . $boolBody . '"', '%' . $likeKw . '%');
+        $params = array(implode(' ', $must));
+        foreach ($terms as $term) $params[] = '%' . $term . '%';
         if (NULL !== $cids) {
             if (empty($cids)) return array();
             $cidSql = ' AND `cid` IN (' . implode(',', array_fill(0, count($cids), '?')) . ')';
@@ -417,7 +423,7 @@ class ContentQueryRepository
         }
         $statusSql = ('vod' === $table && !(defined('IN_ADMIN') && IN_ADMIN)) ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') : '';
         $sql = 'SELECT ' . implode(', ', array_map(function ($c) { return '`' . $c . '`'; }, $col))
-            . ' FROM `' . $db->tablepre . $table . '` WHERE MATCH(`name`) AGAINST (? IN BOOLEAN MODE) AND `name` LIKE ?' . $statusSql . $cidSql
+            . ' FROM `' . $db->tablepre . $table . '` WHERE MATCH(`name`) AGAINST (? IN BOOLEAN MODE)' . str_repeat(' AND `name` LIKE ?', count($terms)) . $statusSql . $cidSql
             . ' ORDER BY `' . $idCol . '` DESC LIMIT ' . max(1, intval($limit));
         try {
             $st = $db->prepare_execute($sql, $params);

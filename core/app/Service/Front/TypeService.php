@@ -69,14 +69,18 @@ class TypeService
         return $out;
     }
 
-    /** 统一 URL 构造：空 sort 省略第 5 段（兼容旧 4 段链接）；page>1 追加 -page；page='{page}' 出模板。 */
+    /**
+     * 统一 URL 构造：空 sort 省略第 5 段（兼容旧 4 段链接）；page>1 追加 -page；page='{page}' 出模板。
+     * 「-」和「_」是路由与筛选条件的分隔符，rawurlencode() 不会编码它们，值里带这两个字符（zh-CN、en_US）时要另外编码；
+     * 拆解时 seg() 的 rawurldecode() 会还原。
+     */
     public static function url($route_type, $cid, $area, $year, $lang, $sort, $page = 1)
     {
-        $dec = static function ($v): string {
-            return html_entity_decode((string)$v, ENT_QUOTES, 'UTF-8');
+        $enc = static function ($v): string {
+            return strtr(rawurlencode(html_entity_decode((string)$v, ENT_QUOTES, 'UTF-8')), array('-' => '%2D', '_' => '%5F'));
         };
-        $seg = intval($cid) . '_' . rawurlencode($dec($area)) . '_' . rawurlencode($dec($year)) . '_' . rawurlencode($dec($lang));
-        if ((string)$sort !== '') $seg .= '_' . rawurlencode($dec($sort));
+        $seg = intval($cid) . '_' . $enc($area) . '_' . $enc($year) . '_' . $enc($lang);
+        if ((string)$sort !== '') $seg .= '_' . $enc($sort);
         if ($page === '{page}') return url($route_type . '-' . $seg . '-{page}', '', FALSE);
         $page = intval($page);
         return url($route_type . '-' . $seg . ($page > 1 ? '-' . $page : ''), '', FALSE);
@@ -125,9 +129,10 @@ class TypeService
         $loader = static function () use ($cids, $emptyOut): array {
             $out = $emptyOut;
             $db = $_SERVER['db'];
-            $tb = (isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod';
-            $cond = ' WHERE cid IN (' . implode(',', $cids) . ') AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`');
-            foreach ((array)$db->sql_find("SELECT `area`, `lang`, `year`, COUNT(*) AS n FROM `$tb`$cond GROUP BY `area`, `lang`, `year`") as $r) {
+            $tb = $db->qi((isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod');
+            $cols = $db->qi('area') . ', ' . $db->qi('lang') . ', ' . $db->qi('year');
+            $cond = ' WHERE cid IN (' . implode(',', $cids) . ') AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql($db->qi('status'));
+            foreach ((array)$db->sql_find("SELECT $cols, COUNT(*) AS n FROM $tb$cond GROUP BY $cols") as $r) {
                 $n = intval($r['n']);
                 $a = (string)$r['area'];
                 $l = (string)$r['lang'];
@@ -215,12 +220,12 @@ class TypeService
     public static function defaultCid(array $catelist)
     {
         $db = $_SERVER['db'];
-        $tb = (isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod';
         $ver = function_exists('cache_shared_get') ? strval(cache_shared_get('nn_type_facet_ver')) : '';
         $key = 'nn_type_cidnum_' . md5($ver);
-        $cntLoader = static function () use ($db, $tb): array {
+        $cntLoader = static function () use ($db): array {
             $rows = array();
-            foreach ((array)$db->sql_find("SELECT cid, COUNT(*) AS n FROM `$tb` WHERE " . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') . " GROUP BY cid") as $r) {
+            $tb = $db->qi((isset($db->tablepre) ? $db->tablepre : 'nncms_') . 'vod');
+            foreach ((array)$db->sql_find("SELECT cid, COUNT(*) AS n FROM $tb WHERE " . \App\Service\Content\ContentVisibilityService::videoStatusSql($db->qi('status')) . " GROUP BY cid") as $r) {
                 $rows[intval($r['cid'])] = intval($r['n']);
             }
             return $rows;
@@ -279,19 +284,25 @@ class TypeService
     }
 
     /**
+     * 拆解路由段 {cid}_{area}_{year}_{lang}[_{sort}]：第 5 段以后的内容忽略，各段解码并转义。
+     * route/type.php 用同一结果拼整页缓存键，所以这里返回的就是 build() 会用到的全部筛选输入。
+     * @return array [cid, area, year, lang, sort]；没有栏目段时 cid 取 $fallbackCid（可能为 0，由 build() 选默认栏目）
+     */
+    public static function parseFilter($type, $fallbackCid = 0): array
+    {
+        $parts = array_pad('' !== (string)$type ? explode('_', (string)$type) : array(), 5, '');
+        return array(intval($parts[0]) ?: intval($fallbackCid), self::seg($parts[1]), self::seg($parts[2]), self::seg($parts[3]), self::seg($parts[4]));
+    }
+
+    /**
      * 筛选页数据装配。返回模板变量（extract）；另含 not_found / redirect 两个控制键。
      * @return array
      */
     public static function build($type, $page, $fallbackCid, $conf, $catelist, $areaarray, $yeararray, $langarray)
     {
         $rt = $conf['route']['type'];
-        $parts = array_pad($type !== '' ? explode('_', (string)$type) : array(), 5, '');
-        $cid = intval($parts[0]) ?: intval($fallbackCid);
+        list($cid, $req_area, $req_year, $req_lang, $req_sort) = self::parseFilter($type, $fallbackCid);
         $cid || $cid = self::defaultCid($catelist);
-        $req_area = self::seg($parts[1]);
-        $req_year = self::seg($parts[2]);
-        $req_lang = self::seg($parts[3]);
-        $req_sort = self::seg($parts[4]);
         $page = max(1, intval($page));
         $base = array('cid' => $cid, 'not_found' => 0, 'forbidden' => 0, 'redirect' => '');
 
@@ -476,7 +487,8 @@ class TypeService
         $canonical = $ncond == 1 ? self::url($rt, $cid, $req_area, $req_year, $req_lang, '') : $type_reset['all'];
 
         $page_url = self::url($rt, $cid, $req_area, $req_year, $req_lang, $req_sort, '{page}');
-        $index_page = $num > $pagesize ? index_page($page_url, $num, $page, $pagesize) : '';
+        // 分页只列到 $totalpage：$num 是真实结果数，超过 listsize 上限的页码点开只会被 302 回末页
+        $index_page = $num > $pagesize ? index_page($page_url, min($num, $totalpage * $pagesize), $page, $pagesize) : '';
         // 第 1 页链接去掉 -1 后缀，与 canonical/无页码 URL 统一（避免重复页）
         $index_page && $index_page = str_replace('"' . str_replace('{page}', '1', $page_url) . '"', '"' . self::url($rt, $cid, $req_area, $req_year, $req_lang, $req_sort, 1) . '"', $index_page);
 

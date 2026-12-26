@@ -27,7 +27,6 @@ trait ApiArtImportTrait
         if (!isset($conf['bind'][$code])) {
             throw new \RuntimeException(lang('api_no_set'));
         }
-        $apicate = [];
         $ress = array();
         $db = _SERVER('db');
         $pdo = $db->connect();
@@ -43,6 +42,11 @@ trait ApiArtImportTrait
             $relStmt->execute(array($lock));
             throw new \RuntimeException('无法开始文章采集事务，请重试');
         }
+        try {
+        // 逐条写入时不推进整页缓存版本：事务提交前刷新，访客会把旧内容重新写回缓存；提交后在下面统一刷新一次
+        \App\Repository\DbTableRepository::withoutPageCacheBump(function () use (
+            &$touched, &$tagCache, &$ress, &$skipped, $db, $pdo, $lock, $conf, $code, $apidate, $strict
+        ) {
         try {
             $apicate = CollectionCategoryService::validBindings((array)$conf['bind'][$code], 1);
             foreach ($apidate['data'] as $k => $v) {
@@ -68,16 +72,36 @@ trait ApiArtImportTrait
                     $get_tag = get_tag($v['art_name']);
                     $tags = $v['type_name'] . ',' . $get_tag;
                     $arr['content'] = self::sanitizeImportedArtContent($v['art_content'] ?? '');
-                    // 查重口径同入库（转义后文本），原文比对会让带 & < > " ' 的标题重复入库
-                    $rows = \App\Repository\RepositoryFactory::art()->builder()
-                        ->select(array('aid', 'content', 'pic'))->where('name', '=', $arr['name'])->limit(1)->get();
-                    if ($strict && $rows === false) throw new \RuntimeException('文章查重失败，本页已回滚，请重试');
-                    $info = $rows[0] ?? null;
-                    if (!$info) {
-                        $rowTx = false;
+                    // 先开单篇事务再查重：读写分离时事务内的查询走主库，从库还没同步到的同名文章也查得到
+                    $rowTx = $rows = false;
+                    $dedupError = '';
+                    try {
                         if (!$strict && !$db->inTransaction()) {
                             $rowTx = (bool)$db->beginTransaction();
+                            if (!$rowTx) throw new \RuntimeException('无法开始单篇文章事务');
                         }
+                        // 查重口径同入库（转义后文本），原文比对会让带 & < > " ' 的标题重复入库
+                        $rows = \App\Repository\RepositoryFactory::art()->builder()
+                            ->select(array('aid', 'content', 'pic'))->where('name', '=', $arr['name'])->limit(1)->get();
+                    } catch (\Throwable $dedupErr) {
+                        if ($strict) throw $dedupErr;
+                        $dedupError = $dedupErr->getMessage();
+                    }
+                    if ($rows === false) {
+                        if ($strict) throw new \RuntimeException('文章查重失败，本页已回滚，请重试');
+                        // 查不出结果不等于没有同名文章，这一篇跳过，下次采集再试
+                        if ($rowTx) $db->rollBack();
+                        xn_log('article duplicate check failed, row skipped: ' . $arr['name'] . ('' === $dedupError ? '' : ' (' . $dedupError . ')'), 'error');
+                        $ress[] = ($k + 1) . '、' . htmlspecialchars((string)$v['art_name'], ENT_QUOTES, 'UTF-8') . " <font color='red'>" . lang('api_db_err') . '</font>';
+                        continue;
+                    }
+                    $info = $rows[0] ?? null;
+                    if ($info && $rowTx) {
+                        // 已有文章只做单条补全，不需要事务
+                        $db->rollBack();
+                        $rowTx = false;
+                    }
+                    if (!$info) {
                         try {
                             $aid = \App\Repository\RepositoryFactory::art()->insert($arr);
                             if (!$aid || (int)$aid <= 0) {
@@ -103,10 +127,10 @@ trait ApiArtImportTrait
                                         $des = lang('api_db_err');
                                     } else {
                                         $vod_update = array();
-                                        $rawTagJson = \App\Service\Content\ArticleTagService::post($aid, $cid, $tags);
+                                        $rawTagJson = \App\Service\Content\ArticleTagService::post($aid, $cid, $tags, false);
                                         $tag_json = \App\Service\Content\TagFlowService::fitTagJson($rawTagJson);
                                         if ($tag_json !== $rawTagJson) {
-                                            \App\Service\Content\ArticleTagService::sync($aid, \App\Service\Content\ArticleTagService::map($tag_json));
+                                            \App\Service\Content\ArticleTagService::sync($aid, \App\Service\Content\ArticleTagService::map($tag_json), false);
                                         }
                                         $rowTags = (array)json_decode($tag_json, true);
                                         !empty($tag_json) and $vod_update['tag'] = $tag_json;
@@ -116,6 +140,8 @@ trait ApiArtImportTrait
                                             $msg .= '（标签写入失败）';
                                         }
                                         if ($rowTx && !$db->commit()) {
+                                            // 事务没有结束的话要在这里收掉，否则后面的文章都会写进这个失败的事务
+                                            if ($db->inTransaction()) $db->rollBack();
                                             $color = 'red';
                                             $des = lang('api_db_err');
                                         } else {
@@ -161,7 +187,10 @@ trait ApiArtImportTrait
             }
             if ($strict && !$db->commit()) throw new \RuntimeException('文章采集提交失败，请重试当前页');
         } catch (\Throwable $e) {
-            if ($strict) $db->rollBack();
+            if ($strict) {
+                $db->rollBack();
+                $touched = array();
+            }
             throw $e;
         } finally {
             try {
@@ -170,7 +199,10 @@ trait ApiArtImportTrait
             } catch (\Throwable $ignore) {
             }
         }
-        // 仅在事务成功提交后（含非严格模式新增/补全）统一失效文章与整页缓存，杜绝回滚误刷缓存与存量补全漏刷缓存
+        });
+        } finally {
+        // 仅在事务成功提交后（含非严格模式新增/补全）统一失效文章与整页缓存，杜绝回滚误刷缓存与存量补全漏刷缓存；
+        // 非严格模式逐篇提交，中途抛错时前面已入库的文章同样要刷新
         if (!empty($touched)) {
             foreach ($touched as $aid) content_cache_delete('art_', $aid);
             foreach ($tagCache as $tagid => $name) {
@@ -181,6 +213,7 @@ trait ApiArtImportTrait
             cache_delete('catelist');
             page_cache_bump();
             \App\Service\Front\TypeService::bumpFacets();
+        }
         }
         if (!empty($conf['down_pic']) && $touched) self::syncArticlePosters($touched);
         return $ress;

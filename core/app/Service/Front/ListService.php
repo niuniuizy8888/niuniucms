@@ -33,7 +33,7 @@ class ListService
         }
         // 单页栏目没有列表内容，跳到它自己的 page-<标识> 地址（同 CategoryService::build）
         if (2 === intval($cate['category'] ?? 0) && '' !== ($pageKey = trim((string)($cate['seo_des'] ?? '')))) {
-            return array('found' => false, 'reason' => 'redirect', 'url' => url('page-' . $pageKey, array(), FALSE));
+            return array('found' => false, 'reason' => 'redirect', 'url' => url('page-' . xn_urlencode($pageKey), array(), FALSE));
         }
 
         $cup = $cate['cup'];
@@ -80,7 +80,7 @@ class ListService
         if ($safeHit !== '') {
             $page_url = self::listPageUrl($route_list, $cid, $cate, $extra, $conf, $safeHit);
             $ranked = \App\Service\Content\QueryService::rankArtByHit($safeHit, $cid, $page, $pagesize);
-            $num = $ranked['total'];
+            $num = min(intval($ranked['total']), $pagesize * max(1, intval($conf['listsize'] ?? 50)));
             $artlist = $ranked['items'];
         } else {
             $artlist = \App\Service\Content\QueryService::listArtByCid($cid, $page, $pagesize);
@@ -124,7 +124,7 @@ class ListService
      * @param array|null $sonlist 兄弟导航
      * @param mixed $cup       上级分类 ID
      * @return array {found:true, type:'vod', cid, cate, num, page, pagesize, page_url, items,
-     *                extra:{adlist,type_urls,sonlist,cup,req_area,req_lang,req_year}}
+     *                extra:{adlist,type_urls,sonlist,cup,type_parent,req_area,req_lang,req_year}}
      */
     protected static function buildVod($cid, $page, $hit, $pagesize, $cate, $conf, $route_list, $areaarray, $yeararray, $langarray, $sonlist, $cup)
     {
@@ -162,6 +162,7 @@ class ListService
                     'type_reset' => $type_reset,
                     'sonlist' => $sonlist,
                     'cup' => $cup,
+                    'type_parent' => $parentCid,
                     'req_area' => $req_area,
                     'req_lang' => $req_lang,
                     'req_year' => $req_year,
@@ -171,7 +172,7 @@ class ListService
         if ($safeHit !== '') {
             $page_url = self::listPageUrl($route_list, $cid, $cate, $extra, $conf, $safeHit);
             $ranked = \App\Service\Content\QueryService::rankVideoByHit($safeHit, $cid, $page, $pagesize);
-            $num = $ranked['total'];
+            $num = min(intval($ranked['total']), $pagesize * max(1, intval($conf['listsize'] ?? 50)));
             if (page_out_of_range($page, $num, $pagesize)) return array('found' => false, 'reason' => 'page_not_found');
             $videolist = $ranked['items'];
         } else {
@@ -199,6 +200,7 @@ class ListService
                 'type_reset' => $type_reset,
                 'sonlist' => $sonlist,
                 'cup' => $cup,
+                'type_parent' => $parentCid,
                 'req_area' => $req_area,
                 'req_lang' => $req_lang,
                 'req_year' => $req_year,

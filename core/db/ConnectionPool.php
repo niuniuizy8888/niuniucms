@@ -121,15 +121,17 @@ class ConnectionPool
 
     /**
      * 归还连接（按建连时的节点键入桶；:memory: sqlite 不入池）。
+     * 不是从本池借出的连接不收：不知道它连的是哪个库，放进主库的桶会让后面的读落到从库上。
      * ⚠ 归还前事务收尾（审查修复）：调用方异常路径漏 commit/rollBack 时，连接可能带着
      * 未提交事务（行锁/next-key 锁未释放）回来——直接入栈会污染下一个借入者。先尝试回滚：
      * 成功则连接回到干净态可复用；回滚抛错（连接已坏/驱动状态不可信）则**不入池**，交给 GC 关闭。
      */
-    public function put(?PDO $pdo, bool $isWrite = false): void
+    public function put(?PDO $pdo): void
     {
         if (!$pdo || $this->isMemorySqlite()) return;
         $oid = spl_object_id($pdo);
-        $nodeKey = self::$pdoNode[$oid] ?? $this->masterNodeKey($isWrite);
+        if (!isset(self::$pdoNode[$oid])) return;
+        $nodeKey = self::$pdoNode[$oid];
         unset(self::$pdoNode[$oid]);
         try {
             if ($pdo->inTransaction()) {
@@ -368,17 +370,6 @@ class ConnectionPool
     {
         self::$pdoNode[spl_object_id($pdo)] = $nodeKey;
         return $pdo;
-    }
-
-    /**
-     * 主库在当前读写角色下的桶键（put() 遇无映射连接时的兜底定位；
-     * 与 nodeKey 同口径，master 配置缺失时按空节点计算）。
-     * @param bool $isWrite TRUE=写桶 W，FALSE=读桶 R
-     * @return string 签名已声明
-     */
-    private function masterNodeKey(bool $isWrite): string
-    {
-        return $this->nodeKey($this->config['master'] ?? array(), $isWrite);
     }
 
     /**

@@ -46,6 +46,26 @@ class CollectionBatchStateService
             . $db->qi($db->tablepre . 'api_import_batch') . ' WHERE id=?', [$id])->fetch(\PDO::FETCH_ASSOC) ?: [];
     }
 
+    /**
+     * 进行中批次引用的快照：摘要和来源编码，都以键的形式返回。读不到时抛错，由调用方放弃清理。
+     * @return array{digests:array<string,bool>, codes:array<string,bool>}
+     */
+    public static function activeSnapshots(): array
+    {
+        $db = _SERVER('db');
+        $rows = self::sql('SELECT id,source_code FROM ' . $db->qi($db->tablepre . 'api_import_batch') . ' WHERE status=0')->fetchAll(\PDO::FETCH_ASSOC);
+        $refs = ['digests'=>[], 'codes'=>array_fill_keys(array_column($rows, 'source_code'), true)];
+        foreach (array_chunk($rows, 500) as $chunk) {
+            $keys = array_map(static fn($row) => self::key((int)$row['id']), $chunk);
+            $states = self::sql('SELECT v FROM ' . $db->qi($db->tablepre . 'kv') . ' WHERE k IN (' . implode(',', array_fill(0, count($keys), '?')) . ')', $keys);
+            foreach ($states->fetchAll(\PDO::FETCH_COLUMN) as $value) {
+                $digest = json_decode((string)$value, true)['digest'] ?? '';
+                if (is_string($digest) && $digest !== '') $refs['digests'][$digest] = true;
+            }
+        }
+        return $refs;
+    }
+
     /** Call under the batch lock. Replayed committed pages return the latest receipt without any write. */
     public static function validate(array $batch, array $state, string $code, int $page): ?array
     {

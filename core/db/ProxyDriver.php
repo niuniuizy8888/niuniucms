@@ -37,21 +37,16 @@ class ProxyDriver extends PdoDriver
      * close() 据此经 put() 归还。⚠ 历史缺陷（审查修复）：旧实现借出后既不缓存也不归还 ⇒
      * 读连接从不回到池的空闲栈（读池化形同虚设、每条只读查询新建 TCP），且池的进程静态
      * `pdoNode` 映射只增不减。语义与父类一致：同一请求内读操作粘在一条从库上，从库轮询/
-     * 负载均衡在**请求粒度**生效；池取不到（从库全挂/未配）回落父类逻辑（父类自行建从库/降级主库）。
+     * 负载均衡在**请求粒度**生效。
+     * 从库都不可用时由池改连主库；池也给不出连接（节点都在熔断）就不再另外建连，否则熔断等于没有：
+     * 本次请求已经连着主库就用它读，没有则返回 NULL。
      * @return PDO|null 读连接句柄；失败 NULL
      */
     protected function getReadLink(): ?PDO
     {
         if ($this->rlink) return $this->rlink;
-        $slaves = $this->conf['slaves'] ?? [];
-        if (!empty($slaves)) {
-            $link = $this->pool->getRead();
-            if ($link) {
-                $this->rlink = $link;
-                return $link;
-            }
-        }
-        return parent::getReadLink();
+        if (empty($this->conf['slaves'])) return parent::getReadLink();
+        return $this->rlink = $this->pool->getRead() ?? $this->wlink;
     }
 
     /**
@@ -70,10 +65,10 @@ class ProxyDriver extends PdoDriver
         $this->wlink = null;
         $this->rlink = null;
         if ($w) {
-            $this->pool->put($w, true);
+            $this->pool->put($w);
         }
         if ($r && $r !== $w) {
-            $this->pool->put($r, false);
+            $this->pool->put($r);
         }
         return true;
     }

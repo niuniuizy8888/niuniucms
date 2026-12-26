@@ -202,14 +202,14 @@ CREATE TABLE `niuniucms_vod_sticky` (
   PRIMARY KEY (`vid`),
   KEY `sticky_vid` (`sticky`,`vid`),
   KEY `cid_sticky` (`cid`,`sticky`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci COMMENT='视频推荐表';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='视频推荐表';
 DROP TABLE IF EXISTS `niuniucms_vod_vid`;
 CREATE TABLE `niuniucms_vod_vid` (
   `vid` int(11) unsigned NOT NULL DEFAULT 0,
   `cid` int(11) unsigned NOT NULL DEFAULT '0',
   PRIMARY KEY (`vid`),
   KEY `cid_vid` (`cid`,`vid`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci COMMENT='视频vid表';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='视频vid表';
 DROP TABLE IF EXISTS `niuniucms_art`;
 CREATE TABLE `niuniucms_art` (
   `aid` int(10) unsigned NOT NULL AUTO_INCREMENT,

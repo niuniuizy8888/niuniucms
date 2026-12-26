@@ -358,11 +358,15 @@ class TemplateService
         }
         if (!empty($config['theme']) && $config['theme'] != $dir) {
             $prevTheme = trim((string)$config['theme']);
-            $prevConf = rtrim(self::themeBase($prevTheme), '/') . '/conf.json';
-            if (preg_match('#^[A-Za-z0-9_-]{1,64}$#', $prevTheme) && is_file($prevConf)) {
+            // 旧主题可能已被手工删掉或损坏，而 themeBase() 和 uninstall() 遇到这种情况会直接终止请求，站长就再也换不了主题。
+            // 所以在这里自行解析：目录确实在模板根之下、conf.json 可读才卸载，否则记一条日志后继续安装
+            $root = rtrim(str_replace('\\', '/', (string)realpath(self::templateRoot())), '/') . '/';
+            $prevBase = preg_match('#^[A-Za-z0-9_-]{1,64}$#', $prevTheme) ? str_replace('\\', '/', (string)realpath(self::templateRoot() . $prevTheme)) : '';
+            $prevConf = $prevBase . '/conf.json';
+            if ('/' !== $root && str_starts_with($prevBase, $root) && is_file($prevConf) && !empty(xn_json_decode((string)file_get_contents($prevConf)))) {
                 self::uninstall($prevTheme);
             } else {
-                xn_log('TemplateService::install skipped missing previous theme: ' . $prevTheme, 'warning');
+                LoggerService::channel('warning', LoggerService::LEVEL_WARN, 'TemplateService::install skipped missing previous theme: ' . $prevTheme);
             }
         }
         $path = rtrim(self::themeBase($dir), '/');
@@ -835,7 +839,7 @@ class TemplateService
     {
         static $list = null;
         if ($list !== null) return $list;
-        $list = array('CUrl','ListUrl','Pic','Rand','__PAGING__','__tplconf','__tplnull','_arr','_bull_token','_pg','action','ad','adlist','admin_entry','aid','alias','api_json','arrlistall','art','art_jsonld','art_pic_json','artlist','body','c','cate','cate_linkarea','cate_nav','catelist','child','chip_n','chips','cid','cid_count','cloud_version','conf','config','content','cup','danmu_config_json','danmu_list','danmu_send','danmu_token','danmu_token_api','data','ep','errno','errstr','favorite_state','footer','form_action','fsCfg','fsEt','fsIsForum','fsIsHome','fsIsMy','fsIsPost','fsName','fsPostOpen','fsSub','gid','grouplist','h','header','hit_name','hits_url','i','index_page','ip','item','json','k','key','keyword','lang','lfarrlis','like_state','likelist','linklist','list','longip','maccms','method','msg','my','n','name','nav_active','nav_home','nav_pku','nav_route','nnLogged','nncms','num','obj','p','page','page_url','pagesize','pagination','param','passwd_url','path','path_tpl','path_tplstatics','pku_url','play_from','play_json_safe','play_list','play_name','play_urls','player','player_local','referer','req_area','req_lang','req_sort','req_year','request_filename','route','row','runtime','s','safe_token','search_url','seo','sitemap_url','sonlist','st','starttime','sticky_list','stickylist','t','taglist','tags','theme','time','total','type_more','type_parent','type_reset','type_urls','uid','url','user','user_access','user_create','user_favorite','user_foot_script','user_index','user_like','user_login','user_logout','user_logout_token','user_passwd','useragent','v','v2','version','vid','video','video_jsonld','videolist','vo','vo2','vod','wait');
+        $list = array('CUrl','ListUrl','Pic','Rand','__PAGING__','__tplconf','__tplnull','_arr','_bull_token','_pg','action','ad','adlist','admin_entry','aid','alias','api_json','arrlistall','art','art_jsonld','art_pic_json','artlist','body','c','cate','cate_linkarea','cate_nav','catelist','child','chip_n','chips','cid','cid_count','cloud_version','conf','config','content','cup','danmu_config_json','danmu_list','danmu_send','danmu_token','danmu_token_api','data','ep','errno','errstr','favorite_state','first_play_key','first_play_n','footer','form_action','fsCfg','fsEt','fsIsForum','fsIsHome','fsIsMy','fsIsPost','fsName','fsPostOpen','fsSub','gid','grouplist','h','header','hit_name','hits_url','i','index_page','ip','item','json','k','key','keyword','lang','lfarrlis','like_state','likelist','linklist','list','longip','maccms','method','msg','my','n','name','nav_active','nav_home','nav_pku','nav_route','nnLogged','nncms','num','obj','p','page','page_url','pagesize','pagination','param','passwd_url','path','path_tpl','path_tplstatics','pku_url','play_from','play_json_safe','play_list','play_name','play_urls','player','player_local','referer','req_area','req_lang','req_sort','req_year','request_filename','route','row','runtime','s','safe_token','search_url','seo','sitemap_url','sonlist','st','starttime','sticky_list','stickylist','t','taglist','tags','theme','time','total','type_more','type_parent','type_reset','type_urls','uid','url','user','user_access','user_create','user_favorite','user_foot_script','user_index','user_like','user_login','user_logout','user_logout_token','user_passwd','useragent','v','v2','version','vid','video','video_jsonld','videolist','vo','vo2','vod','wait');
         return $list;
     }
     public static function safeBlockCallAllowlist(): array
@@ -937,7 +941,8 @@ class TemplateService
         // 违规符号、include/require 语句形态、指令表达式内 new/use/clone/匿名函数/反引号/变量函数/
         // ${/$_ 形态。不再内联任何危险函数名清单（从源头避免主机杀毒误隔离）。
         $stmtPattern = '#\b(?:include|require)(?:_once)?\b\s*[\($"\'\\\\$]#i';
-        $forbiddenSymbols = array('<?', '{:', '{~', '{-', '{+');
+        // {php} 是不带冒号的块写法 {php}...{/php}，tpl_allow_php=1 时内容原样进 PHP；带冒号的 {php:...} 由下面的表达式深扫处理
+        $forbiddenSymbols = array('<?', '{:', '{~', '{-', '{+', '{php}');
 
         $codeLower = strtolower($code);
         foreach ($forbiddenSymbols as $symbol) {

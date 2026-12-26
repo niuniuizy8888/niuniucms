@@ -71,38 +71,24 @@ $(function () {
         }
     });
 
-    $("#back").on("click", function () {
+    // 收起搜索：手机上展开时隐藏了 logo、露出返回箭头，收起时要一起还原
+    function closeSearch() {
         $("#logo").removeClass("hidden");
         $("#vip").removeClass("hidden");
         $("#back").addClass("hidden");
         $("#searchWrap").css("display", "none");
-    });
+    }
 
+    $("#back").on("click", closeSearch);
+
+    // 点搜索框以外的地方就收起，手机和桌面一样；搜索按钮和输入框在同一个表单里，不算外面
     $(document).on("click", function (e) {
-        const target = e.target;
-
-        if (
-        $(window).width() >= 720 &&
-        !target.closest("#searchWrap") &&
-        !target.closest("#searchInput")
-        ) {
-        $("#searchWrap").css("display", "none");
-        }
+        if (!$(e.target).closest("#searchWrap, #searchInput, .search_form").length) closeSearch();
     });
 
+    // 返回顶部按钮只由 portal.js 控制（两个脚本总是一起加载）
     $(window).on("scroll", function () {
-        const scrollTop = $(this).scrollTop();
-        if (scrollTop >= 200) {
-        $("#header").removeClass("md:bg-transparent");
-        $("#backTop").removeClass("d-none");
-        } else {
-        $("#header").addClass("md:bg-transparent");
-        $("#backTop").addClass("d-none");
-        }
-    });
-
-    $("#backTop").on("click", function () {
-        $("html, body").animate({ scrollTop: 0 }, 200);
+        $("#header").toggleClass("md:bg-transparent", $(this).scrollTop() < 200);
     });
 
     function moveExtraTabs(deep) {
@@ -110,6 +96,8 @@ $(function () {
         var moreDropdown = $("#moreDropdown");
         var moreDropdownWrap = $("#moreDropdownWrap");
         var moreMenu = $("#moreMenu");
+        // 页头没有「更多」菜单时无处收纳，不能动导航项：移出去的链接就再也找不回来了
+        if (moreMenu.length === 0) return;
 
         // 获取所有导航项，但排除管理员链接（它们应该始终显示）
         var allMenuTabs = $("#menu > .header-tab").filter(function() {

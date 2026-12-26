@@ -1,6 +1,27 @@
 /* 海报资源（vod_poster.html）：单条与批量删除 */
 (function ($) {
     var boot = JSON.parse(document.getElementById('nnPageBoot').textContent);
+    var jvodlist = $('#vodlist');
+    var jcheckall = $('.checkall');
+    function rowCheckboxes() {
+        return jvodlist.find('input[name="delete"]');
+    }
+    /* 全选框跟随各行：没有行时禁用，全部勾上时选中，只勾了一部分时显示半选 */
+    function syncCheckall() {
+        var jrows = rowCheckboxes();
+        var total = jrows.length;
+        var checked = jrows.filter(function () { return this.checked; }).length;
+        jcheckall.prop('disabled', total === 0);
+        jcheckall.prop('checked', total > 0 && checked === total);
+        jcheckall.prop('indeterminate', checked > 0 && checked < total);
+    }
+    jcheckall.on('change', function () {
+        if (this.disabled) return;
+        rowCheckboxes().prop('checked', this.checked);
+        syncCheckall();
+    });
+    jvodlist.on('change', 'input[name="delete"]', syncCheckall);
+    syncCheckall();
     /* 单条删除：与 vod_list.html 同口径（POST + admin_vod_batch 令牌）。
        历史写法是 GET 链接且不带令牌，而后端 del 路由要求 POST，点击恒回「请求方式错误」。 */
     var posterSafeToken = boot.safe_token;
@@ -18,6 +39,7 @@
                     if (window.showToast) window.showToast('已移入回收站', 'success');
                     jtr.fadeOut(160, function () {
                         jtr.remove();
+                        syncCheckall();
                         if ($('#vodlist tr').length === 0) window.location.reload();
                     });
                 } else {
@@ -28,9 +50,8 @@
         return false;
     });
     var jconfirm = $("#confirm");
-    var jvodlist = $('#vodlist');
     jconfirm.on('click', function () {
-        var jchecked = jvodlist.find('input[name="delete"]').filter(function () { return this.checked; });
+        var jchecked = rowCheckboxes().filter(function () { return this.checked; });
         if (jchecked.length < 1) { window.showToast("请选择要删除的视频", 'warning'); return; }
         var vids = jchecked.map(function () { return $(this).parents('tr').attr('vid') || $(this).val(); }).get().filter(Boolean);
         if (vids.length < 1) return;

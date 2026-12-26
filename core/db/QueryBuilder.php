@@ -494,18 +494,17 @@ class QueryBuilder
 
     /**
      * 设置 HAVING 条件（仅支持**单个**条件，重复调用覆盖；与 wheres 的多条 AND 语义不同）。
-     * 双白名单口径同 where：列名违规抛异常，操作符不在 OPERATORS 白名单静默降级 '='；值走 ? 绑定。
-     * @param string $column 列名/聚合别名（严格标识符；不接受函数括号形态）
+     * 左侧只收 havingExpr() 列出的写法，操作符也走白名单，两者违规都抛异常；值走 ? 绑定。
+     * 按聚合结果过滤时直接写聚合（`COUNT(*)`），不要写 SELECT 里的别名：PostgreSQL 的 HAVING 不认别名。
+     * @param string $column 列名，或 COUNT(*)、COUNT/SUM/AVG/MIN/MAX(列名)、COUNT(DISTINCT 列名)
      * @param string $operator 比较操作符
      * @param mixed $value 绑定值
      * @return $this 链式
-     * @throws \InvalidArgumentException 列名非法
+     * @throws \InvalidArgumentException 左侧写法或操作符非法
      */
     public function having(string $column, string $operator, $value)
     {
-        if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $column)) {
-            throw new \InvalidArgumentException("Invalid having column: $column");
-        }
+        $this->havingExpr($column); // 写法不在白名单内时抛异常
         $havingOps = array('=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE');
         $op = strtoupper(trim($operator));
         if (!in_array($op, $havingOps, true)) {
@@ -513,6 +512,21 @@ class QueryBuilder
         }
         $this->having = [$column, $op, $value];
         return $this;
+    }
+
+    /**
+     * HAVING 左侧的 SQL：纯列名加方言引号；聚合只认 COUNT(*)、COUNT/SUM/AVG/MIN/MAX(列名)、COUNT(DISTINCT 列名)，
+     * 函数名统一大写、列名加引号。其余写法（其他函数、运算式、tbl.col、多余的空格）一律拒绝。
+     * @throws \InvalidArgumentException 不在上述写法之内
+     */
+    private function havingExpr(string $expr): string
+    {
+        $col = '([a-z_][a-z0-9_]*)';
+        if (preg_match("#^$col$#iD", $expr)) return $this->qi($expr);
+        if (0 === strcasecmp($expr, 'COUNT(*)')) return 'COUNT(*)';
+        if (preg_match("#^COUNT\(DISTINCT $col\)$#iD", $expr, $m)) return 'COUNT(DISTINCT ' . $this->qi($m[1]) . ')';
+        if (preg_match("#^(COUNT|SUM|AVG|MIN|MAX)\($col\)$#iD", $expr, $m)) return strtoupper($m[1]) . '(' . $this->qi($m[2]) . ')';
+        throw new \InvalidArgumentException("Invalid having column: $expr");
     }
 
     /**
@@ -557,8 +571,11 @@ class QueryBuilder
         $sql .= $this->buildWhereSql();
         if ($this->groupBy) $sql .= ' GROUP BY ' . implode(',', array_map(array($this, 'qiColumn'), $this->groupBy));
         if ($this->having) {
-            $sql .= " HAVING " . $this->qi($this->having[0]) . " {$this->having[1]} ?";
-            $this->params[] = $this->having[2];
+            list($expr, $op, $value) = $this->having;
+            // SQLite：绑定值按文本传入，聚合结果又没有列类型可参照，数字和文本比大小恒为假，要先转成数字
+            $mark = 'sqlite' === $this->type && (is_int($value) || is_float($value)) ? 'CAST(? AS NUMERIC)' : '?';
+            $sql .= ' HAVING ' . $this->havingExpr($expr) . " $op $mark";
+            $this->params[] = $value;
         }
         if ($this->orderBy) $sql .= ' ORDER BY ' . implode(',', $this->orderBy);
         if ($this->limit !== null && (int)$this->limit > 0) {
@@ -623,18 +640,29 @@ class QueryBuilder
     }
 
     /**
-     * 写入：INSERT，失败返回 false，成功返回自增 ID（显式主键或无自增列时返回 0）
+     * 写入：INSERT，失败返回 false，成功返回自增 ID（无自增列时返回 0）
      */
     public function insert(array $data): int|false
     {
         if (empty($data)) return false;
         $data = $this->safeColumns($data);
         if (empty($data)) return false;
-        $sql = $this->insertSql($data);
+        return $this->writeRow($this->insertSql($data), $data);
+    }
+
+    /**
+     * 执行单行写入并取回自增 ID，失败返回 false。
+     * pgsql 用 RETURNING 取：lastInsertId() 等于 SELECT LASTVAL()，本会话没用过序列就报错，事务内会让整个事务作废。
+     */
+    private function writeRow(string $sql, array $data): int|false
+    {
+        $idColumn = $this->db->autoIdColumn($this->table);
+        if ($idColumn !== '') $sql .= ' RETURNING ' . $this->qi($idColumn);
         $stmt = $this->db->prepare_execute($sql, array_values($data));
         if (!$stmt) return false;
+        if ($idColumn !== '') return (int)$stmt->fetchColumn();
         $pdo = $this->db->wlink;
-        if (!$pdo) return 0;
+        if ($this->type === 'pgsql' || !$pdo) return 0;
         try {
             return (int)$pdo->lastInsertId();
         } catch (\Throwable $e) {
@@ -655,6 +683,7 @@ class QueryBuilder
     /**
      * REPLACE SQL 纯构建器（任务 3 方言层）：
      * mysql/sqlite=REPLACE INTO（原语义）；pgsql=主键内省 + ON CONFLICT DO UPDATE（EXCLUDED 取新值），
+     * 数据只有主键列时没有可更新的内容，用 DO NOTHING；
      * 主键不可知或数据不含主键时退化为纯 INSERT（等价于无冲突 REPLACE）。
      * $pkCols 由调用方传入（replace() 从 db->primaryKeys() 内省；测试可经静态钩子注入）。
      */
@@ -671,8 +700,8 @@ class QueryBuilder
                 foreach ($cols as $c) {
                     if (!in_array($c, $pkCols, true)) $updates[] = $this->qi($c) . ' = EXCLUDED.' . $this->qi($c);
                 }
-                if (empty($updates)) return "INSERT INTO $table ($qiCols) VALUES ($placeholders)";
-                return "INSERT INTO $table ($qiCols) VALUES ($placeholders) ON CONFLICT (" . implode(',', array_map(array($this, 'qi'), $pkCols)) . ') DO UPDATE SET ' . implode(', ', $updates);
+                return "INSERT INTO $table ($qiCols) VALUES ($placeholders) ON CONFLICT (" . implode(',', array_map(array($this, 'qi'), $pkCols)) . ') DO '
+                    . ($updates ? 'UPDATE SET ' . implode(', ', $updates) : 'NOTHING');
             }
             return "INSERT INTO $table ($qiCols) VALUES ($placeholders)";
         }
@@ -689,15 +718,7 @@ class QueryBuilder
         $data = $this->safeColumns($data);
         if (empty($data)) return 0;
         $sql = $this->replaceSql($data, self::$pkOverride[$this->type . ':' . $this->table] ?? $this->db->primaryKeys($this->table));
-        $stmt = $this->db->prepare_execute($sql, array_values($data));
-        if (!$stmt) return false;
-        $pdo = $this->db->wlink;
-        if (!$pdo) return 0;
-        try {
-            return (int)$pdo->lastInsertId();
-        } catch (\Throwable $e) {
-            return 0;
-        }
+        return $this->writeRow($sql, $data);
     }
 
     /**

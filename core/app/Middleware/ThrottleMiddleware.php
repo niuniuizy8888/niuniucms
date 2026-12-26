@@ -12,7 +12,7 @@ use Psr\Http\Server\RequestHandlerInterface;
  * 1. 基于 IP + Session 的多维度限流
  * 2. 依据实际执行入口识别请求
  * 3. 真实后台入口豁免（登录另有专项限流）
- * 4. 爬虫识别与验证
+ * 4. 爬虫验证：自称搜索引擎爬虫的公网请求做 DNS 正反向核验，拦截仿冒；通过的照样受限流
  * 5. 黑名单机制
  * 6. 阶梯惩罚（违规次数越多，封禁时间越长；penalty_max 封顶）
  * 
@@ -44,14 +44,11 @@ class ThrottleMiddleware implements MiddlewareInterface
     /** @var array */
     private $config;
     
-    /** @var array 爬虫 User-Agent 关键词 */
-    private $botList = ['Googlebot', 'Baiduspider', 'bingbot', 'YandexBot', 'Sogou'];
+    /** @var array 爬虫验证关键词，默认是 verifyBotDns() 登记了反查域的 7 个 */
+    private $botList = ['Googlebot', 'Baiduspider', 'bingbot', 'YandexBot', 'Sogou', '360Spider', 'DuckDuckBot'];
     
     /** @var bool 是否启用爬虫验证 */
     private $verifyRobot = false;
-    
-    /** @var bool 是否启用 DNS 反查验证爬虫 */
-    private $verifyDns = false;
 
     public function __construct(array $config = [])
     {
@@ -67,16 +64,14 @@ class ThrottleMiddleware implements MiddlewareInterface
             'penalty_base' => 60,           // 阶梯惩罚基数（秒）：首次违规封禁时长
             'penalty_max' => 300,           // 阶梯惩罚上限（秒）：6^n 增长封顶，防「194 天 Retry-After」
             'verify_blacklist' => true,     // 启用黑名单检查
-            'verify_robot' => false,        // 启用爬虫验证
-            'verify_dns' => false,          // 启用 DNS 反查
-            'bot_list' => [],               // 自定义爬虫列表
+            'verify_robot' => false,        // 启用爬虫验证（一定做 DNS 核验；旧配置里的 verify_dns 不再读取）
+            'bot_list' => [],               // 爬虫验证关键词，留空用上面内置的
         ], $config);
         
         if (!empty($this->config['bot_list'])) {
             $this->botList = $this->config['bot_list'];
         }
         $this->verifyRobot = (bool)$this->config['verify_robot'];
-        $this->verifyDns = (bool)$this->config['verify_dns'];
     }
 
     /**
@@ -313,40 +308,39 @@ class ThrottleMiddleware implements MiddlewareInterface
     }
     
     /**
-     * 检测是否为爬虫
+     * 爬虫核验。返回值是「能否继续」，不是「是不是爬虫」：
+     *  - true：内网地址；没有自称爬虫的普通访客；自称爬虫且通过 DNS 核验。都还要过后面的 Session / IP 限流
+     *  - false：User-Agent 为空；自称爬虫但没通过核验（仿冒，或关键词没有登记反查域）
+     * User-Agent 含 bot_list 里的关键词就算自称爬虫。
      */
     private function isCrawler(string $userAgent, string $ip): bool
     {
+        // 双栈监听时 IPv4 访客显示为 ::ffff:1.2.3.4，PHP 把这一段算作保留地址，不还原就会全被当成内网
+        if (preg_match('/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i', $ip, $m)) $ip = $m[1];
+        
         // 内网 IP 放行
         if ($this->isPrivateIp($ip)) return true;
         
-        // 空 UA 视为爬虫
         if (empty($userAgent)) return false;
         
-        // 检查已知爬虫
         foreach ($this->botList as $bot) {
-            if (stripos($userAgent, $bot) !== false) {
-                // DNS 反查验证
-                if ($this->verifyDns && !$this->verifyBotDns($bot, $ip)) {
-                    return false; // 伪造爬虫
-                }
-                return true; // 真实爬虫放行
-            }
+            $bot = trim((string)$bot);
+            // stripos() 找空串的结果是 0，空白项不跳过就会命中所有访客
+            if ($bot === '' || stripos($userAgent, $bot) === false) continue;
+            // 搜狗手机浏览器的 User-Agent 含 SogouMobileBrowser，是普通访客；搜狗的爬虫都自称 spider
+            if (strcasecmp($bot, 'Sogou') === 0 && stripos($userAgent, 'spider') === false) continue;
+            return $this->verifyBotDns($bot, $ip);
         }
         
-        // 未知 UA 视为爬虫（可根据需求调整）
-        return false;
+        return true;
     }
     
     /**
-     * DNS 反查验证爬虫
+     * DNS 正反向核验（FCrDNS）：IP 反查出的主机名要属于该爬虫登记的域，这个主机名再正查，结果要包含原 IP。
      */
     private function verifyBotDns(string $bot, string $ip): bool
     {
         if (!filter_var($ip, FILTER_VALIDATE_IP)) return false;
-        $host = @gethostbyaddr($ip);
-        if (!is_string($host) || $host === '' || $host === $ip) return false;
-        $host = strtolower(rtrim($host, '.'));
         $domains = [
             'googlebot'   => ['googlebot.com', 'google.com'],
             'baiduspider' => ['baidu.com', 'baidu.jp'],
@@ -354,10 +348,12 @@ class ThrottleMiddleware implements MiddlewareInterface
             'yandexbot'   => ['yandex.ru', 'yandex.net', 'yandex.com'],
             'sogou'       => ['sogou.com'],
             '360spider'   => ['so.com', '360.cn'],
-            'duckduckbot' => ['duckduckgo.com'],
+            'duckduckbot' => ['duckduckgo.com'], // 官方只公布 IP 列表，没有说明反查域名，真正的 DuckDuckBot 也可能通不过
         ];
         $allowed = $domains[strtolower($bot)] ?? [];
         if (empty($allowed)) return false; // 未登记反查域的爬虫 fail-closed
+        $host = strtolower(rtrim($this->reverseDns($ip), '.'));
+        if ($host === '') return false;
         $matched = false;
         foreach ($allowed as $expected) {
             if ($host === $expected || str_ends_with($host, '.' . $expected)) {
@@ -367,16 +363,28 @@ class ThrottleMiddleware implements MiddlewareInterface
         }
         if (!$matched) return false;
         // 正向 DNS 复验（FCrDNS）：解析到的 A/AAAA 记录必须包含原请求 IP，防止伪造 PTR 记录
-        $forwardIps = function_exists('outbound_host_ips') ? outbound_host_ips($host) : @gethostbynamel($host);
-        if (!is_array($forwardIps) || empty($forwardIps)) return false;
         $ipBin = @inet_pton($ip);
-        foreach ($forwardIps as $fip) {
+        foreach ($this->forwardDns($host) as $fip) {
             $fBin = @inet_pton((string)$fip);
             if ($ipBin !== false && $fBin !== false && $ipBin === $fBin) {
                 return true;
             }
         }
         return false;
+    }
+    
+    /** 反查主机名，查不到返回空串。单元测试在子类里换成固定结果，不发真实的 DNS 请求 */
+    protected function reverseDns(string $ip): string
+    {
+        $host = @gethostbyaddr($ip);
+        return is_string($host) && $host !== $ip ? $host : '';
+    }
+    
+    /** 正查主机名的全部 A / AAAA 地址，查不到返回空数组。单元测试同样在子类里替换 */
+    protected function forwardDns(string $host): array
+    {
+        $ips = function_exists('outbound_host_ips') ? outbound_host_ips($host) : @gethostbynamel($host);
+        return is_array($ips) ? $ips : [];
     }
     
     /**

@@ -398,7 +398,10 @@ class CategoryManageService
         } elseif ($parentCid > 0) {
             $parent = \App\Service\Content\CateService::read(intval($parentCid));
             empty($parent) and message(-1, lang('cate_not_exists'));
-            $currentCid && $parentCid === $currentCid and message(1, lang('data_malformation'));
+            // 上级不能是单页，也不能是自己或自己的下级：成环后整支分类在树里够不着，也删不掉
+            $badParent = 2 === intval($parent['category'] ?? 0)
+                || ($currentCid > 0 && in_array($parentCid, \App\Service\Content\CateService::withDescendants($currentCid, (array)\App\Service\Content\CateService::listCache()), true));
+            $badParent and message(1, lang('data_malformation'));
             $cup = $parentCid;
             $display = admin_param_int('display', 0, 0, 1);
             $category = 0;

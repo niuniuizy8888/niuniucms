@@ -257,7 +257,7 @@ class ArtService
             $tagarr = array();
             foreach ($art['tag_fmt'] as $_tag => $_tagname) {
                 // 修复死链：原硬编码 'tag-' 不在 $route_map（该形态 404），与 TagService 同口径走 $conf['route']['tag']
-                $tagurl = url(_SERVER('conf')['route']['tag'] . '-' . $_tag);
+                $tagurl = url(_SERVER('conf')['route']['tag'] . '-' . $_tag, '', FALSE);
                 $tagarr[] = array(
                     'name' => $_tagname,
                     'url' => $tagurl

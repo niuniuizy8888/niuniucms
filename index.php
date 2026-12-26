@@ -33,10 +33,16 @@ register_shutdown_function(function () {
     $t = (int)$e['type'];
     if (!in_array($t, array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_RECOVERABLE_ERROR), true)) return;
     $now = date('Y-m-d H:i:s');
-    $msg = str_replace(["\r","\n","\t"], ' ', (string)($e['message'] ?? ''));
-    $uri = str_replace(["\r","\n","\t"], ' ', $_SERVER['REQUEST_URI'] ?? '');
+    // 地址和错误信息里的令牌、口令、会话 ID 不落盘。出错时自动加载可能还没就绪，先按这条规则遮；日志服务已加载时再按它的完整规则遮一遍
+    $mask = static function ($s) {
+        $s = str_replace(["\r","\n","\t"], ' ', (string)$s);
+        $s = (string)preg_replace('#((?:token|safe_token|auth_key|password|passwd|secret|sid)(?:\]|%5D|["\'])?\s*(?:=>?|:(?!:)|%3D)\s*["\']?)[^&\s"\']+#i', '$1***', $s);
+        return class_exists('App\\Service\\System\\LoggerService', false) ? \App\Service\System\LoggerService::maskSecrets($s) : $s;
+    };
+    $msg = $mask($e['message'] ?? '');
+    $uri = $mask($_SERVER['REQUEST_URI'] ?? '');
     $logDir = APP_PATH . 'runtime/log/' . date('Ym') . '/';
-    is_dir($logDir) or @mkdir($logDir, 0777, true);
+    is_dir($logDir) or @mkdir($logDir, 0750, true);
     @file_put_contents($logDir . 'php_fatal.php',
         "<?php exit;?>\t$now\t" . ($_SERVER['REMOTE_ADDR'] ?? '') . "\t$uri\t0\t$t\t$msg\t" . ($e['file'] ?? '') . "\t" . ($e['line'] ?? 0) . "\n",
         FILE_APPEND | LOCK_EX);

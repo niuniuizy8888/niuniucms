@@ -16,7 +16,7 @@ class ThumbnailService
 {
     const REL_DIR = 'upload/thumb/';
     const MAX_BYTES = 3145728;     // 源图体积上限 3MB
-    const MAX_PIXELS = 25000000;   // 像素上限 25MP，防止压缩像素炸弹 OOM
+    const MAX_PIXELS = 16000000;   // 像素上限 16MP，防止压缩像素炸弹 OOM；解码前还会按剩余内存再判一次
     const MAX_DIM = 10000;         // 单边最大像素
     const MAX_WIDTH = 300;         // 缩略最大宽度
     const JPEG_QUALITY = 82;
@@ -29,6 +29,15 @@ class ThumbnailService
         $w = max(60, min(intval($w), 600));
         $rel = self::cacheRel($src, $w);
         return is_file(\APP_PATH . $rel) ? self::publicUrl($rel) : $src;
+    }
+
+    /** 本地是否已有可用的缩略图（不出网、不生成）；判定与 generate() 开头的「已生成」一致，空文件不算 */
+    public static function hasThumb(string $src, int $w = self::MAX_WIDTH): bool
+    {
+        $src = trim($src);
+        if ($src === '' || 0 !== stripos($src, 'http')) return false;
+        $file = \APP_PATH . self::cacheRel($src, max(60, min($w, 600)));
+        return is_file($file) && @filesize($file) > 0;
     }
 
     /** 生成缩略图；成功返回相对路径（upload/thumb/...），失败返回 null（fail-safe） */
@@ -54,44 +63,32 @@ class ThumbnailService
         $fi and (PHP_VERSION_ID < 80500) and finfo_close($fi);
         if (strpos($mime, 'image/') !== 0 || stripos($mime, 'image/svg') === 0) return null;
 
-        // 解码前验证像素尺寸上限，防止超高分辨率图片触发 GD OOM
+        // 解码前先看图片头：只收允许的格式，像素数和解码内存都不能超限，防止体积很小、像素很大的图片耗尽内存
         $dim = @getimagesizefromstring($data);
-        if (!is_array($dim) || empty($dim[0]) || empty($dim[1])) return null;
+        if (!is_array($dim) || !in_array((int)($dim[2] ?? 0), StorageService::ALLOWED_IMAGETYPES, true)) return null;
         $iw = (int)$dim[0];
         $ih = (int)$dim[1];
         if ($iw < 1 || $ih < 1 || $iw > self::MAX_DIM || $ih > self::MAX_DIM || ((float)$iw * (float)$ih) > self::MAX_PIXELS) {
             return null;
         }
+        $tw = min($iw, $w);
+        $th = $iw > $w ? max(1, (int)round($ih * $w / $iw)) : $ih;
+        if (self::decodeBytes($iw, $ih, (int)$dim[2]) + self::decodeBytes($tw, $th, IMAGETYPE_JPEG) > memory_headroom()) return null;
 
-        // GD 解码 + 缩放（imagescale 优先，回退 imagecopyresampled）
         if (!function_exists('imagecreatefromstring')) return null;
-        $img = @imagecreatefromstring($data);
+        $src_img = @imagecreatefromstring($data);
+        if (!$src_img) return null;
+        // JPEG 没有透明通道：先铺白底再画上去，否则 PNG/GIF/WebP 的透明区域会变成黑色
+        $img = @imagecreatetruecolor($tw, $th);
         if (!$img) return null;
-        $ow = imagesx($img); $oh = imagesy($img);
-        if ($ow < 1 || $oh < 1) {
-            if (PHP_VERSION_ID < 80500) imagedestroy($img);
-            return null;
-        }
-        if ($ow > $w) {
-            $nh = max(1, (int)round($oh * $w / $ow));
-            $scaled = function_exists('imagescale') ? @imagescale($img, $w, $nh) : null;
-            if (!$scaled) {
-                $scaled = imagecreatetruecolor($w, $nh);
-                if ($scaled) imagecopyresampled($scaled, $img, 0, 0, 0, 0, $w, $nh, $ow, $oh);
-            }
-            if ($scaled) {
-                if (PHP_VERSION_ID < 80500) imagedestroy($img);
-                $img = $scaled;
-            }
-        }
+        imagefill($img, 0, 0, (int)imagecolorallocate($img, 255, 255, 255));
+        imagealphablending($img, true);
+        if (!imagecopyresampled($img, $src_img, 0, 0, 0, 0, $tw, $th, imagesx($src_img), imagesy($src_img))) return null;
+        unset($src_img);
         $dir = dirname($dest);
-        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
-            if (PHP_VERSION_ID < 80500) imagedestroy($img);
-            return null;
-        }
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) return null;
         $tmp = $dest . '.tmp.' . getmypid() . '.' . mt_rand(100000, 999999);
         $ok = @imagejpeg($img, $tmp, self::JPEG_QUALITY);
-        if (PHP_VERSION_ID < 80500) imagedestroy($img);
         if ($ok && !@rename($tmp, $dest)) {
             @unlink($tmp);
             $ok = false;
@@ -99,6 +96,16 @@ class ThumbnailService
             @unlink($tmp);
         }
         return $ok ? $rel : null;
+    }
+
+    /**
+     * 一张图在 GD 里大约占多少内存：每像素按 5 字节算，且每行（每像素 4 字节）按 4KB 取整；
+     * PNG 解码时还要同时放一份原始像素，每像素再加 4 字节。
+     */
+    private static function decodeBytes(int $w, int $h, int $type): int
+    {
+        $bytes = max($w * 5, (int)ceil($w / 1024) * 4096);
+        return $h * ($type === IMAGETYPE_PNG ? $bytes + $w * 4 : $bytes);
     }
 
     /**

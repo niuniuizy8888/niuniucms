@@ -78,7 +78,8 @@ server {
     # 【2026-10-08】原清单里的 .agent 目录已废弃删除，内容归口到 .skills/，故条目改用 .skills。
     # 【2026-09-02】补 .domian（应用商店接口目录，实际目录名带点；未配 mall_api_token
     # 时虽 fail-closed，仍不建议暴露）。
-    location ~* ^/(config|core|data|tools|docker|lang|model|route|runtime|deploy|dev|install|tests|task|preview|\.skills|\.domian|\.git|\.svn)(/|$) {
+    # 【2026-12-26】补 vendor：Composer 依赖里的 PHP 文件此前可以直接访问并执行。
+    location ~* ^/(config|core|data|tools|docker|lang|model|route|runtime|vendor|deploy|dev|install|tests|task|preview|\.skills|\.domian|\.git|\.svn)(/|$) {
         deny all;
     }
     # 【2026-10-10 文档整合轮实测】**本段不是可选项，是目录级必需项**：
@@ -96,15 +97,15 @@ server {
     location ~* ^/template/.*\.(s?html?|xhtml|xht|xml)$ {
         deny all;
     }
-    # 禁止可写目录（template/plugins/runtime）直接执行任何 PHP 文件（含 pathinfo）
-    location ~* ^/(template|plugins|runtime)/.*\.php(/|$) {
+    # 禁止可写目录（template/plugins/addons/runtime）直接执行任何 PHP 文件（含 pathinfo）；addons/ 是 plugins/ 的旧目录名，升级后可能还留在站点上
+    location ~* ^/(template|plugins|addons|runtime)/.*\.php(/|$) {
         deny all;
     }
     # 【2026-09-03 插件系统改造】plugins/（W0 由 addons/ 改名）下 PHP 禁止直访：hook/*.php / setting.php /
     # install.php / bootstrap.php 等仅允许经编译管线（_include）或后台入口执行；作者漏写 `<?php exit;` 头的
     # hook 文件此前可被 URL 直接触发。插件静态资源（icon.png 等）不受影响。
     # 必须位于 PHP-FPM location 之前（正则 location 先到先得）。
-    location ~* ^/(template|plugins)/.+\.(php\d*|phtml|phar|pht|phps)$ {
+    location ~* ^/(template|plugins|addons)/.+\.(php\d*|phtml|phar|pht|phps)$ {
         deny all;
     }
     # 【复核批次 R29 实测缺口】插件「服务端模板源」保护：plugins/<插件>/ 下的 template、hook、overwrite、
@@ -119,7 +120,7 @@ server {
     location ^~ /upload/ {
         autoindex off;
         location ~ /\. { deny all; }
-        location ~* \.(php\d*|phtml|phar|pht|phps|html?|xhtml|xht|shtml|xml|json|zip|tar|gz|tgz|rar|7z|bak|sql|log|env|sh|py|pl|cgi)$ { deny all; }
+        location ~* \.(php\d*|phtml|phar|pht|phps|html?|xhtml|xht|shtml|xml|json|zip|tar|gz|tgz|bz2|xz|zst|rar|7z|bak|sql|(?:sqlite3?|db3?)(?:-(?:wal|shm|journal))?|log|env|sh|py|pl|cgi)$ { deny all; }
         location ~* \.svgz?$ {
             add_header X-Content-Type-Options nosniff always;
             add_header X-Frame-Options SAMEORIGIN always;
@@ -140,11 +141,12 @@ server {
         deny all;
     }
     # 备份/缓存/日志/源码/产物/容器配置禁止下载（【2026-08-29】补 go|env|sh|py|key|pem|crt；
-    # 【2026-10-07】补 dic——core/dict/base_dic_full.dic 实测 8.4MB 可被直接下载）
+    # 【2026-10-07】补 dic——core/dict/base_dic_full.dic 实测 8.4MB 可被直接下载；
+    # 【2026-12-26】补 SQLite 数据库及其 -wal / -shm / -journal、tgz / rar / 7z 等压缩包、编辑器备份（\x7e 是 index.php~ 末尾的 ~）：放在站点根目录时可被直接下载）
     location = /Dockerfile {
         deny all;
     }
-    location ~* \.(bak|old|tmp|swp|sql|log|lock|md|rdb|tar|gz|zip|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf)$ {
+    location ~* \.(bak|old|orig|save|tmp|swp|swo|sql|(?:sqlite3?|db3?)(?:-(?:wal|shm|journal))?|log|lock|md|rdb|tar|tgz|gz|bz2|xz|zst|zip|rar|7z|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf|\w+\x7e)$ {
         deny all;
     }
     # 【2026-10-07】graphify 建图产物整体封禁：graph.json/graph.html 含全量文件路径、
@@ -179,7 +181,8 @@ server {
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
         include        fastcgi_params;
-        fastcgi_param  PHP_VALUE "upload_max_filesize=20M post_max_size=24M max_execution_time=120";
+        # 各项之间用 \n 换行；用空格隔开时 PHP 解析失败，整行都不生效
+        fastcgi_param  PHP_VALUE "upload_max_filesize=20M\npost_max_size=24M\nmax_execution_time=120";
         fastcgi_read_timeout 300;
     }
     # 配置文件精确封禁（config/ 已被目录规则覆盖，双保险）
@@ -197,7 +200,8 @@ server {
         fastcgi_index  index.php;
         fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
         include        fastcgi_params;
-        fastcgi_param  PHP_VALUE "upload_max_filesize=20M post_max_size=24M max_execution_time=120";
+        # 各项之间用 \n 换行；用空格隔开时 PHP 解析失败，整行都不生效
+        fastcgi_param  PHP_VALUE "upload_max_filesize=20M\npost_max_size=24M\nmax_execution_time=120";
         fastcgi_read_timeout 300;
     }
 
@@ -260,6 +264,13 @@ server {
 #      location 内 fastcgi_cache_methods GET; 拦不住 HEAD 存储——HEAD 以 MISS 存 0 字节条目、
 #      后续同 URI GET 命中空白页 30s（投毒实测复现）。有效修复=isget map 去掉 HEAD 0，
 #      令 HEAD 走 skipcache=1→418→@nncms_php 非缓存回源；fastcgi_cache_methods GET; 保留为纵深。
+#   ④ 后台「模板模式」tpl_mode 大于 0（手机、平板用单独的模板）时，同一地址按设备输出不同页面：
+#      缓存键里必须有设备段 $nncms_is_mobile，去掉它就会把电脑版发给手机，或者反过来。
+#      分法与 PHP 的 get_device() 一致，改了那边要同步改这里。
+#   ⑤ 只缓存写法规范的地址：/list-1.html?a=1、?a=2，以及 //list-1.html、/%6cist-1.html 打开的都是同一个页面，
+#      每变一种写法就多写一份缓存文件，能把缓存目录写满。白名单只放行 url() 会生成的几种地址，
+#      其余交给 PHP（PHP 的整页缓存按校验过的参数拼键）。
+#      ⚠ 键不能改用 $uri：伪静态已经改写成 /index.php，所有页面的 $uri 都一样，会共用一份缓存。
 # 已验证行为不变式：已登录（带 cookie）恒 bypass；POST/HEAD/非 GET 恒 bypass；后台/api 不受影响。
 # ============================================================================
 
@@ -273,7 +284,22 @@ server {
 #     "~*^/(?:index\.php)?\?(?:[^&]*&)*(?:0=)?(?:user|member|danmu|search|forum)(?:[-&=/_.]|$)" 1;
 #     "~*^/(?:user|member|danmu|search|forum)(?:[-/.]|$)" 1;
 # }
-# map "$nncms_hascookie$nncms_isget$nncms_nocache_uri" $nncms_skipcache { default 1; "000" 0; }
+# 【④ 设备段】0=电脑，1=手机和微信，2=平板；按顺序取第一条匹配
+# map $http_user_agent $nncms_is_mobile {
+#     default 0;
+#     "~MicroMessenger" 1;
+#     "~[Pp]ad" 2;
+#     "~*phone|mobile" 1;
+#     "~ipod" 1;
+# }
+# 【⑤ 规范地址】首页、/?list-1.html、/list-1.html、/list/1.html、/list/1；中文只认 PHP urlencode() 输出的大写 %XX。
+#   判断的是访客发来的原始地址，与站点的伪静态规则怎么写无关
+# map $request_uri $nncms_odd_uri {
+#     default 1;
+#     "~^/(?:index\.php)?(?:\?[A-Za-z](?:[\w~-]|%[89A-F][0-9A-F])*\.html)?$" 0;
+#     "~^/(?:[\w~-]|%[89A-F][0-9A-F])+(?:/(?:[\w~-]|%[89A-F][0-9A-F])+)*(?:\.html)?$" 0;
+# }
+# map "$nncms_hascookie$nncms_isget$nncms_nocache_uri$nncms_odd_uri" $nncms_skipcache { default 1; "0000" 0; }
 
 # server 内（替代原 index.php location）：
 # location ~ ^/index\.php(/|$) {
@@ -284,19 +310,29 @@ server {
 #     include fastcgi.conf;
 #     include pathinfo.conf;
 #     fastcgi_param NNCMS_L0 "1";
+#     # get_device() 还会看这两个请求头，而缓存键只含 User-Agent 的分类：缓存的页面不能受它们影响
+#     fastcgi_param HTTP_X_WAP_PROFILE "" if_not_empty;
+#     fastcgi_param HTTP_VIA "";
 #     fastcgi_cache nncmsfront;
 #     fastcgi_cache_methods GET;   # ③ 纵深（主修复=isget map 分流 HEAD，见上）
 #     fastcgi_cache_valid 200 30s;
 #     fastcgi_cache_valid any 1s;
-#     fastcgi_cache_key "$scheme$host$request_uri";
+#     fastcgi_cache_key "$scheme$host$request_uri|$nncms_is_mobile";
 #     fastcgi_cache_lock on;
 #     fastcgi_cache_lock_timeout 5s;
 #     fastcgi_cache_use_stale updating error timeout;
 #     # 【成对修复①】三要素全忽略，缺 Set-Cookie 即恒拒存（2026-09-02 实测根因）
 #     fastcgi_ignore_headers Cache-Control Expires Set-Cookie;
 #     fastcgi_hide_header Set-Cookie;
-#     add_header X-FastCGI-Cache $upstream_cache_status always;
-#     add_header X-L0 "cachedloc" always;
+#     # location 内出现 add_header 后，server 级安全头不再继承，需在此重复声明；PHP 自己发的那份隐藏掉，避免每个头出现两次
+#     fastcgi_hide_header X-Content-Type-Options;
+#     fastcgi_hide_header X-Frame-Options;
+#     fastcgi_hide_header Referrer-Policy;
+#     add_header X-Content-Type-Options nosniff always;
+#     add_header X-Frame-Options SAMEORIGIN always;
+#     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+#     # 只在上线验证时临时启用，平时不必让访客看到缓存状态：
+#     #add_header X-FastCGI-Cache $upstream_cache_status always;
 # }
 # error_page 418 = @nncms_php;
 # location @nncms_php {
@@ -305,10 +341,13 @@ server {
 #     include fastcgi.conf;
 #     include pathinfo.conf;
 #     fastcgi_intercept_errors off;   # 部署项 k（2026-09-05）：全局 intercept on 会把 PHP 品牌 404 页换成 openresty 原生页
-#     add_header X-L0 "nocacheloc" always;
+#     # 这里没有 add_header，三个安全头继承 server 级的；PHP 自己发的那份隐藏掉
+#     fastcgi_hide_header X-Content-Type-Options;
+#     fastcgi_hide_header X-Frame-Options;
+#     fastcgi_hide_header Referrer-Policy;
 # }
-# 上线验证：同一匿名 URL 连打两次，第二次 X-FastCGI-Cache: HIT；
-#          /index.php?0=user&1=login 恒 MISS（令牌面排除生效）；带登录 cookie 恢复 bypass。
+# 上线验证：先临时启用上面的 X-FastCGI-Cache 头。同一匿名 URL 连打两次，第二次为 HIT；换成手机 User-Agent 再请求是 MISS（设备分开缓存）；
+#          /index.php?0=user&1=login、/?a=1 和带登录 cookie 的请求都没有这个头（没进缓存 location）。验证完再注释掉。
 
 # ============================================================
 # 【rw_sticky Set-Cookie 透传验证】（第十七批补强配套，开 rw_split 前执行）
@@ -340,8 +379,8 @@ server {
 #               使本片段可直接复制到其他 vhost（location 指令只能放 server/location 上下文，
 #               勿整份 include 本文件）。php 直访与 pathinfo 封禁属红线 §7 三层防线之一，必须生效。
 # （以下两条规则已内置到上方主 server {} 块中；复制给其它 vhost 时取消注释并放进 server {} 内）
-# location ~* ^/(template|plugins|runtime)/.*\.php(/|$) { deny all; }
-# location ~* ^/(template|plugins)/.+\.(php\d*|phtml|phar|pht|phps)$ { deny all; }
+# location ~* ^/(template|plugins|addons|runtime)/.*\.php(/|$) { deny all; }
+# location ~* ^/(template|plugins|addons)/.+\.(php\d*|phtml|phar|pht|phps)$ { deny all; }
 # location ~* \.php/.+ { deny all; }   # 任何 pathinfo 形态一律拒（本站零 PATH_INFO 用法）
 # location ~* \.svgz?$ {
 #     add_header X-Content-Type-Options nosniff always;

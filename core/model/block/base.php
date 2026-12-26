@@ -30,8 +30,10 @@ function block_cache(string $key, int $ttl, callable $fn, $empty = null)
     static $cache = array();
     if (array_key_exists($key, $cache)) return $cache[$key];
     global $g_multi_cache;
-    $r = cache_get($key);
-    if (NULL === $r) {
+    // 键里带访问域名：域名不可信（未配置站点域名又收到任意 Host）时只计算，不读写共享缓存，否则随机 Host 能写满缓存
+    $shared = !function_exists('page_cache_host_cacheable') || page_cache_host_cacheable();
+    $r = $shared ? cache_get($key) : $fn();
+    if ($shared && NULL === $r) {
         if ($g_multi_cache instanceof \MultiLayerCache && method_exists($g_multi_cache, 'getWithSource')) {
             // 防击穿：带锁回源（分布式锁 + 双查 + 退避 + 空值窗口；接线修复）
             $r = $g_multi_cache->getWithSource($key, $fn, $ttl);

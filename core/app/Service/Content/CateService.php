@@ -216,7 +216,7 @@ class CateService
                             // 单页（审查修复轮 A4 已实现 route/page.php + page.html）：恒拼 page-<seo_des>。
                             // 此前按 videos 非空才拼、为空回退列表页——单页链接与其内容数无关，回退只会
                             // 造成语义混乱；且旧实现下该链接实际落到首页（无单页路由）。
-                            $cate['url'] = url('page-' . trim($cate['seo_des']), array(), FALSE);
+                            $cate['url'] = url('page-' . xn_urlencode(trim((string)$cate['seo_des'])), array(), FALSE);
                             break;
                         case 3:
                             $cate['url'] = url($route_list . '-' . $cate['cid'], array(), FALSE);
@@ -332,7 +332,10 @@ class CateService
         $key = 'channel_video_' . intval($cid) . '_' . intval($pagesize) . '_v' . $vis . '_r' . $rw . $site . '_cv' . page_cache_version();
         $mkey = 'chv:' . $key;
         if (array_key_exists($mkey, self::$memo)) return self::$memo[$mkey];
-        if (function_exists('cache_remember')) {
+        if (function_exists('page_cache_host_cacheable') && !page_cache_host_cacheable()) {
+            // 域名不可信时不读写共享缓存（同 block_cache()），只在本次请求内记住结果
+            $arr = self::channelVideo($cid, $pagesize);
+        } elseif (function_exists('cache_remember')) {
             $arr = cache_remember($key, 1200, static function () use ($cid, $pagesize): ?array {
                 return self::channelVideo($cid, $pagesize);
             }, array('skip_empty' => true));
@@ -355,7 +358,10 @@ class CateService
         $key = 'channel_art_' . intval($cid) . '_' . intval($pagesize) . '_v' . $vis . '_r' . $rw . $site . '_cv' . page_cache_version();
         $mkey = 'cha:' . $key;
         if (array_key_exists($mkey, self::$memo)) return self::$memo[$mkey];
-        if (function_exists('cache_remember')) {
+        if (function_exists('page_cache_host_cacheable') && !page_cache_host_cacheable()) {
+            // 域名不可信时不读写共享缓存（同 block_cache()），只在本次请求内记住结果
+            $arr = self::channelArt($cid, $pagesize);
+        } elseif (function_exists('cache_remember')) {
             $arr = cache_remember($key, 1200, static function () use ($cid, $pagesize): ?array {
                 return self::channelArt($cid, $pagesize);
             }, array('skip_empty' => true));
@@ -700,8 +706,7 @@ class CateService
      * 分类数 N ⇒ N 次 DB 往返）。本方法把 N 条查询合并为 1 条 UNION ALL：
      *   每个子查询带各自 ORDER BY + LIMIT（语义与原 find 完全一致），cid 全部走 ? 绑定。
      *   LIMIT 数值与表名/主键列名为调用方字面量（intval / 白名单构造），无注入面。
-     * 任何方言/驱动异常（SQLite/PG 对 UNION 子查询细节差异、表缺失等）→ 记日志并
-     * 自动降级回逐分类查询（行为等价原实现）。
+     * 执行失败（表缺失等）→ 记日志并自动降级回逐分类查询（行为等价原实现）。
      *
      * @param string $table 索引表名（'vod_vid'/'art_aid'，调用方常量）
      * @param string $pk    主键列（'vid'/'aid'，调用方常量）
@@ -717,12 +722,12 @@ class CateService
         if (!$db || !method_exists($db, 'prepare_execute')) return array();
         $num = max(1, $num);
         $order = 1 == $dir ? 'ASC' : 'DESC';
-        $parts = array();
-        $params = array();
-        foreach ($cids as $cid) {
-            $parts[] = "(SELECT `$pk`, `cid` FROM `" . $db->tablepre . $table . "` WHERE `cid` = ? ORDER BY `$pk` $order LIMIT $num)";
-            $params[] = intval($cid);
-        }
+        list($qPk, $qCid, $qTable) = array($db->qi($pk), $db->qi('cid'), $db->qi($db->tablepre . $table));
+        $part = "SELECT $qPk, $qCid FROM $qTable WHERE $qCid = ? ORDER BY $qPk $order LIMIT $num";
+        // SQLite 不接受带括号的 UNION 分段，段内也不能直接写 ORDER BY / LIMIT，要包成子查询
+        $part = 'sqlite' === $db->type ? "SELECT $qPk, $qCid FROM ($part)" : "($part)";
+        $parts = array_fill(0, count($cids), $part);
+        $params = array_values(array_map('intval', $cids));
         $rows = array();
         try {
             $st = $db->prepare_execute(implode(' UNION ALL ', $parts), $params);

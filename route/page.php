@@ -5,19 +5,31 @@
 // 替代此前「page- 落首页」的 index 兼容分支。整页缓存 1800s（仅 DEBUG=0）。
 // hook route_page_start.php
 $slug = trim((string)param(1, ''));
-// slug 匹配口径（复核修正）：URL 侧可能带 urlencode/xn_urlencode 编码，库值可能经 htmlspecialchars
-// 入库 ⇒ 双向解码后比较，避免 seo_des 含非 ASCII / `&` / 引号 时链接 404。
-$slugDecoded = xn_urldecode(rawurldecode($slug));
+// 旧链接里的标识没有编码，「-」会被路由当成分隔符拆成几段（?page-about-us.html、/page/about/us.html），这里按顺序接回去
+for ($_i = 2; '' !== $slug && $_i < 64; $_i++) {
+    $_seg = trim((string)param($_i, ''));
+    if ('' === $_seg) break;
+    $slug .= '-' . $_seg;
+}
 $pageCate = null;
 if ('' !== $slug) {
+    $_plain = static fn(string $s): string => html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $_slugRaw = $_plain(rawurldecode($slug));
+    $_slugDecoded = $_plain(xn_urldecode(rawurldecode($slug)));
     foreach ((array)$catelist as $_c) {
         if (2 !== intval($_c['category'] ?? 0)) continue;
-        $stored = (string)($_c['seo_des'] ?? '');
+        $stored = trim((string)($_c['seo_des'] ?? ''));
         if ('' === $stored) continue;
-        $storedDecoded = html_entity_decode(xn_urldecode(rawurldecode($stored)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        if ($stored === $slug || $storedDecoded === $slugDecoded) {
+        // 站内现在生成的链接（CateService::format）最准，命中就用它。标识两边直接比编码结果，不解码再比：
+        // xn_urlencode() 会把空格编成「+」的编码，解不回空格
+        if (xn_urlencode($stored) === $slug) {
             $pageCate = $_c;
             break;
+        }
+        // 旧链接：标识原样写在地址里，或经过 urlencode / xn_urlencode，或库里存的就是编码后的形态
+        if (null === $pageCate && ($stored === $slug || $_plain($stored) === $_slugRaw || $_plain($stored) === $_slugDecoded
+            || $_plain(xn_urldecode(rawurldecode($stored))) === $_slugDecoded)) {
+            $pageCate = $_c;
         }
     }
 }
@@ -41,7 +53,8 @@ if (!\App\Service\Content\CateService::accessUser(intval($pageCate['cid']), intv
 // 整页缓存键（复核修正）：与 art/vod/play 同口径带 uid/gid/json/rewrite——
 // 少了 uid/gid 会把「管理员视角」的整页（public/head.html 的 intoadmin 块含后台入口名与登出令牌）
 // 写进全站共享缓存并回放给游客；少了 json 会让 HTML 与 JSON 分支互相串键。
-$cacheKey = "page_single_" . md5($slugDecoded . '_u' . intval($uid) . '_g' . intval($gid) . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
+// 用栏目 ID 而不是地址里的标识：同一页有新旧几种写法，都只占一份缓存
+$cacheKey = "page_single_" . md5(intval($pageCate['cid']) . '_u' . intval($uid) . '_g' . intval($gid) . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
 $cacheKey .= '_access' . \App\Service\Content\ContentVisibilityService::fingerprint();
 if (page_cache_start($cacheKey)) return;
 

@@ -67,7 +67,7 @@ function admin_token_check(): void
     header('CDN-Cache-Control: no-store');
     header('Pragma: no-cache');
     $bindIp = admin_bind_ip_key();
-    $useragent_md5 = md5($useragent);
+    $useragent_md5 = md5((string)$useragent);
     $key = md5((XN_ADMIN_BIND_IP ? $bindIp : '') . $useragent_md5 . xn_key());
     // 仅从 Cookie 读取（GET/POST 参数可伪造覆盖导致已登录管理员被强制登出）
     $admin_token = $_COOKIE[$conf['cookie_pre'] . 'admin_token'] ?? '';
@@ -127,7 +127,7 @@ function admin_token_set(int $uid = 0, ?int $bindModeOverride = null): void
     if (empty($user) || empty($user['password'])) return;
     $mode = $bindModeOverride !== null ? $bindModeOverride : intval(XN_ADMIN_BIND_IP);
     $bindIp = admin_bind_ip_key($mode);
-    $useragent_md5 = md5($useragent);
+    $useragent_md5 = md5((string)$useragent);
     $key = md5(($mode ? $bindIp : '') . $useragent_md5 . xn_key());
     $s = "$bindIp\t$time\t$uid\t" . md5($user['password']);
     $admin_token = xn_encrypt($s, $key);

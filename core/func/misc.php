@@ -56,19 +56,20 @@ function bull_longip()
  * 全局未捕获异常处理器（原注释：捕获全局异常，即业务代码里 throw new Exception('...') 的那一类）。
  * 由 core/core.php 用 set_exception_handler() 注册，且**注册本身带 DEBUG 前置**（`DEBUG and ...`），
  * 线上 DEBUG=0 时本函数根本不会被挂上，异常走 PHP 默认处理；函数体内仍保留
- * 「DEBUG 才给详情、否则只给 lang('server_error')」的分支，属双保险（红线 §二.10：
+ * 「DEBUG == 1 才给详情、否则只给 lang('server_error')」的分支（DEBUG == 2 是线上调试，同样不回显；红线 §二.10：
  * 栈与服务器路径不得外泄，线上口径不要改）。
  * 输出形态按通道分三种：JSON 模式（_SERVER('json')）与 CLI（IN_CMD）输出纯文本；
  * 浏览器输出 fieldset 提示块，内容先 htmlspecialchars(ENT_QUOTES, UTF-8)。
- * 落盘口径：只有 DEBUG == 2 才 xn_log 到 debug_error 通道（DEBUG == 1 会显示但不写日志）。
+ * 落盘口径：只有 DEBUG == 2 才 xn_log 到 debug_error 通道（DEBUG == 1 会显示但不写日志）；
+ * 写进日志的栈不带实参，见 core/core.php 的 zend.exception_ignore_args。
  * @param Throwable $exception 未捕获的异常/错误对象（set_exception_handler 的既定入参；
- *                             DEBUG 分支被直接当字符串拼接/输出，走 Throwable::__toString）
+ *                             DEBUG == 1 时被直接当字符串拼接/输出，走 Throwable::__toString）
  * @return void 无返回值（处理器不负责恢复执行）
  */
 function exception_handler($exception)
 {
     $json = _SERVER('json');
-    $message = DEBUG ? $exception : lang('server_error');
+    $message = (1 == DEBUG) ? $exception : lang('server_error');
     $html = "<fieldset class=\"fieldset small notice\"><div>" . htmlspecialchars((string)$message, ENT_QUOTES, 'UTF-8') . "</div></fieldset>";
     echo ($json || IN_CMD) ? $message : $html;
     2 == DEBUG and xn_log($exception, 'debug_error');
@@ -79,9 +80,9 @@ function exception_handler($exception)
  *
  * 原注释记着这条设计动机：**「中断流程很危险！可能会导致数据问题，线上模式不允许中断流程！」**
  * ——所以 DEBUG 模式下本函数把详情全部写日志后**返回 TRUE**（吞掉该错误、脚本继续跑），
- * 只在 DEBUG=0 时 `return FALSE` 交回 PHP 内部处理（此时本函数并未被注册，属防御性写法）。
+ * 只在 DEBUG=0（此时本函数并未被注册，属防御性写法）或错误被 @ 压制时 `return FALSE` 交回 PHP 内部处理。
  * 落盘两条通道：subject（错误号/文本/文件/行号）进 php_error；subject + debug_backtrace 逐帧
- * （文件、行号、函数名与参数摘要，数组只记元素个数、对象只记 object，避免把敏感实参整份写进日志）
+ * （只有文件、行号、函数名；不取实参，栈帧里的口令、数据库账号和加密密钥都是明文标量）
  * 进 debug_error；CLI 下同时 fwrite 到 STDERR。响应侧不外泄任何路径信息。
  * ⚠ 不要把它改成「记完日志就 exit/抛异常」：接管全部级别时连 notice/warning 都会中断整页渲染。
  * @param int $errno 错误号（PHP 的 E_* 常量值，取证：set_error_handler 回调约定）
@@ -94,18 +95,18 @@ function error_handle($errno, $errstr, $errfile, $errline)
 {
     // PHP 内部默认处理
     if (0 == DEBUG) return FALSE;
+    // 被 @ 压制的错误不记录（PHP 8 的 @ 只保留致命级别）
+    if (!(error_reporting() & $errno)) return FALSE;
    $time = time();
    $message = array();
     $subject = "Error[$errno]: $errstr, File: $errfile, Line: $errline";
    xn_log($subject, 'php_error'); // 所有PHP错误报告都记录日志
-    $arr = debug_backtrace();
+    $arr = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
     array_shift($arr);
     foreach ($arr as $v) {
-        $args = '';
-        if (!empty($v['args']) && is_array($v['args'])) foreach ($v['args'] as $v2) $args .= ($args ? ' , ' : '') . (is_array($v2) ? 'array(' . count($v2) . ')' : (is_object($v2) ? 'object' : $v2));
         !isset($v['file']) and $v['file'] = '';
         !isset($v['line']) and $v['line'] = '';
-        $message[] = "File: $v[file], Line: $v[line], $v[function]($args) ";
+        $message[] = "File: $v[file], Line: $v[line], $v[function]() ";
     }
     $txt = $subject . "\r\n" . implode("\r\n", $message);
     // DEBUG 模式错误写入日志，不泄露服务器路径到响应
@@ -300,6 +301,16 @@ function xn_json_encode($data, $pretty = FALSE, $level = 0)
         default:
             return ''; // Not supported
     }
+}
+/**
+ * 当前进程还能申请的内存（字节）；memory_limit 为 -1 或读不出来时视为没有上限，返回 PHP_INT_MAX。
+ * 解码大文件、展开图片之前先比一下：内存不够就提示用户，不等请求因内存耗尽直接中断。
+ */
+function memory_headroom(): int
+{
+    if (!preg_match('/^\s*(\d+)\s*([kmg]?)/i', (string)ini_get('memory_limit'), $m)) return PHP_INT_MAX;
+    $limit = (int)$m[1] * array('' => 1, 'k' => 1024, 'm' => 1048576, 'g' => 1073741824)[strtolower($m[2])];
+    return max(0, $limit - memory_get_usage(true));
 }
 /**
  * 宽容 JSON 解码：先剥 UTF-8 BOM（\xEF\xBB\xBF）与 UTF-16 BOM 残字节（\xFE/\xFF），
@@ -929,6 +940,7 @@ function https_request($url, $post = '', $cookie = '', $timeout = 30, $ms = 0, $
     if (empty($url) || !extension_loaded('curl')) return FALSE;
     is_array($post) and $post = http_build_query($post);
     is_array($cookie) and $cookie = http_build_query($cookie);
+    $cookie = preg_replace('/[\r\n\0]/', '', (string)$cookie); // 换行会在请求里多写出一个头
     $context = outbound_request_context($url, $context);
     $curl = _curl_setup($url, $context);
     if (FALSE === $curl) return FALSE;
@@ -984,7 +996,7 @@ $g_dir_file = FALSE;
 function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, $items, $conf, $extra = array()) {
     // 修复：模板头部 {if:(group_access($gid, 'intoadmin'))}（后台入口）在本函数作用域内读不到 $gid/$admin_entry——
     // 分类/列表页管理员看不到「后台管理」入口，且每次渲染刷 Undefined variable $gid 警告
-    global $json, $seo, $api_json, $cate_nav, $path_tpl, $nncms, $search_url, $user_logout, $user_logout_token, $pku_url, $nav_active, $nav_route, $nav_home, $nav_pku, $uid, $gid, $user, $admin_entry, $lang, $sitemap_url;
+    global $json, $seo, $api_json, $cate_nav, $path_tpl, $nncms, $search_url, $user_login, $user_index, $user_create, $user_logout, $user_logout_token, $pku_url, $nav_active, $nav_route, $nav_home, $nav_pku, $uid, $gid, $user, $admin_entry, $lang, $sitemap_url;
     $_SESSION['cid'] = $cid;
     $_SESSION['num'] = $num;
     $_SESSION['page'] = $page;
@@ -1001,6 +1013,11 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     $extra_json = array_value($extra, 'extra_json', array());
     
     $listCanonRel = str_replace('{page}', (string)intval($page), (string)$page_url);
+    // 第 1 页的规范地址就是栏目自己的链接（导航、站点地图用的都是它），不是 /lists/1/1.html；
+    // {page} 后面还有一段的是点击排行页，内容不同，照旧用它自己的地址
+    if (intval($page) <= 1 && !empty($cate['url']) && !preg_match('#\{page\}[-/]#', (string)$page_url)) {
+        $listCanonRel = (string)$cate['url'];
+    }
     \App\Service\Front\SeoService::apply($conf['seo'][$seo_key], [
         'name' => $cate['name'],
         'page' => $page,
@@ -1026,6 +1043,7 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
     $req_lang = array_value($extra, 'req_lang', '');
     $req_year = array_value($extra, 'req_year', '');
     $cup = array_value($extra, 'cup', $cate['cup'] ?? 0);
+    $type_parent = array_value($extra, 'type_parent', intval($cup) > 0 ? intval($cup) : intval($cid));
     $pageurl = str_replace('{page}', $page, $page_url);
 
     if ($json) {
@@ -1060,6 +1078,7 @@ function route_list_page($type, $cid, $cate, $num, $page, $pagesize, $page_url, 
  *   ① 数字键 0..63（param(N) 路由段，xn_request_merge 已丢弃更大的下标）；
  *   ② 命名白名单：page/p/cid（intval）、keyword。json 由调用方以 _j 档位入键。
  * ⚠ 未来任何影响渲染结果的具名 query 参数必须同步白名单，否则不同参数页面会共享同一缓存。
+ * route/ 下的页面都改用各自校验过的参数拼键（取值有界），不再调用本函数；这里保留给插件和自测。
  */
 function page_cache_uri_key($uri, $params = NULL)
 {

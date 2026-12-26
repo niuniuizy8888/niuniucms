@@ -175,7 +175,7 @@ class UserAuthService
         $user = \App\Service\Account\UserService::read($uid);
         if (empty($user) || empty($user['password'])) return '';
         $pwd = md5($user['password']);
-        $ua_md5 = md5($useragent);
+        $ua_md5 = md5((string)$useragent);
         $tokenkey = md5(xn_key());
         $cache[$key] = (string)xn_encrypt("$ip\t$time\t$uid\t$pwd\t$ua_md5\t$gen", $tokenkey);
         return $cache[$key];

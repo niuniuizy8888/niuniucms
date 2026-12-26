@@ -552,19 +552,19 @@ class SessionService
     }
 
     /**
-     * 从 DESCRIBE 的 Type 原文取字符列宽度：'varchar(255)' => 255；非字符列/未知 => 0
+     * 从 db_column_type() 的类型原文取字符列宽度：'varchar(255)'、pgsql 的 'character varying(255)' => 255；非字符列/未知 => 0
      * @return int
      */
     public static function parseColumnLen($type): int
     {
         if (!is_string($type)) return 0;
-        if (!preg_match('#^(?:char|varchar)[(]([0-9]+)[)]$#i', trim($type), $m)) return 0;
+        if (!preg_match('#^(?:char|varchar|character|character varying)[(]([0-9]+)[)]$#i', trim($type), $m)) return 0;
         $n = (int)$m[1];
         return $n > 0 ? $n : 0;
     }
 
     /**
-     * 生效列宽：进程内记忆 -> 文件缓存 -> DESCRIBE 探测（$force=TRUE 时跳过前两级重探）。
+     * 生效列宽：进程内记忆 -> 文件缓存 -> 查表结构（$force=TRUE 时跳过前两级重探）。
      * 探测不可用时退回 $softLimits（等于不做强截断，与已迁移 schema 的行为一致）。
      * @return array
      */
@@ -690,7 +690,7 @@ class SessionService
         }
         $repo->replace($full);
         $ok = self::confirmed($repo, $sid, $full);
-        if (!$ok && function_exists('xn_log')) xn_log('session_data_write_failed sid=' . $sid . ' len=' . strlen($data), 'session_write_error');
+        if (!$ok && function_exists('xn_log')) xn_log('session_data_write_failed sid_hash=' . substr(hash('sha256', (string)$sid), 0, 12) . ' len=' . strlen($data), 'session_write_error');
         return $ok;
     }
 
@@ -744,7 +744,7 @@ class SessionService
     {
         if (!function_exists('xn_log')) return;
         $fix = "ALTER TABLE " . self::tableName() . " MODIFY url varchar(255) NOT NULL DEFAULT '', MODIFY useragent varchar(255) NOT NULL DEFAULT '';"; // 可直接执行
-        xn_log('session_row_write_failed sid=' . $sid
+        xn_log('session_row_write_failed sid_hash=' . substr(hash('sha256', (string)$sid), 0, 12) // 只记摘要：拿到会话 ID 就能接管登录态
             . ' limits=' . json_encode($limits)
             . ' probed=' . json_encode(self::$probedLimits)
             . ' retry=' . ($recovered ? 'ok' : 'fail')

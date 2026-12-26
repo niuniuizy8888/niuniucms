@@ -49,6 +49,33 @@ class ElasticService
     }
 
     /**
+     * 连接参数的唯一读取口：旧配置可能没有 api_key / user / pass（直接取下标会告警），
+     * 主机末尾多写的「/」也在这里去掉，否则拼出的 //索引名 会被 ES 当成非法路径。
+     * @return array{host:string,index:string,user:string,pass:string,api_key:string}
+     */
+    private static function esConf(): array
+    {
+        $es = _SERVER('conf')['es'] ?? null;
+        $es = is_array($es) ? $es : array();
+        return array(
+            'host' => rtrim(trim((string)($es['host'] ?? '')), '/'),
+            'index' => trim((string)($es['index'] ?? '')),
+            'user' => (string)($es['user'] ?? ''),
+            'pass' => (string)($es['pass'] ?? ''),
+            'api_key' => (string)($es['api_key'] ?? ''),
+        );
+    }
+
+    /**
+     * 片名和关键词在库里、在路由出口都是 HTML 转义过的；进索引、发查询前还原成原文，
+     * 否则 &amp; 和 &#039; 会被分词成 amp、039，搜「amp」就能命中一批无关影片。
+     */
+    private static function plainText(string $text): string
+    {
+        return html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+    }
+
+    /**
      * 统一出站闸（上线前审计修复 VULN-H03）
      *
      * 修复前状态：本服务三处出站（request/ping/bulkInsert）各自 curl_init，唯一守卫是
@@ -122,7 +149,7 @@ class ElasticService
 
     /**
      * 采集提交后把新入库的影片写进索引；未开启 ES 时不做任何事，失败只影响搜索补全，不影响采集。
-     * @param array $names vid => 片名（库内已转义形态，与「批量写入」同口径）
+     * @param array $names vid => 片名（库内已转义形态，写入前由 bulkInsert() 统一还原）
      */
     public static function indexVideos(array $names): void
     {
@@ -155,10 +182,7 @@ class ElasticService
         // ⚠ 熔断闸补全（复核修正）：request() 是 count/stats/clearIndex/createIndex 的公共出口，旧实现
         //   从不查 breakerAllow ⇒ 熔断窗口内后台 ES 面板与清索引仍每次真实出网（白等 3s×N）。
         if (!self::breakerAllow()) return null;
-        $conf = _SERVER('conf');
-        $apiKey = $conf['es']['api_key'];
-        $esUser = $conf['es']['user'];
-        $esPass = $conf['es']['pass'];
+        list('user' => $esUser, 'pass' => $esPass, 'api_key' => $apiKey) = self::esConf();
 
         // SSRF 加固 + 修复（VULN-H03）：出站统一过 esCurlInit
         // （scheme + DNS + 内网段 + IP 固定 + TLS 校验），非法目标直接失败走熔断
@@ -170,7 +194,7 @@ class ElasticService
         $headers = array('Content-Type: application/json');
 
         if (!empty($apiKey)) {
-            $headers[] = 'Authorization: ApiKey ' . preg_replace('/[\r\n\x00]/', '', (string)$apiKey);
+            $headers[] = 'Authorization: ApiKey ' . preg_replace('/[\r\n\x00]/', '', $apiKey);
         }
 
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
@@ -232,26 +256,21 @@ class ElasticService
      */
     public static function ping(): bool
     {
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
+        $es = self::esConf();
 
         if (!self::breakerAllow()) return false;
 
         // 修复（VULN-H03）：ping 同样过统一出站闸（原仅 scheme 正则）
-        $ch = self::esCurlInit((string)$esHost . '/');
+        $ch = self::esCurlInit($es['host'] . '/');
         if ($ch === false) return false;
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::PING_TIMEOUT);
         curl_setopt($ch, CURLOPT_TIMEOUT, self::PING_TIMEOUT);
 
-        $apiKey = preg_replace('/[\r\n\x00]/', '', (string)($conf['es']['api_key'] ?? ''));
+        $apiKey = preg_replace('/[\r\n\x00]/', '', $es['api_key']);
         if (!empty($apiKey)) {
             curl_setopt($ch, CURLOPT_HTTPHEADER, array('Authorization: ApiKey ' . $apiKey));
-        } else {
-            $esUser = (string)($conf['es']['user'] ?? '');
-            $esPass = (string)($conf['es']['pass'] ?? '');
-            if ($esUser !== '' || $esPass !== '') {
-                curl_setopt($ch, CURLOPT_USERPWD, "$esUser:$esPass");
-            }
+        } elseif ($es['user'] !== '' || $es['pass'] !== '') {
+            curl_setopt($ch, CURLOPT_USERPWD, $es['user'] . ':' . $es['pass']);
         }
 
         $res = curl_exec($ch);
@@ -309,9 +328,7 @@ class ElasticService
      */
     public static function createIndex()
     {
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
+        list('host' => $esHost, 'index' => $index) = self::esConf();
         $url = "$esHost/$index";
 
         $body = array(
@@ -346,12 +363,11 @@ class ElasticService
      * 单条写入搜索文档：PUT /{index}/_doc/{vid}（覆盖式）。熔断打开或
      * 'es_available_check' 缓存已判定 false 时短路返回 NULL，不出网。
      * @param int    $vid  视频 ID（签名已声明）
-     * @param string $name 视频名（签名已声明）
+     * @param string $name 视频名（库内已转义形态，写入前还原）
      * @return array|null request 解码响应；短路/失败为 NULL
      */
     public static function insertOne(int $vid, string $name)
     {
-        $conf = _SERVER('conf');
         if (!self::breakerAllow()) {
             return null;
         }
@@ -361,10 +377,9 @@ class ElasticService
             return null;
         }
 
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
+        list('host' => $esHost, 'index' => $index) = self::esConf();
         $url = "$esHost/$index/_doc/$vid";
-        $body = array('vid' => $vid, 'name' => $name);
+        $body = array('vid' => $vid, 'name' => self::plainText($name));
 
         return self::request('PUT', $url, $body);
     }
@@ -375,12 +390,10 @@ class ElasticService
     public static function deleteOne(int $vid)
     {
         if ($vid <= 0) return null;
-        $conf = _SERVER('conf');
-        if (empty($conf['es']['host']) || empty($conf['es']['index'])) return null;
+        list('host' => $esHost, 'index' => $index) = self::esConf();
+        if ('' === $esHost || '' === $index) return null;
         if (!self::breakerAllow()) return null;
         if (cache_get('es_available_check') === false) return null;
-        $esHost = rtrim((string)$conf['es']['host'], '/');
-        $index = (string)$conf['es']['index'];
         return self::request('DELETE', "$esHost/$index/_doc/$vid");
     }
 
@@ -392,7 +405,7 @@ class ElasticService
      *   发请求并占住一个 FPM worker 最长 30s（CURLOPT_TIMEOUT=30），把熔断保护变成故障放大器。
      *   现与 insertOne()/ping() 同口径：先过 breakerAllow()，冷却期内直接返回 null
      *   （被拒不计 breakerFail——被拒本身不是新故障）。
-     * @param array $list 行列表 array(array('vid'=>..,'name'=>..), ...)（按循环内取值取证）
+     * @param array $list 行列表 array(array('vid'=>..,'name'=>..), ...)；name 传库内已转义形态，写入前还原
      * @return array|null ES 批量响应解码（含 errors/items）；被闸拒绝或 curl 失败为 NULL
      */
     public static function bulkInsert(array $list)
@@ -403,17 +416,12 @@ class ElasticService
         if (cache_get('es_available_check') === false) {
             return null;
         }
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
-        $esUser = $conf['es']['user'];
-        $esPass = $conf['es']['pass'];
-        $apiKey = $conf['es']['api_key'];
+        list('host' => $esHost, 'index' => $index, 'user' => $esUser, 'pass' => $esPass, 'api_key' => $apiKey) = self::esConf();
         $body = '';
 
         foreach ($list as $item) {
             $vid = intval($item['vid'] ?? 0);
-            $name = (string)($item['name'] ?? '');
+            $name = self::plainText((string)($item['name'] ?? ''));
             $meta = json_encode(array('index' => array('_index' => $index, '_id' => $vid)), JSON_INVALID_UTF8_SUBSTITUTE);
             $doc = json_encode(array('vid' => $vid, 'name' => $name), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
             if ($meta === false || $doc === false) continue;
@@ -422,7 +430,7 @@ class ElasticService
         if ($body === '') return null;
 
         // 修复（VULN-H03）：bulk 同样过统一出站闸（原仅 scheme 正则）
-        $ch = self::esCurlInit((string)$esHost . '/_bulk');
+        $ch = self::esCurlInit($esHost . '/_bulk');
         if ($ch === false) {
             self::markAvailability(false);
             self::breakerFail();
@@ -434,7 +442,7 @@ class ElasticService
 
         $headers = array('Content-Type: application/x-ndjson');
         if (!empty($apiKey)) {
-            $headers[] = 'Authorization: ApiKey ' . preg_replace('/[\r\n\x00]/', '', (string)$apiKey);
+            $headers[] = 'Authorization: ApiKey ' . preg_replace('/[\r\n\x00]/', '', $apiKey);
         } elseif ($esUser !== '' || $esPass !== '') {
             curl_setopt($ch, CURLOPT_USERPWD, "$esUser:$esPass");
         }
@@ -470,24 +478,22 @@ class ElasticService
     /**
      * 关键词搜索：POST /{index}/_search，match name，size 上限 60。
      * 任何失败路径（熔断、请求失败、零命中）都收敛为字符串 '[]'——不抛错，调用方按空结果回退 LIKE。
-     * @param string $keyword 关键词（签名已声明）
+     * @param string $keyword 关键词（路由出口的已转义文本，发送前还原，与索引内容同一形态）
      * @return string JSON 数组字符串，元素为命中行 _source（即 vid/name），JSON_UNESCAPED_UNICODE
      */
     public static function search(string $keyword): string
     {
-        $conf = _SERVER('conf');
         if (!self::breakerAllow()) {
             return '[]';
         }
 
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
+        list('host' => $esHost, 'index' => $index) = self::esConf();
         $url = "$esHost/$index/_search";
         $body = array(
             'size' => 60,
             'query' => array(
                 'match' => array(
-                    'name' => $keyword,
+                    'name' => self::plainText($keyword),
                 ),
             ),
         );
@@ -510,9 +516,7 @@ class ElasticService
      */
     public static function clearIndex()
     {
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
+        list('host' => $esHost, 'index' => $index) = self::esConf();
         $url = "$esHost/$index/_delete_by_query";
         return self::request('POST', $url, array(
             'query' => array('match_all' => (object)array()),
@@ -525,9 +529,7 @@ class ElasticService
      */
     public static function stats()
     {
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
-        return self::request('GET', "$esHost/_cluster/stats");
+        return self::request('GET', self::esConf()['host'] . '/_cluster/stats');
     }
 
     /**
@@ -536,9 +538,7 @@ class ElasticService
      */
     public static function count()
     {
-        $conf = _SERVER('conf');
-        $esHost = $conf['es']['host'];
-        $index = $conf['es']['index'];
+        list('host' => $esHost, 'index' => $index) = self::esConf();
         $url = "$esHost/$index/_count";
         $body = array(
             'query' => array(

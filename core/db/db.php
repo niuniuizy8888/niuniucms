@@ -24,6 +24,17 @@ function db_new($dbconf)
         $type = $dbconf['type'] ?? '';
         // 归一：子键配置优先（config.default 的 mysql/pdo_mysql 子段），无子键用顶层（database.php 的 master 结构）
         $driverConf = isset($dbconf[$type]) && is_array($dbconf[$type]) ? $dbconf[$type] : $dbconf;
+        if ('proxy' === $type) {
+            // proxy 只表示经连接池连接，不是数据库类型：带着它建连会按 MySQL 拼 DSN 和引号，后面是 PostgreSQL / SQLite 时全错
+            $inner = 'mysql';
+            foreach (array($driverConf['type'] ?? '', $driverConf['driver'] ?? '', $driverConf['master']['type'] ?? '') as $dialect) {
+                $dialect = is_string($dialect) ? strtolower(trim($dialect)) : '';
+                if ('' === $dialect || 'proxy' === $dialect) continue;
+                $inner = array('postgres' => 'pgsql', 'pdo_mysql' => 'mysql', 'pdo' => 'mysql')[$dialect] ?? $dialect;
+                break;
+            }
+            $driverConf['type'] = $inner;
+        }
         // 子键结构（config.default）无顶层 type 键，注入使 PdoDriver::$this->type 与配置一致
         empty($driverConf['type']) and $driverConf['type'] = $type;
         switch ($type) {
@@ -37,6 +48,7 @@ function db_new($dbconf)
                 $db = new PdoDriver($driverConf); break;
             case 'pgsql':   // 任务 3：PostgreSQL 方言层（QueryBuilder/PdoDriver 引用与分页已方言化）
             case 'postgres':
+            case 'sqlite':  // master.name 是库文件路径
                 include_once __DIR__ . '/PdoDriver.php';
                 $db = new PdoDriver($driverConf); break;
             case 'proxy':
@@ -74,11 +86,12 @@ function _db_escape($val, $d = null)
 }
 
 /**
- * 安全转义标识符（表名/列名），用反引号包裹
+ * 安全转义标识符（表名/列名）：引号跟随连接 $d 的数据库类型，没有连接时按 MySQL 用反引号
  */
 function _db_escape_ident($name, $d = null)
 {
     if ($d === null) $d = $_SERVER['db'] ?? null;
+    if ($d && method_exists($d, 'qi')) return $d->qi((string)$name);
     // 反引号内反引号加倍
     return '`' . str_replace('`', '``', $name) . '`';
 }
@@ -185,6 +198,8 @@ function db_exec($sql, $d = NULL)
  * 与驱动里，调用方只给数据；现网唯一调用方是 core/cache/cache_mysql.php 的缓存写入（文件头允许的三类
  * 合法调用方之一）。新代码请用 db_table()->insert()/QueryBuilder 或 RepositoryFactory（§二.3）。
  *
+ * pgsql 没有 REPLACE，改交 QueryBuilder::replace() 按主键 `ON CONFLICT … DO UPDATE`（值走参数绑定，行不会先删再插）；
+ * 以下说的是 MySQL / SQLite。
  * 转义/白名单口径（不是参数绑定，别搞混）：列名过 _db_is_valid_ident，**非法列名被静默跳过**；
  * 值经 _db_escape()（PDO::quote，跟随连接的字符集）后整句拼接 ⇒ 列全非法或数组为空时
  * db_array_to_insert_sqladd 返回空串，本函数随即返回 FALSE 且不执行。
@@ -202,6 +217,12 @@ function db_replace($table, $arr, $d = NULL)
     $d = $d ? $d : $db;
     if (!$d) return FALSE;
     if (!_db_is_valid_ident($table)) throw new \InvalidArgumentException('Invalid table: ' . $table);
+    if ($d instanceof PdoDriver && ('pgsql' === $d->type || 'postgres' === $d->type)) {
+        if (!array_filter(array_keys($arr), '_db_is_valid_ident')) return FALSE; // 没有合法的列：与下面一样返回 FALSE，不执行
+        $n = (new QueryBuilder($d, $d->tablepre . $table))->replace($arr);
+        db_errno_errstr($n, $d, "REPLACE INTO {$d->tablepre}$table");
+        return $n;
+    }
     $sqladd = db_array_to_insert_sqladd($arr, $d);
     if (!$sqladd) return FALSE;
     return db_exec("REPLACE INTO {$d->tablepre}$table $sqladd", $d);
@@ -417,13 +438,14 @@ function db_cond_to_sqladd($cond, $d = null)
         foreach ($cond as $k => $v) {
             // 列名只允许字母数字下划线；非法列名直接报错，丢掉条件会让语句的范围变宽
             if (!_db_is_valid_ident($k)) throw new \InvalidArgumentException('Invalid condition column: ' . $k);
+            $col = _db_escape_ident($k, $d);
             if (!is_array($v)) {
                 if ($v === null) {
-                    $wherearr[] = "`$k` IS NULL";
+                    $wherearr[] = "$col IS NULL";
                 } else {
                     if (is_bool($v)) $v = (int)$v;
                     $v = (is_int($v) || is_float($v)) ? $v : _db_escape($v, $d);
-                    $wherearr[] = "`$k`=$v";
+                    $wherearr[] = "$col=$v";
                 }
             } elseif (_db_is_list_cond($v)) {
                 // 项目审查修复：判据由 `isset($v[0])` 改为「全整数键」（对齐 QueryBuilder::isListCond）。
@@ -437,7 +459,7 @@ function db_cond_to_sqladd($cond, $d = null)
                     if (is_bool($v1)) $v1 = (int)$v1;
                     $in[] = (is_int($v1) || is_float($v1)) ? $v1 : _db_escape($v1, $d);
                 }
-                $wherearr[] = "`$k` IN (" . implode(',', $in) . ')';
+                $wherearr[] = "$col IN (" . implode(',', $in) . ')';
             } else {
                 foreach ($v as $k1 => $v1) {
                     $v1 = isset($v1) ? $v1 : '';
@@ -451,7 +473,7 @@ function db_cond_to_sqladd($cond, $d = null)
                         $v1 = "%$v1%";
                     }
                     $v1 = (is_int($v1) || is_float($v1)) ? $v1 : _db_escape($v1, $d);
-                    $wherearr[] = "`$k`$k1$v1";
+                    $wherearr[] = "$col$k1$v1";
                 }
             }
         }
@@ -480,9 +502,10 @@ function _db_is_list_cond($v)
  * @deprecated 旧 SQL 片段拼装器（DbTableRepository 保持同语义复用）。orderby 转 ` ORDER BY ...` 子句：
  * 键为列名（_db_is_valid_ident 白名单，非法列**静默跳过**），值 1（松散 ==）= ASC，其余一律 DESC。
  * @param array $orderby array(列名 => 1|-1)
+ * @param object|null $d 连接对象，决定列名用哪种引号；NULL = $_SERVER['db']
  * @return string 以空格开头的子句；空入参或全部列非法返回 ''（调用方拼接安全）
  */
-function db_orderby_to_sqladd($orderby)
+function db_orderby_to_sqladd($orderby, $d = null)
 {
     $s = '';
     if (!empty($orderby)) {
@@ -490,7 +513,7 @@ function db_orderby_to_sqladd($orderby)
         $comma = '';
         foreach ($orderby as $k => $v) {
             if (!_db_is_valid_ident($k)) continue;
-            $s .= $comma . "`$k` " . (1 == $v ? ' ASC ' : ' DESC ');
+            $s .= $comma . _db_escape_ident($k, $d) . ' ' . (1 == $v ? ' ASC ' : ' DESC ');
             $comma = ',';
         }
         if ($comma === '') return '';
@@ -553,67 +576,76 @@ function db_array_to_insert_sqladd($arr, $d = null)
     $sqladd = "($keystr) VALUES ($valstr)";
     return $sqladd;
 }
+/** 当前连接的数据库类型，供下面几个表结构探测选语句：pgsql / sqlite，其余（含没有连接）一律按 mysql */
+function _db_dialect(): string
+{
+    $db = $_SERVER['db'] ?? NULL;
+    $type = ($db && isset($db->type)) ? strtolower((string)$db->type) : 'mysql';
+    if ('postgres' === $type) return 'pgsql';
+    return in_array($type, array('pgsql', 'sqlite'), TRUE) ? $type : 'mysql';
+}
 /**
  * 表存在性探测（文件头 @deprecated 名单里保留的三类合法调用方之一：结构探测）。
- * SHOW TABLES LIKE 后逐列值全等复核（LIKE 的 `_` 是通配符，防近似名误判）；
+ * pgsql 查 information_schema、sqlite 查 sqlite_master、mysql 用 SHOW TABLES LIKE；
+ * 查到后逐列值全等复核（LIKE 的 `_` 是通配符，防近似名误判）。
  * 请求内 static + 跨请求 cache（键 db_tbl_exists_md5，TTL 3600s）**只缓存 true**（新表不被旧 false 误挡），缓存不可用自动退回实时探测。
+ * 两处缓存都区分连接：同名表在别的库里存在，不代表当前库也有。
  * @param string $table 含前缀的完整表名（空返回 FALSE）
- * @return bool 表是否存在
+ * @return bool 表是否存在；没有连接时查不了，返回 FALSE
  */
 function db_find_table($table)
 {
     static $memo = array();
-    if (!$table) return FALSE;
+    $db = $_SERVER['db'] ?? NULL;
+    if (!$table || !$db) return FALSE;
     $key = (string)$table;
-    if (array_key_exists($key, $memo)) return $memo[$key];
+    $dialect = _db_dialect();
+    // 连接释放后，编号会分给新的连接对象：连同弱引用一起记，读的时候核对是不是同一个
+    $mk = $dialect . ':' . spl_object_id($db) . ':' . $key;
+    if (isset($memo[$mk]) && $memo[$mk][0]->get() === $db) return $memo[$mk][1];
     // R7-P05①：跨请求缓存「表存在」探测（表结构极少变化；只缓存 true，规避新表被误判；
     // 缓存不可用时自动退回实时探测）。消除搜索热词等写路径每次 `SHOW TABLES LIKE` 的元数据查询。
-    $ck = 'db_tbl_exists_' . md5($key);
-    if (function_exists('cache_get')) {
-        $hit = cache_get($ck);
-        if (1 == $hit || '1' === $hit) { $memo[$key] = TRUE; return TRUE; }
-    }
-    $exists = FALSE;
-    $table_safe = _db_escape($table);
-    $arr = db_sql_find_one("SHOW TABLES LIKE $table_safe");
-    if (!empty($arr)) {
-        foreach ($arr as $v) {
-            if ($v == $table) { $exists = TRUE; break; }
+    // 传进来的不一定是 PdoDriver：没有 conf 或 conf 不是数组时，按没有主库配置处理
+    $master = isset($db->conf) && is_array($db->conf) && is_array($db->conf['master'] ?? NULL) ? $db->conf['master'] : array();
+    $ck = 'db_tbl_exists_' . md5(implode('|', array($dialect, $master['host'] ?? '', $master['port'] ?? '', $master['name'] ?? '', $key)));
+    $exists = function_exists('cache_get') && 1 == cache_get($ck);
+    if (!$exists) {
+        $table_safe = _db_escape($key);
+        if ('pgsql' === $dialect) {
+            $sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $table_safe";
+        } elseif ('sqlite' === $dialect) {
+            $sql = "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name = $table_safe";
+        } else {
+            $sql = "SHOW TABLES LIKE $table_safe";
         }
+        $arr = db_sql_find_one($sql);
+        $exists = is_array($arr) && in_array($key, array_map('strval', $arr), TRUE);
+        if ($exists && function_exists('cache_set')) cache_set($ck, 1, 3600);
     }
-    $memo[$key] = $exists;
-    if ($exists && function_exists('cache_set')) cache_set($ck, 1, 3600);
+    $memo[$mk] = array(WeakReference::create($db), $exists);
     return $exists;
 }
 /**
  * 检查字段是否存在（原注释「检查字段 $table 表 $field 字段」）：属文件头 @deprecated 禁令里
  * **保留的合法调用方之一「表结构探测」**（升级/建列前的存在性判定），不是业务取数入口。
- * 实现是对 `DESCRIBE 表名 + 反引号包裹的字段名` 发一条元数据查询：
- *  - $table 或 $field 为空（falsy）直接 FALSE，不发查询；
- *  - **字段名走标识符白名单**（必须是字母/下划线开头 + 字母数字下划线），不合规立即 FALSE——
- *    这行是防 `$field` 用反引号逃逸成注入的闸（原代码内注释已标注），别放宽；
- *  - 表名走 _db_escape_ident()；
- *  - DESCRIBE 结果非空**且 Field 列与传入字段名相等**才算存在（防大小写/近似名误判）。
+ * 发一条元数据查询（pgsql 查 information_schema，sqlite 用 PRAGMA table_info，mysql 用 `DESCRIBE 表名 + 反引号包裹的字段名`）：
+ *  - 表名（字母数字下划线）和字段名（字母/下划线开头 + 字母数字下划线）都走白名单，为空或不合规立即 FALSE、不发查询——
+ *    这行是防 `$field` 用反引号逃逸成注入的闸，别放宽；
+ *  - 查到的列名与传入字段名**完全相等**才算存在（防大小写/近似名误判）。
  * 无结果集缓存（区别于同文件的 db_find_table()，那个有 static + 跨请求缓存且只缓存 true），
  * 每次调用一条元数据查询 ⇒ 不要放进循环（性能红线 §三.2）。
  * 注：MySQL 的 DESCRIBE 对不存在字段返回空集（不是报错），所以失败路径就是 FALSE 而不是异常。
- * @param string $table 表名（取证：调用点传**含前缀**的完整表名，与 db_find_table 同口径；非法标识符由转义层处理）
+ * @param string $table 表名（取证：调用点传**含前缀**的完整表名，与 db_find_table 同口径）
  * @param string $field 字段名（必须过标识符白名单）
  * @return bool 字段存在 = TRUE；空值/非法名/不存在/查询失败 = FALSE
  */
 function db_find_field($table, $field)
 {
-    if ($table && $field) {
-        // 字段名白名单（防 `$field` 反引号逃逸注入）
-        if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $field)) return FALSE;
-        $table_ident = _db_escape_ident($table);
-        $r = db_sql_find_one("DESCRIBE $table_ident `$field`");
-        if (!empty($r) && $r['Field'] == $field) return TRUE;
-    }
-    return FALSE;
+    return NULL !== _db_describe_column($table, $field);
 }
 /**
  * 取字段的类型定义原文（表结构探测）；表/字段名非法或对象不存在返回 FALSE
+ * mysql 返回 `varchar(255)`，pgsql 返回 `character varying(255)`（没有长度的类型只有名字，如 `integer`），sqlite 返回建表时写的类型。
  *
  * 背景：会话落库需要知道 nncms_session.url / useragent 的**真实列宽**。
  * 存量站点这两列是 char(32)/char(128)，而后台 URI 普遍 >32 字符、新版浏览器 UA 普遍 >128 字符，
@@ -623,10 +655,66 @@ function db_find_field($table, $field)
  */
 function db_column_type($table, $field)
 {
-    if (!is_string($table) || '' === $table || !preg_match('#^[A-Za-z0-9_]+$#D', $table)) return FALSE;
-    if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $field)) return FALSE;
-    $r = db_sql_find_one("DESCRIBE " . _db_escape_ident($table) . " `$field`");
-    return (!empty($r) && !empty($r['Type'])) ? (string)$r['Type'] : FALSE;
+    $type = (string)_db_describe_column($table, $field);
+    return '' !== $type ? $type : FALSE;
 }
-
-// 检查索引 $table表 $index索引
+/**
+ * db_find_field() 和 db_column_type() 共用的探测：返回列的类型原文（可能是空串，如 sqlite 没写类型的列）；
+ * 名字不合规、列不存在、没有连接、查询失败都是 NULL。
+ */
+function _db_describe_column($table, $field): ?string
+{
+    if (empty($_SERVER['db'])) return NULL;
+    if (!is_string($table) || !preg_match('#^[A-Za-z0-9_]+$#D', $table)) return NULL;
+    if (!is_string($field) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $field)) return NULL;
+    $dialect = _db_dialect();
+    if ('pgsql' === $dialect) {
+        $r = db_sql_find_one('SELECT column_name, data_type, character_maximum_length FROM information_schema.columns'
+            . ' WHERE table_schema = current_schema() AND table_name = ' . _db_escape($table) . ' AND column_name = ' . _db_escape($field));
+        if (empty($r) || ($r['column_name'] ?? '') !== $field) return NULL;
+        $type = (string)($r['data_type'] ?? '');
+        return '' !== $type && !empty($r['character_maximum_length']) ? $type . '(' . intval($r['character_maximum_length']) . ')' : $type;
+    }
+    if ('sqlite' === $dialect) {
+        foreach (_db_sql_rows('PRAGMA table_info(' . _db_escape_ident($table) . ')') as $r) {
+            if (($r['name'] ?? '') === $field) return (string)($r['type'] ?? '');
+        }
+        return NULL;
+    }
+    $r = db_sql_find_one('DESCRIBE ' . _db_escape_ident($table) . " `$field`");
+    return !empty($r) && ($r['Field'] ?? '') === $field ? (string)($r['Type'] ?? '') : NULL;
+}
+/** 当前连接上执行元数据查询并返回全部行；没有连接或查询失败返回空数组（失败会写 db_error 日志） */
+function _db_sql_rows(string $sql): array
+{
+    $db = $_SERVER['db'] ?? NULL;
+    if (!$db) return array();
+    $rows = $db->sql_find($sql);
+    if (FALSE === $rows) db_errno_errstr($rows, $db, $sql);
+    return is_array($rows) ? $rows : array();
+}
+/**
+ * 检查索引是否存在（表结构探测）。表名、索引名都走白名单，不合规返回 FALSE、不发查询。
+ * pgsql 与 sqlite 的主键索引名和 mysql 的 `PRIMARY` 不同，查主键请看字段定义，不要用本函数。
+ * @param string $table 含前缀的完整表名
+ * @param string $index 索引名
+ * @return bool 存在 = TRUE；非法名/不存在/没有连接/查询失败 = FALSE
+ */
+function db_find_index($table, $index): bool
+{
+    if (empty($_SERVER['db'])) return FALSE;
+    if (!is_string($table) || !preg_match('#^[A-Za-z0-9_]+$#D', $table)) return FALSE;
+    if (!is_string($index) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $index)) return FALSE;
+    $dialect = _db_dialect();
+    if ('pgsql' === $dialect) {
+        $sql = 'SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ' . _db_escape($table) . ' AND indexname = ' . _db_escape($index);
+    } elseif ('sqlite' === $dialect) {
+        $sql = 'PRAGMA index_list(' . _db_escape_ident($table) . ')';
+    } else {
+        $sql = 'SHOW INDEX FROM ' . _db_escape_ident($table) . ' WHERE Key_name = ' . _db_escape($index);
+    }
+    foreach (_db_sql_rows($sql) as $r) {
+        if (0 === strcasecmp((string)($r['name'] ?? $r['Key_name'] ?? ''), $index)) return TRUE;
+    }
+    return FALSE;
+}

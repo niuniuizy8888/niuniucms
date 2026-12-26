@@ -277,7 +277,7 @@ class ApiBatchRiskService
         return 'low';
     }
 
-    /** 按风险主导项生成处置建议文案：dominant_key=skip_ratio 时再结合 skipBreakdown() 的主导细分（unbound/skipped_update/unchanged）给对应的下一步；update_ratio ⇒ 抽查更新范围；rolled_back ⇒ 复盘回滚原因；score<=0 且无主导项 ⇒ 一条「整体平稳」。返回前 array_unique + array_values 去重并重建下标。⚠ 会触发明细取数（skipBreakdown 最多扫 $fetch_limit 条），列表批量调用代价高，逐批次详情页才用。@param array $batch 批次行（读 id 与各计数列） @param int $fetch_limit 跳过明细扫描上限 @return array string[] 建议文案列表 */
+    /** 按风险主导项生成处置建议文案：dominant_key=skip_ratio 时再结合 skipBreakdown() 的主导细分（unbound/origin_pending/skip/skipped_update/unchanged）给对应的下一步；update_ratio ⇒ 抽查更新范围；rolled_back ⇒ 复盘回滚原因；score<=0 且无主导项 ⇒ 一条「整体平稳」。返回前 array_unique + array_values 去重并重建下标。⚠ 会触发明细取数（skipBreakdown 最多扫 $fetch_limit 条），列表批量调用代价高，逐批次详情页才用。@param array $batch 批次行（读 id 与各计数列） @param int $fetch_limit 跳过明细扫描上限 @return array string[] 建议文案列表 */
     public static function suggestions($batch, $fetch_limit = 5000): array
     {
         $suggestions = array();
@@ -287,12 +287,16 @@ class ApiBatchRiskService
         if (($risk['dominant_key'] ?? '') === 'skip_ratio') {
             if (($skip_breakdown['dominant_key'] ?? '') === 'unbound') {
                 $suggestions[] = '优先检查分类绑定，当前主要是“未绑定分类”导致的跳过。';
+            } elseif (($skip_breakdown['dominant_key'] ?? '') === 'origin_pending') {
+                $suggestions[] = '优先到视频管理的分类核对确认历史来源，当前主要是“来源待确认”导致的跳过。';
+            } elseif (($skip_breakdown['dominant_key'] ?? '') === 'skip') {
+                $suggestions[] = '优先到「配置采集」核对播放器，当前主要是源站线路在本站没有对应播放器导致的跳过。';
             } elseif (($skip_breakdown['dominant_key'] ?? '') === 'skipped_update') {
                 $suggestions[] = '优先复核更新范围与更新策略，当前主要是“跳过更新”在抬高风险。';
             } elseif (($skip_breakdown['dominant_key'] ?? '') === 'unchanged') {
                 $suggestions[] = '当前跳过以“无变化”为主，可接受，但建议关注源站重复率是否持续偏高。';
             } else {
-                $suggestions[] = '先下钻查看跳过明细，确认是无变化、跳过更新，还是未绑定分类导致。';
+                $suggestions[] = '先下钻查看跳过明细，确认是无变化、跳过更新、未绑定分类、来源待确认，还是未配置播放器导致。';
             }
         }
         if (($risk['dominant_key'] ?? '') === 'update_ratio') {

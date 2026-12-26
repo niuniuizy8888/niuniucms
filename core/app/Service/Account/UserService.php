@@ -183,6 +183,6 @@ class UserService
         $onlinelist = \App\Service\Account\SessionService::onlineUserListCache();
         $user['online_status'] = isset($onlinelist[$user['uid']]) ? 1 : 0;
         // 本站没有公开的用户主页（原先的 ?user-<uid>.html 打开是 404），接口字段保留，改为指向会员中心
-        $user['url'] = url('member');
+        $user['url'] = url('member', '', FALSE);
     }
 }

@@ -133,8 +133,8 @@ function setting_get($k)
 
 
     global $g_setting;
-    FALSE === $g_setting AND $g_setting= kv_cache_get('setting');
-    empty($g_setting) AND $g_setting = array();
+    !is_array($g_setting) AND $g_setting = kv_cache_get('setting');
+    is_array($g_setting) OR $g_setting = array();
     // hook model_kv_setting_get_end.php
     return array_value($g_setting, $k, NULL);
 }
@@ -153,8 +153,9 @@ function setting_set($k, $v)
 
 
     global $g_setting;
-    FALSE === $g_setting AND $g_setting = kv_cache_get('setting');
-    empty($g_setting) AND $g_setting = array();
+    // 没装载过的整档可能是 FALSE，也可能是 NULL（在函数里引入本文件、没有声明 global），都要先读库再改，否则其余键会被清空
+    !is_array($g_setting) AND $g_setting = kv_cache_get('setting');
+    is_array($g_setting) OR $g_setting = array();
     $candidate = $g_setting;
     $candidate[$k] = $v;
     // hook model_kv_setting_set_end.php
@@ -174,8 +175,8 @@ function website_get($k)
 
 
     global $g_website;
-    FALSE === $g_website AND $g_website = kv_cache_get('website');
-    empty($g_website) AND $g_website = array();
+    !is_array($g_website) AND $g_website = kv_cache_get('website');
+    is_array($g_website) OR $g_website = array();
     // hook model_kv_website_get_end.php
     return array_value($g_website, $k, NULL);
 }
@@ -192,8 +193,8 @@ function website_set($k, $v)
 
 
     global $g_website;
-    FALSE === $g_website AND $g_website = kv_cache_get('website');
-    empty($g_website) AND $g_website = array();
+    !is_array($g_website) AND $g_website = kv_cache_get('website');
+    is_array($g_website) OR $g_website = array();
     $candidate = $g_website;
     $candidate[$k] = $v;
     // hook model_kv_website_set_end.php

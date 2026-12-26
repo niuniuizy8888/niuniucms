@@ -57,8 +57,9 @@ class LoggerService
      * 防下载 URL 签名、token、口令等被直接落盘。
      * 注意：key / sign / signature / access_token 仅在 URL query 正则中掩码，不加入 JSON 通用键正则，
      *       以免误伤审计日志中的采集源标识字段 "key"。
+     * index.php 的致命错误日志不经过 write()，直接调用本方法。
      */
-    private static function maskSecrets(string $text): string
+    public static function maskSecrets(string $text): string
     {
         if ('' === $text) return $text;
         foreach (array(
@@ -68,6 +69,7 @@ class LoggerService
             array('#((?:https?|ftp)://)[^/@\s"\']+@#i', '$1***@'),
             array('#([?&](?:safe_token|access_token|token|api_key|apikey|auth_key|password|pass|secret|key|sign|signature)=)[^&\s"\']*#i', '$1***'),
             array('#\b((?:authorization|x-api-key|api[_-]?key|auth[_-]?key|safe[_-]?token|token|password|pass|secret)\s*[:=]\s*)([^\s,"\']+)#i', '$1***'),
+            array('#\b(sid\s*[:=]\s*)([^\s,"\']+)#i', '$1***'),
             array('#("(?:safe_token|token|api_key|apikey|auth_key|password|pass|secret)"\s*:\s*")[^"]*(")#i', '$1***$2'),
         ) as $rule) {
             $replaced = preg_replace($rule[0], $rule[1], $text);

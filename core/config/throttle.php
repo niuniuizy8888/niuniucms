@@ -45,11 +45,13 @@ return [
     // 黑名单
     'verify_blacklist' => true, // 启用黑名单检查
     
-    // 爬虫验证
+    // 爬虫验证：开启后，User-Agent 含下方关键词的公网请求要通过 DNS 正反向核验（FCrDNS），不通过的返回 429。
+    // 通过核验的爬虫和没有自称爬虫的普通访客，都照常受 Session / IP 限流
     'verify_robot' => false,    // 启用爬虫验证
-    'verify_dns' => false,      // 启用 DNS 反查验证爬虫
+    'verify_dns' => false,      // 已废弃，不再读取：开启 verify_robot 就一定做 DNS 核验，与这里的值无关
     
-    // 爬虫 User-Agent 关键词
+    // 爬虫验证关键词。下面 7 个登记了反查域；自行添加的其他关键词无从核验，开启爬虫验证后含有它们的请求一律拒绝。
+    // DuckDuckGo 官方只公布爬虫的 IP 列表，没有说明反查域名，真正的 DuckDuckBot 也可能被拒；需要它抓取时删掉那一行即可
     'bot_list' => [
         'Googlebot',
         'Baiduspider',

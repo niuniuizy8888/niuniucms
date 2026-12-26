@@ -84,7 +84,7 @@ class HotManageService
 
     /**
      * 热词分页查询双路径：$keyword 非空走驱动层 prepare_execute——LIKE '%词%'（like_escape 转义，
-     * VULN-L01 先转义转义符；前导通配必然全表扫，属已知口径 §三.2），LIMIT 由 intval 钳制后拼入；
+     * VULN-L01 先转义转义符；前导通配必然全表扫，属已知口径 §三.2），LIMIT 经 limitPageSql() 按数据库类型拼入；
      * 空词走 RepositoryFactory::hotKeyword() 的 count/find。
      * ⚠ 两分支 rows 键形态不同：关键字分支为顺序列表，空词分支 find 传了 $key='id' 以 id 为键。
      * @param string $keyword 搜索词（已 trim；'' = 全量列表）
@@ -99,15 +99,14 @@ class HotManageService
             // search_hot.keyword 入库时已由 SearchService::resolveKeyword 单次转义，此处按同一口径转义后再做 LIKE 转义
             $kwEscaped = like_escape(htmlspecialchars($keyword, ENT_QUOTES, 'UTF-8'));
             $kwLike = '%' . $kwEscaped . '%';
-            $stmtCount = $db->prepare_execute(
-                'SELECT COUNT(*) AS n FROM `' . self::tableName() . '` WHERE `keyword` LIKE ?',
-                array($kwLike)
-            );
+            $from = ' FROM ' . $db->qi(self::tableName()) . ' WHERE ' . $db->qi('keyword') . ' LIKE ?';
+            $stmtCount = $db->prepare_execute('SELECT COUNT(*) AS n' . $from, array($kwLike));
             $countRow = $stmtCount ? $stmtCount->fetch() : array('n' => 0);
             $count = intval($countRow['n'] ?? 0);
             $offset = ($page - 1) * $pagesize;
             $stmt = $db->prepare_execute(
-                'SELECT `id`, `keyword`, `count`, `create_time`, `update_time` FROM `' . self::tableName() . '` WHERE `keyword` LIKE ? ORDER BY `count` DESC, `update_time` DESC, `id` DESC LIMIT ' . intval($offset) . ',' . intval($pagesize),
+                'SELECT ' . implode(', ', array_map(array($db, 'qi'), array('id', 'keyword', 'count', 'create_time', 'update_time'))) . $from
+                . ' ORDER BY ' . $db->qi('count') . ' DESC, ' . $db->qi('update_time') . ' DESC, ' . $db->qi('id') . ' DESC ' . $db->limitPageSql($offset, $pagesize),
                 array($kwLike)
             );
             $rows = $stmt ? $stmt->fetchAll() : array();

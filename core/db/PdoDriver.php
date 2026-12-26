@@ -64,12 +64,16 @@ class PdoDriver
     protected $txDepth = 0;
     /** @var bool 嵌套事务内层已回滚（外层 commit 不得真提交） */
     protected $txRollbackPending = false;
+    /** @var bool pgsql：当前事务里有语句出错，整个事务已经作废（COMMIT 会被它悄悄当成 ROLLBACK，PDO 不报错） */
+    protected $txAborted = false;
     /** @var bool 仅在 QueryBuilder::transaction() 内开启严格异常重抛，保持普通查询 false 契约 */
     protected $strictTxException = false;
     /** @var bool 是否已从跨请求存储加载从库健康状态 */
     private static $slaveHealthLoaded = false;
     /** @var bool 本请求粘滞 cookie 已下发（防重复 Set-Cookie） */
     private $stickyCookieSent = false;
+    /** @var array pgsql 表的主键列和自增列，键为完整表名；放在实例上，连不同库时同名表不会混用 */
+    private $pgKeys = array();
 
     public function __construct($conf)
     {
@@ -124,29 +128,66 @@ class PdoDriver
     }
 
     /**
-     * 表主键列内省（pgsql upsert 冲突目标；按 type+table 静态缓存一次）。
-     * mysql 不需要（REPLACE INTO 原生）；sqlite 不需要（REPLACE INTO 原生）。
+     * 表的主键列（pgsql upsert 的冲突目标）。mysql/sqlite 有原生 REPLACE INTO，用不到，恒返回空数组。
      */
     public function primaryKeys(string $table): array
     {
-        static $cache = array();
         $fullTable = ($this->tablepre !== '' && 0 === strpos($table, $this->tablepre)) ? $table : ($this->tablepre . $table);
-        $key = $this->type . ':' . $fullTable;
-        if (isset(self::$pkOverride[$key])) return self::$pkOverride[$key];
-        if (isset($cache[$key])) return $cache[$key];
-        $pk = array();
-        if ($this->type === 'pgsql' && $this->wlink) {
+        return self::$pkOverride[$this->type . ':' . $fullTable] ?? $this->pgTableKeys($fullTable)['pk'];
+    }
+
+    /**
+     * pgsql 表的自增主键列（serial / identity / 默认值取自序列），没有则返回 ''；其他数据库恒返回 ''。
+     * 写入语句据此决定带不带 RETURNING。
+     * @param string $fullTable 完整表名（含前缀）
+     */
+    public function autoIdColumn(string $fullTable): string
+    {
+        return $this->pgTableKeys($fullTable)['auto'];
+    }
+
+    /**
+     * 查 pgsql 表的主键列和自增列。
+     * 只缓存查询成功的结果：连不上或查询出错时记下空主键，后面的 upsert 就会一直按普通 INSERT 执行，撞主键报 23505。
+     * 没开事务时撞上断线，丢掉坏连接、换新连接重查一次；只丢不重查，这一次的 upsert 同样会按普通 INSERT 执行。
+     * 原始 $pdo->beginTransaction() 开的事务里不丢，留给后面的语句丢：现在就丢，后面的写入会换上新连接、脱离事务单独提交。
+     * @return array{pk: string[], auto: string}
+     */
+    private function pgTableKeys(string $fullTable): array
+    {
+        $none = array('pk' => array(), 'auto' => '');
+        if ($this->type !== 'pgsql') return $none;
+        if (isset($this->pgKeys[$fullTable])) return $this->pgKeys[$fullTable];
+        $wasInTx = $this->inTransaction();
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $link = $this->getWriteLink();
+            if (!$link) return $none;
+            $keys = $none;
             try {
-                $stmt = $this->wlink->prepare("SELECT a.attname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey) WHERE i.indisprimary AND c.relname = ?");
+                $stmt = $link->prepare("SELECT a.attname, CASE WHEN pg_get_serial_sequence(quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname) IS NOT NULL"
+                    . " OR COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%' THEN 1 ELSE 0 END AS auto"
+                    . " FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+                    . " JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)"
+                    . " LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum"
+                    . " WHERE i.indisprimary AND c.relname = ? AND pg_table_is_visible(c.oid)");
                 $stmt->execute(array($fullTable));
                 foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
-                    $pk[] = $r['attname'];
+                    $keys['pk'][] = $r['attname'];
+                    if (!empty($r['auto'])) $keys['auto'] = $r['attname'];
                 }
+                return $this->pgKeys[$fullTable] = $keys;
             } catch (\Throwable $e) {
-                $pk = array();
+                if ($e instanceof PDOException) {
+                    if ($this->txDepth > 0) {
+                        $this->txAborted = true;
+                        return $none;
+                    }
+                    if (!$wasInTx && $this->afterQueryError($link, $e) && $attempt === 0) continue;
+                }
+                return $none;
             }
         }
-        return $cache[$key] = $pk;
+        return $none;
     }
 
     /**
@@ -350,20 +391,49 @@ class PdoDriver
         $this->markWrite();
     }
 
+    /**
+     * 这个错误是不是连接断开造成的。
+     * 断线时驱动大多拿不到具体错误码，只报 HY000，得看报错正文。语法、约束、超时这些有具体错误码的不看正文：
+     * 它们会带出 SQL 或数据原文（如 `Failing row contains (...)`），里面可能正好有这些字样。
+     */
     protected function isDisconnectException(PDOException $e): bool
     {
         $drvCode = (int)($e->errorInfo[1] ?? 0);
         if ($drvCode === 2006 || $drvCode === 2013) return true;
         $sqlState = (string)$e->getCode();
-        if (in_array($sqlState, array('08S01', '08006', '57P01'), true)) return true;
-        return (bool)preg_match('/server has gone away|Lost connection to MySQL server|Connection reset by peer|SSL connection has been closed unexpectedly/i', $e->getMessage());
+        // 25P03、57P05 是空闲太久被服务器断开
+        if (in_array($sqlState, array('08000', '08003', '08006', '08S01', '25P03', '57P01', '57P02', '57P03', '57P05'), true)) return true;
+        if (preg_match('/^(?!HY000|08|25P|57P)[0-9A-Z]{5}$/D', $sqlState)) return false;
+        $text = $e->getMessage();
+        if (preg_match('/server has gone away|Lost connection to MySQL server|Connection reset by peer|SSL connection has been closed unexpectedly/i', $text)) return true;
+        // libpq（PostgreSQL）的报错。1000 以上是 MySQL 的错误码，其中 1366 这类也报 HY000 并带出数据原文，不看
+        return $drvCode < 1000 && 1 === preg_match('/server closed the connection unexpectedly|no connection to the server|terminating connection due to administrator command'
+            . '|could not (?:receive data from|send data to) server|SSL SYSCALL error|Broken pipe|connection to (?:the )?server\b.*\blost\b/i', $text);
     }
 
     protected function dropDeadLink(PDO $dead): void
     {
-        if ($this->wlink === $dead) $this->wlink = null;
+        if ($this->wlink === $dead) {
+            $this->wlink = null;
+            $this->txAborted = false;
+        }
         if ($this->rlink === $dead) $this->rlink = null;
         if ($this->link === $dead) $this->link = null;
+    }
+
+    /**
+     * 语句报错后处理连接。连接断了就丢掉并返回 true，调用方可以换新连接重试只读语句。
+     * 受管事务（txDepth > 0）里不丢也不重试：换了新连接，后面的语句会脱离事务逐条提交；坏连接留给 commit() / rollBack() 丢。
+     */
+    private function afterQueryError(PDO $link, PDOException $e): bool
+    {
+        if ($this->txDepth > 0) {
+            if ($this->type === 'pgsql') $this->txAborted = true;
+            return false;
+        }
+        if (!$this->isDisconnectException($e)) return false;
+        $this->dropDeadLink($link);
+        return true;
     }
 
     /** 读侧：跨请求粘滞 cookie 是否有效（粘滞总开关 rw_sticky_seconds=0 时不生效） */
@@ -417,7 +487,7 @@ class PdoDriver
         $link = $this->getWriteLink();
         if (!$link) return false;
         if ($this->txDepth === 0) {
-            $this->txRollbackPending = false;
+            $this->txRollbackPending = $this->txAborted = false;
             try {
                 $link->beginTransaction();
             } catch (PDOException $e) {
@@ -430,6 +500,7 @@ class PdoDriver
                             $this->txDepth++;
                             return true;
                         } catch (PDOException $e2) {
+                            if ($this->isDisconnectException($e2)) $this->dropDeadLink($link);
                             $e = $e2;
                         }
                     }
@@ -444,7 +515,7 @@ class PdoDriver
 
     /**
      * 提交（最外层才真正 commit；提交后开启写后粘滞窗口——同请求内后续读见得到提交数据）。
-     * 嵌套内层已回滚时，外层 commit 整体回滚并返回 false。
+     * 嵌套内层已回滚时，外层 commit 整体回滚并返回 false；pgsql 的事务里有语句出过错时也一样（见 $txAborted）。
      */
     public function commit(): bool
     {
@@ -454,20 +525,21 @@ class PdoDriver
         $link = $this->getWriteLink();
         if (!$link) return false;
         try {
-            if ($this->txRollbackPending || !$link->inTransaction()) {
-                $wasRollbackPending = $this->txRollbackPending;   // 先留档：下面会复位，日志要按复位前的成因分类
-                if ($link->inTransaction()) $link->rollBack();
-                $this->txRollbackPending = false;
-                // ⚠ 留痕区分两种「已不在事务中」（收尾轮修复 S2 的可诊断性）：
+            if ($this->txRollbackPending || $this->txAborted || !$link->inTransaction()) {
+                // ⚠ 留痕区分三种「提交不了」（收尾轮修复 S2 的可诊断性）；先取成因，下面会复位：
                 //   ① txRollbackPending：内层已标记回滚 ⇒ 本次提交被整体放弃（真失败，写入未落库）；
-                //   ② 仅 !inTransaction()：驱动侧事务已结束且我们没标记过回滚——最可能是**回调内执行了
+                //   ② txAborted：pgsql 的事务里先前有语句出错，事务已作废（真失败，写入未落库）；
+                //   ③ 仅 !inTransaction()：驱动侧事务已结束且我们没标记过回滚——最可能是**回调内执行了
                 //      DDL**（MySQL 隐式提交，见 QueryBuilder::transaction() docblock 的禁令），
-                //      此时写入其实**已经落库**，返回 false 只是「无法再 commit」。两种情况都保持返回
+                //      此时写入其实**已经落库**，返回 false 只是「无法再 commit」。三种情况都保持返回
                 //      false（保守：宁可让调用方以为失败，也不谎报成功），但日志里必须能分辨，
                 //      否则接线时会把「已提交」误判成「已回滚」。
-                function_exists('xn_log') and xn_log('commit(): 事务已不在活动状态（'
-                    . ($wasRollbackPending ? 'txRollbackPending=内层已回滚，写入未落库' : 'inTransaction()=false，多为回调内 DDL 隐式提交，写入可能已落库')
-                    . '）', 'db_error');
+                $why = $this->txRollbackPending ? 'txRollbackPending=内层已回滚，写入未落库'
+                    : ($this->txAborted ? 'txAborted=事务里先前有语句出错，PostgreSQL 已作废整个事务，写入已全部回滚'
+                    : 'inTransaction()=false，多为回调内 DDL 隐式提交，写入可能已落库');
+                if ($link->inTransaction()) $link->rollBack();
+                $this->txRollbackPending = $this->txAborted = false;
+                function_exists('xn_log') and xn_log('commit(): 事务已不在活动状态（' . $why . '）', 'db_error');
                 return false;
             }
             $link->commit();
@@ -476,6 +548,9 @@ class PdoDriver
             if ($link->inTransaction()) {
                 try { $link->rollBack(); } catch (\Throwable $ignored) {}
             }
+            // 断线或回滚不掉的连接会一直报「事务中」，留着它这次请求再也开不了新事务
+            $this->txRollbackPending = $this->txAborted = false;
+            if ($this->isDisconnectException($e) || $link->inTransaction()) $this->dropDeadLink($link);
             $this->error($e->getCode(), $e->getMessage());
             return false;
         }
@@ -499,14 +574,20 @@ class PdoDriver
         try {
             if ($link->inTransaction()) $link->rollBack();
         } catch (PDOException $e) {
+            // 同 commit()：坏连接丢掉，重试时换新连接
+            $this->txRollbackPending = $this->txAborted = false;
+            if ($this->isDisconnectException($e) || $link->inTransaction()) $this->dropDeadLink($link);
             $this->error($e->getCode(), $e->getMessage());
             return false;
         }
-        $this->txRollbackPending = false;
+        $this->txRollbackPending = $this->txAborted = false;
         return true;
     }
 
-    /** 是否在事务内（routeLink 事务感知依据，兼容原始 $pdo->beginTransaction()） */
+    /**
+     * 是否在事务内（routeLink 事务感知依据，兼容原始 $pdo->beginTransaction()）。
+     * ⚠ pgsql 的语句撞上断线后，没开过事务的连接也一直报 true（PQTRANS_UNKNOWN）：能不能重试要看执行前取的值。
+     */
     public function inTransaction(): bool
     {
         return $this->txDepth > 0 || ($this->wlink instanceof \PDO && $this->wlink->inTransaction());
@@ -517,6 +598,7 @@ class PdoDriver
      */
     public function sql_find_one($sql)
     {
+        $wasInTx = $this->inTransaction();
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
@@ -526,8 +608,7 @@ class PdoDriver
                 $r = $stmt->fetch();
                 return $r === false ? null : $r;
             } catch (PDOException $e) {
-                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
-                    $this->dropDeadLink($link);
+                if ($this->afterQueryError($link, $e) && $attempt === 0 && !$wasInTx) {
                     $link = $this->routeLink($sql);
                     if ($link) continue;
                 }
@@ -544,6 +625,7 @@ class PdoDriver
      */
     public function sql_find($sql, $key = null)
     {
+        $wasInTx = $this->inTransaction();
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
@@ -560,8 +642,7 @@ class PdoDriver
                 }
                 return $rows;
             } catch (PDOException $e) {
-                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
-                    $this->dropDeadLink($link);
+                if ($this->afterQueryError($link, $e) && $attempt === 0 && !$wasInTx) {
                     $link = $this->routeLink($sql);
                     if ($link) continue;
                 }
@@ -574,30 +655,61 @@ class PdoDriver
     }
 
     /**
-     * 执行写操作 SQL，返回影响行数或 lastInsertId。
+     * pgsql：给单条 INSERT 补上 RETURNING 自增列，用来带回自增 ID。
+     * 目标表没有自增列，或补上后不能保证语句原意时返回 ''，调用方按原句执行。
+     */
+    private function insertReturningSql(string $sql): string
+    {
+        if (!preg_match('/^\s*INSERT\s+INTO\s+(?:"((?:[^"]|"")+)"|([a-z_][a-z0-9_]*))(?=[\s(])/i', $sql, $m)) return '';
+        // 没加引号的表名，pgsql 会先转成小写
+        $idColumn = $this->autoIdColumn(isset($m[2]) ? strtolower($m[2]) : str_replace('""', '"', $m[1]));
+        if ($idColumn === '') return '';
+        // PHP 8.4 以前 PDO 解析语句时把 \' 当转义，会把后面字符串里的 ? 改成 $1 存进库
+        if (PHP_VERSION_ID < 80400 && strpos($sql, "\\'") !== false) return '';
+        $sql = rtrim($sql, "; \t\r\n");
+        // 先去掉字符串和带引号的名字再看：多条语句、已有 RETURNING、PDO 会当成占位符的写法都不改
+        $bare = preg_replace('/\'[^\']*+(?:\'\'[^\']*+)*+\'|"[^"]*+(?:""[^"]*+)*+"/', '', $sql);
+        if ($bare === null || preg_match('/[;?]|(?<!:):\w|\bRETURNING\b/i', $bare)) return '';
+        return $sql . "\nRETURNING " . $this->qi($idColumn);
+    }
+
+    /**
+     * 执行写操作 SQL，返回影响行数；INSERT/REPLACE 返回自增 ID，取不到（如表没有自增列）时为 0。
+     * pgsql 不调用 lastInsertId()：它等于 SELECT LASTVAL()，本会话没用过序列就报错，事务内会让整个事务作废。
      * 断线后只重试只读语句：写语句可能已经在库里执行完、只是结果没回来，重放会写两次。
      * 写语句断线即返回失败并丢掉坏连接，下一条语句重新连接。
      */
     public function exec($sql)
     {
+        $wasInTx = $this->inTransaction();
+        $isReadOnly = (bool)preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql);
+        $isInsert = (bool)preg_match('#^\s*(INSERT|REPLACE)#i', $sql);
+        // 先查自增列再取连接：查的时候撞上断线会换新连接，先取的话拿到的就是坏连接
+        $returning = ($isInsert && $this->type === 'pgsql') ? $this->insertReturningSql($sql) : '';
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
-        $isReadOnly = (bool)preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql);
-        $isInsert = (bool)preg_match('#^\s*(INSERT|REPLACE)#i', $sql);
         for ($attempt = 0; $attempt < 2; $attempt++) {
             try {
+                if ($returning !== '') {
+                    $stmt = $link->query($returning);
+                    if ($stmt === false) return false;
+                    $id = (int)$stmt->fetchColumn();
+                    $this->markWrite();
+                    return $id;
+                }
                 $n = $link->exec($sql);
                 if ($n === false) return false;
+                $this->txAborted = false; // 作废的事务里只有 ROLLBACK TO SAVEPOINT 能成功，成功就说明事务救回来了
                 if (!$isReadOnly) $this->markWrite();
+                if ($isInsert && $this->type === 'pgsql') return 0;
                 if ($isInsert) {
                     try { return (int)$link->lastInsertId(); } catch (\Throwable $e) { return 0; }
                 }
                 return $n;
             } catch (PDOException $e) {
-                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
-                    $this->dropDeadLink($link);
-                    $link = $isReadOnly ? $this->routeLink($sql) : null;
+                if ($this->afterQueryError($link, $e) && $attempt === 0 && !$wasInTx && $isReadOnly) {
+                    $link = $this->routeLink($sql);
                     if ($link) continue;
                 }
                 $this->error($e->getCode(), $e->getMessage());
@@ -619,6 +731,7 @@ class PdoDriver
                 $params[$pk] = $pv ? 1 : 0;
             }
         }
+        $wasInTx = $this->inTransaction();
         $link = $this->routeLink($sql);
         if (!$link) return false;
         $this->logSql($sql);
@@ -627,13 +740,13 @@ class PdoDriver
             try {
                 $stmt = $link->prepare($sql);
                 $stmt->execute($params);
+                $this->txAborted = false; // 同 exec()
                 // 写后粘滞：非只读语句成功执行即开启写后窗口（读你的写）
                 if (!$isReadOnly) $this->markWrite();
                 return $stmt;
             } catch (PDOException $e) {
-                if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
-                    $this->dropDeadLink($link);
-                    $link = $isReadOnly ? $this->routeLink($sql) : null;
+                if ($this->afterQueryError($link, $e) && $attempt === 0 && !$wasInTx && $isReadOnly) {
+                    $link = $this->routeLink($sql);
                     if ($link) continue;
                 }
                 $this->error($e->getCode(), $e->getMessage());
@@ -685,7 +798,7 @@ class PdoDriver
     {
         $page = max(1, $page);
         $condadd = db_cond_to_sqladd($cond, $this);
-        $orderadd = db_orderby_to_sqladd($orderby);
+        $orderadd = db_orderby_to_sqladd($orderby, $this);
         $offset = ($page - 1) * $pagesize;
         $cols = $this->selectColsSql($col);
         $sql = "SELECT $cols FROM " . $this->quoteTable($table, $this->tablepre) . " $condadd $orderadd " . $this->limitPageSql($offset, $pagesize);
@@ -705,7 +818,7 @@ class PdoDriver
     public function find_one($table, $cond = [], $orderby = [], $col = [])
     {
         $condadd = db_cond_to_sqladd($cond, $this);
-        $orderadd = db_orderby_to_sqladd($orderby);
+        $orderadd = db_orderby_to_sqladd($orderby, $this);
         $cols = $this->selectColsSql($col);
         $sql = "SELECT $cols FROM " . $this->quoteTable($table, $this->tablepre) . " $condadd $orderadd LIMIT 1";
         return $this->sql_find_one($sql);
@@ -789,7 +902,9 @@ class PdoDriver
 
     public function truncate($table)
     {
-        return FALSE !== $this->exec('TRUNCATE TABLE ' . $this->qi((string)$table));
+        // sqlite 没有 TRUNCATE 语句
+        $verb = 'sqlite' === $this->type ? 'DELETE FROM ' : 'TRUNCATE TABLE ';
+        return FALSE !== $this->exec($verb . $this->qi((string)$table));
     }
 
     public function version(): string

@@ -172,6 +172,7 @@ trait ApiVideoImportTrait
                     $origin = VideoOriginService::resolve($v, $origins);
                     if ($origin['blocked']) {
                         $skipped['origin']++;
+                        $receipt['result_status'] = 'origin_pending';
                         $ress[] = ($k + 1) . '、' . htmlspecialchars($v['vod_name'], ENT_QUOTES, 'UTF-8') . ' <font color="orange">历史来源待确认，已保留原影片和播放地址；请到视频管理的分类核对确认。</font>';
                         if ($fastOptions !== null) $receipts[] = $receipt;
                         continue;
@@ -205,10 +206,12 @@ trait ApiVideoImportTrait
                         $categoryCounts[$cid] = ($categoryCounts[$cid] ?? 0) + 1;
                         $color = 'green';
                         $des = lang('api_db_ok');
+                        if (count($cj_play_from_arr) > substr_count($arr['play_from'], '$$$') + 1) $des .= ' 线路数已达上限';
                         // 同一页后续条目必须看到刚插入的影片和最新播放组。
                         $existing_vods[$identity][$vid] = array_merge($arr, array('vid' => $vid));
                         $versionStates[$vid] = VideoVersionService::seed($arr, $owner);
                         $created[$vid] = array('vid' => $vid, 'cid' => $cid, 'tags' => $tags, 'arr' => $arr);
+                        $touched[$vid] = $vid;
                         $receipt['action_type'] = $receipt['result_status'] = 'create';
                     } else {
                         $vid = $info['vid'];
@@ -247,14 +250,14 @@ trait ApiVideoImportTrait
                                 if (empty($info[$field]) || (isset($origin['row']) && (int)($before[$sourceField] ?? 0) === (int)$info[$field])) $update[$field] = $arr[$field];
                             }
                         }
+                        // 事务内直接写仓储，补齐列宽截断避免多源合并溢出 play_from/play_server/play_note(255) 触发严格模式 1406
+                        $fitUpdate = \App\Service\Content\VideoService::fitColumns($update);
                         if ($update) {
                             if (count($update) === 1 && isset($update['create_date'])) {
                                 // 仅刷新时间戳的已有影片延后合并为 1 条 WHERE vid IN (...) UPDATE
                                 $touchDateVids[(int)$vid] = (int)$update['create_date'];
                             } else {
                                 unset($touchDateVids[(int)$vid]);
-                                // 事务内直接写仓储，补齐列宽截断避免多源合并溢出 play_from/play_server/play_note(255) 触发严格模式 1406
-                                $fitUpdate = \App\Service\Content\VideoService::fitColumns($update);
                                 if (FALSE === \App\Repository\RepositoryFactory::vod()->update(array('vid' => $vid), $fitUpdate)) {
                                     throw new \RuntimeException('视频更新失败，本页已回滚，请重试');
                                 }
@@ -275,14 +278,15 @@ trait ApiVideoImportTrait
                             }
                             $movedCategories[(int)$info['cid']] = $movedCategories[(int)$update['cid']] = true;
                         }
-                        $existing_vods[$identity][$vid] = array_merge($info, $update);
+                        self::refreshCandidate($existing_vods, $identity, $info, $fitUpdate, $matchRule);
+                        // 没有改动的影片不必清缓存，「仅新增」模式下整页都可能是这种情况
+                        if ($update) $touched[$vid] = $vid;
                     }
                     $sourceRecord = VideoOriginService::withEvidence($v, $origins);
                     $pendingOrigins[] = array('item' => $sourceRecord, 'row' => $existing_vods[$identity][$vid], 'verified' => true);
                     VideoOriginService::rememberContext($origins, $sourceRecord, $existing_vods[$identity][$vid]);
                     $receipt['vid'] = (int)$vid;
                     $receipt['cid'] = (int)($existing_vods[$identity][$vid]['cid'] ?? $cid);
-                    $touched[$vid] = $vid;
                     // 本站无对应播放器的来源整组被剔除：显式提示，避免「采集完成」却丢了播放地址
                     if (!empty($payload['dropped_from'])) {
                         $msg .= " <font color='orange'>（未配置播放器，已跳过来源：" . htmlspecialchars(implode(',', array_unique($payload['dropped_from'])), ENT_QUOTES, 'UTF-8') . '）</font>';
@@ -394,7 +398,7 @@ trait ApiVideoImportTrait
             $update += self::mergePlayUpdates($info, $payload['cj_play_from'], $payload['cj_play_url'], $payload['cj_play_server'], $payload['cj_play_note'], $config, $des, $color, $owner, $state);
         }
         foreach ($update as $field => $value) {
-            if (is_int($value) ? (int)($info[$field] ?? 0) === $value : (string)($info[$field] ?? '') === (string)$value) unset($update[$field]);
+            if (ApiImportService::fastDbSameValue($field, $info[$field] ?? '', $value)) unset($update[$field]);
         }
         return $update;
     }
@@ -426,7 +430,7 @@ trait ApiVideoImportTrait
             $row = ['vod_name'=>(string)$source['vod_name'], 'type_name'=>$source['type_name'], 'vod_id'=>(int)$source['vod_id'], 'cid'=>$cid, 'vod_time'=>$source['vod_time'] ?? '', 'vid'=>0, 'diff_fields'=>[], 'diff_snapshot'=>[]];
             if ($cid < 1 || $name === '') { $row['status']='unbound'; $result[]=$row; continue; }
             $origin = VideoOriginService::resolve($source, $origins);
-            if ($origin['blocked']) { $row['status']='unbound'; $row['reason']='历史来源待确认，请先到分类核对确认'; $result[]=$row; continue; }
+            if ($origin['blocked']) { $row['status']='origin_pending'; $row['reason']='历史来源待确认，请先到分类核对确认'; $result[]=$row; continue; }
             if (!empty($origin['row']['_manual_cid'])) $row['cid'] = $cid = (int)$origin['row']['cid'];
             $payload = self::videoRowPayload($source, $cid, $conf['vodplayer'] ?? [], ['filter'=>0]);
             $identity = self::videoIdentity($name, $cid, $rule);
@@ -439,8 +443,14 @@ trait ApiVideoImportTrait
                 $row['diff_fields'] = ApiImportService::fastDbDiffFields($info, $update);
                 $row['diff_snapshot'] = ApiImportService::fastDbDiffSnapshot($info, $update);
                 $row['status'] = $row['diff_fields'] ? 'updatable' : 'unchanged';
-                $candidates[$identity][$vid] = array_merge($info, $update);
+                self::refreshCandidate($candidates, $identity, $info, $update, $rule);
             } else {
+                if (!$payload['cj_play_from'] && !empty($payload['dropped_from'])) {
+                    // 与 importVideoData() 同一条规则：线路在本站都没有对应播放器的新片不会入库，也不参与后续条目的匹配
+                    $row['status'] = 'skip';
+                    $row['reason'] = '源站线路 ' . implode(',', array_unique($payload['dropped_from'])) . ' 在本站没有对应播放器';
+                    $result[] = $row; continue;
+                }
                 $row['status'] = 'importable'; $vid = $previewId--;
                 $candidates[$identity][$vid] = $payload['arr'] + ['vid'=>$vid];
                 $states[$vid] = VideoVersionService::seed($payload['arr'], $owner);
@@ -456,6 +466,20 @@ trait ApiVideoImportTrait
     {
         $rule = $rule ?? VideoMatchRuleService::settings(_SERVER('conf'));
         return (VideoMatchRuleService::usesCategory($rule) ? (int)$cid : 0) . ':' . $name;
+    }
+
+    /** 同页后续条目要按更新后的数据匹配：写入本条所在的桶；影片原先在别的桶（改过片名或分类）时，那一份同步更新，已不属于那里就移走。 */
+    private static function refreshCandidate(array &$buckets, string $identity, array $info, array $update, array $rule): void
+    {
+        $bucketOf = static fn(array $row): string => self::videoIdentity(self::storedVodName(htmlspecialchars_decode((string)$row['name'], ENT_QUOTES)), $row['cid'], $rule);
+        $vid = $info['vid'];
+        $row = array_merge($info, $update);
+        $old = $bucketOf($info);
+        if ($old !== $identity && isset($buckets[$old][$vid])) {
+            if ($bucketOf($row) === $old) $buckets[$old][$vid] = $row;
+            else unset($buckets[$old][$vid]);
+        }
+        $buckets[$identity][$vid] = $row;
     }
 
     /** 默认规则核对元数据冲突；自定义规则按管理员选择的条件匹配。 */
@@ -542,6 +566,7 @@ trait ApiVideoImportTrait
             $db = _SERVER('db');
             $prefix = $db->tablepre;
             if (!preg_match('/^[A-Za-z0-9_]+$/', $prefix)) throw new \RuntimeException('无效的数据表前缀');
+            $table = $db->qi($prefix . 'vod');
             // 只取轻量元数据，再按匹配 vid 取播放地址；兼容旧全角空格、NBSP 等首尾空白。
             $cidSql = implode(',', array_fill(0, count($cids), '?'));
             $categorySql = $useCategory ? "cid IN ($cidSql) AND " : '';
@@ -552,7 +577,7 @@ trait ApiVideoImportTrait
             foreach (array_chunk(array_unique($patterns), 100) as $chunk) {
                 $prefixSql = implode(' OR ', array_fill(0, count($chunk), "name LIKE ? ESCAPE '='"));
                 $params = array_merge($useCategory ? array_values($cids) : array(), $chunk);
-                $stmt = $db->prepare_execute("SELECT vid,cid,name FROM `{$prefix}vod` WHERE {$categorySql}($prefixSql)", $params);
+                $stmt = $db->prepare_execute("SELECT vid,cid,name FROM {$table} WHERE {$categorySql}($prefixSql)", $params);
                 if (!$stmt) throw new \RuntimeException('历史视频查重失败，已停止本页采集');
                 while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
                     $key = self::videoIdentity(self::storedVodName(htmlspecialchars_decode($row['name'], ENT_QUOTES)), $row['cid'], $rule);
@@ -645,11 +670,17 @@ trait ApiVideoImportTrait
             $cj_play_server_arr[] = $sourceServers[$kk] ?? '';
             $cj_play_note_arr[] = $sourceNotes[$kk] ?? '';
         }
-        $arr['play_from'] = (string)join('$$$', (array)$cj_play_from_arr);
+        // play_from 放不下的线路整条跳过（规则同 mergePlayUpdates），四个字段的分组始终一一对应；
+        // 返回的 cj_* 仍是全部线路，已有影片靠它更新自己已经存下的线路
+        $kept = array();
+        foreach ($cj_play_from_arr as $i => $source) {
+            if (self::playFromFits($kept, $source)) $kept[$i] = $source;
+        }
+        $arr['play_from'] = implode('$$$', $kept);
         // play 族入库字符闸：剔除引号/尖括号/控制字符，并在组尾 $ 与 $$$ 之间补 # 防止分隔位左移把下一组集名变成地址
-        $arr['play_url'] = xn_url_strip(self::joinPlayUrlGroups($cj_play_url_arr));
-        $arr['play_server'] = xn_url_strip((string)join('$$$', (array)$cj_play_server_arr));
-        $arr['play_note'] = xn_url_strip((string)join('$$$', (array)$cj_play_note_arr));
+        $arr['play_url'] = xn_url_strip(self::joinPlayUrlGroups(array_intersect_key($cj_play_url_arr, $kept)));
+        $arr['play_server'] = self::alignPlayMeta($kept, $cj_play_server_arr);
+        $arr['play_note'] = self::alignPlayMeta($kept, $cj_play_note_arr);
 
         return array(
             // 按 vod 列宽截断（防 SQLSTATE[22001] Data too long：actor/blurb/writer/sub 等采集字段超长）
@@ -676,15 +707,28 @@ trait ApiVideoImportTrait
         return (string)$row['name'];
     }
 
-    /**
-     * 按分集符 `#` 切分单个播放组，避免把 HTML 数字字符实体（如 `&#106;` / `&#x6a;`）里的 `#` 误切开；
-     * 普通 URL 尾部的 `&#` 或无分号的 `&#2` 仍按分集符切开，与前台 VideoService::playData() 口径保持一致。
-     * @return string[]
-     */
+    /** 与播放页同一套切集规则，见 VideoService::splitPlayEpisodes()。@return string[] */
     private static function splitPlayEpisodes(string $group): array
     {
-        $parts = preg_split('/(?<!&)#|(?<=&)#(?!(?:\d+|[xX][0-9a-fA-F]+);)/', $group);
-        return is_array($parts) ? $parts : explode('#', $group);
+        return \App\Service\Content\VideoService::splitPlayEpisodes($group);
+    }
+
+    /** play_from 列宽 255：再加一条线路是否还放得下。 */
+    private static function playFromFits(array $from, string $source): bool
+    {
+        return mb_strlen(implode('$$$', array_merge($from, array($source))), 'UTF-8') <= 255;
+    }
+
+    /**
+     * 按 $from 的线路顺序拼接 server/note：缺的补空，分组数始终与 play_from 相同；
+     * 超过列宽时从最后一条线路起清空说明，不截断分隔符。
+     */
+    private static function alignPlayMeta(array $from, array $values, int $maxLen = 255): string
+    {
+        $out = array();
+        foreach ($from as $i => $_) $out[] = (string)($values[$i] ?? '');
+        for ($i = count($out) - 1; $i >= 0 && mb_strlen(implode('$$$', $out), 'UTF-8') > $maxLen; $i--) $out[$i] = '';
+        return xn_url_strip(\App\Service\Content\VideoService::fitText(implode('$$$', $out), $maxLen));
     }
 
     /** 与 VideoService::playData() 一致的单集地址提取 */
@@ -964,27 +1008,38 @@ trait ApiVideoImportTrait
     {
         if (strpos(',' . ($config['uprule'] ?? ''), 'a') === false || !$cj_play_from_arr) return array();
         $from = empty($info['play_from']) ? array() : explode('$$$', $info['play_from']);
-        $urls = explode('$$$', $info['play_url']);
-        $servers = explode('$$$', $info['play_server']);
-        $notes = explode('$$$', $info['play_note']);
+        // 组尾 `$#` 里的 `#` 是 joinPlayUrlGroups() 拼接时补的，不算内容，否则每次都会被当成地址有变化
+        $urls = array_map(static fn($group) => str_ends_with($group, '$#') ? substr($group, 0, -1) : $group, explode('$$$', (string)$info['play_url']));
+        $servers = explode('$$$', (string)$info['play_server']);
+        $notes = explode('$$$', (string)$info['play_note']);
         $changed = false;
         foreach ($cj_play_from_arr as $k => $source) {
             if ($source === '') { $des .= lang('api_play_err'); continue; }
             $url = xn_url_strip($cj_play_url_arr[$k] ?? '');
+            // 源站这次没给地址：不新增空线路，已有线路的地址和版本归属都保持原样
+            if ($url === '') { $des .= lang('api_code_nup'); continue; }
             // 依据当前播放组查找；即使两个来源地址相同，也应保留各自的线路。
             $index = array_search($source, $from, true);
+            // 放不下的新线路整条跳过，保持 play_from 与 play_url 分组严格对齐，也不登记归属
+            if ($index === false && !self::playFromFits($from, $source)) { $des .= ' 线路数已达上限'; continue; }
+            $current = $index === false ? '' : ($urls[$index] ?? '');
             $groupState = $versionState['groups'][$source] ?? array();
             // 即使地址未变，也要认领完全一致的历史入口，后续换链才能按来源更新。
-            $versions = VideoVersionService::merge($index === false ? '' : ($urls[$index] ?? ''), $url, $owner, $groupState);
+            $versions = VideoVersionService::merge($current, $url, $owner, $groupState);
             if ($groupState) $versionState['groups'][$source] = $groupState;
             else unset($versionState['groups'][$source]);
+            // 先算出合并后的地址，和现有地址不同才算更新
+            if ($url === $current) {
+                $merged = $current;
+            } elseif ($versions !== null) {
+                $merged = $versions;
+            } elseif (($config['urlrole'] ?? 0) == 1) {
+                $entries = array_merge(self::splitPlayEpisodes($current), self::splitPlayEpisodes($url));
+                $merged = implode('#', array_unique(array_filter($entries, static fn($entry) => $entry !== '')));
+            } else {
+                $merged = $url;
+            }
             if ($index === false) {
-                // play_from 列宽 varchar(255)：若追加新线路会超宽则跳过，保持 play_from 与 play_url 分组严格对齐
-                $nextFrom = implode('$$$', array_merge($from, array($source)));
-                if (mb_strlen($nextFrom, 'UTF-8') > 255) {
-                    $des .= ' 线路数已达上限';
-                    continue;
-                }
                 $index = count($from);
                 $from[$index] = $source;
                 $urls[$index] = $url;
@@ -993,13 +1048,8 @@ trait ApiVideoImportTrait
                 $changed = true;
                 $color = 'green';
                 $des .= lang('api_code_ok');
-            } elseif ($url !== '' && $url !== ($urls[$index] ?? '')) {
-                if ($versions !== null) {
-                    $url = $versions;
-                } elseif (($config['urlrole'] ?? 0) == 1) {
-                    $url = implode('#', array_unique(array_merge(explode('#', $urls[$index] ?? ''), explode('#', $url))));
-                }
-                $urls[$index] = $url;
+            } elseif ($merged !== $current) {
+                $urls[$index] = $merged;
                 $changed = true;
                 $color = 'green';
                 $des .= lang('api_code_up');
@@ -1008,25 +1058,6 @@ trait ApiVideoImportTrait
             }
         }
         if (!$changed) return array();
-        // 旧数据可能省略末尾空 server/note，逐组补齐以免追加线路后错位；server/note 超 255 时清空过长分段避免 1406 错位。
-        $aligned = static function (array $values, int $maxLen = 0) use ($from): string {
-            $out = array();
-            foreach ($from as $i => $_) $out[] = (string)($values[$i] ?? '');
-            $joined = implode('$$$', $out);
-            if ($maxLen > 0 && mb_strlen($joined, 'UTF-8') > $maxLen) {
-                // 逐项缩短尾部冗余说明直至整体落入列宽，同时保留分组数一致
-                for ($i = count($out) - 1; $i >= 0 && mb_strlen($joined, 'UTF-8') > $maxLen; $i--) {
-                    if ($out[$i] !== '') {
-                        $out[$i] = '';
-                        $joined = implode('$$$', $out);
-                    }
-                }
-                if (mb_strlen($joined, 'UTF-8') > $maxLen) {
-                    $joined = \App\Service\Content\VideoService::fitText($joined, $maxLen);
-                }
-            }
-            return $joined;
-        };
         $alignedUrls = array();
         foreach ($from as $i => $_) {
             $alignedUrls[] = (string)($urls[$i] ?? '');
@@ -1034,8 +1065,8 @@ trait ApiVideoImportTrait
         return array(
             'play_from' => implode('$$$', $from),
             'play_url' => xn_url_strip(self::joinPlayUrlGroups($alignedUrls)),
-            'play_server' => xn_url_strip($aligned($servers, 255)),
-            'play_note' => xn_url_strip($aligned($notes, 255)),
+            'play_server' => self::alignPlayMeta($from, $servers),
+            'play_note' => self::alignPlayMeta($from, $notes),
         );
     }
 }

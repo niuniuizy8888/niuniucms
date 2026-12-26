@@ -70,6 +70,15 @@ class AddonService
     );
 
     /**
+     * 前台主题模板能用的钩子名前缀（见 inlineHookMarkers 的模板模式）。主题可以在后台编辑、也可以从商店下载，
+     * 只放行页面视图钩子，其余（admin_、model_、route_、core_、api_、install_、index_ 等）一律不展开，
+     * 否则主题里写一行标记，就能让后台或模型层的插件代码在前台请求里执行。
+     */
+    private const THEME_HOOK_PREFIXES = array(
+        'head_', 'foot_', 'player_', 'vod_', 'art_', 'list_', 'cate_', 'search_', 'tag_', 'page_', 'user_', 'nav_', 'sidebar_', 'tpl_',
+    );
+
+    /**
      * 编译管线主入口：按「源 mtime + overwrite mtime + hook/overwrite 签名 + 代际号 + 禁用开关」判定失效，
      * 失效则 编译(hook 内联/overwrite 替换) → 模板 include 展开 → 压缩 → 产物语法闸 后写缓存；
      * 产物坏时沿用旧产物，无旧产物降级为合法空产物（不推进签名、每请求重试）。
@@ -938,7 +947,7 @@ class AddonService
         $r = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $r);
         $r = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $r);
         try {
-            $incFindings = \App\Service\System\LexicalSafetyService::scanTemplate($r);
+            $incFindings = \App\Service\System\LexicalSafetyService::scanTemplate($r, true); // {php} 块由 _file() 按 tpl_allow_php 剥除或编译
             if (!empty($incFindings)) {
                 if (function_exists('xn_log')) {
                     $first = $incFindings[0];
@@ -1653,6 +1662,7 @@ class AddonService
      *  - $templateMode=true（view::_file 模板管线）：仅在 T_INLINE_HTML token 内展开 `<!--{hook ...}-->`，
      *    绝不跨 PHP 字符串字面量匹配 `// hook`；替换结果两侧固定补空格（空替换回 `' '` 而非 `''`），
      *    彻底阻断 `<<!--{hook x.php}-->?php` 删除注释后拼接重组出 `<?php` 的沙箱绕过。
+     *    钩子名必须以 THEME_HOOK_PREFIXES 里的前缀开头，其余标记换成一个空格；钩子内容里嵌套的标记同样受限。
      *  - $templateMode=false（PHP 源码 includeFile 管线）：仅在 T_INLINE_HTML 内展开 `<!--{hook ...}-->`
      *    并在 T_COMMENT 内展开 `// hook`，同样保护字符串字面量且补空格防相邻字符重组。
      */
@@ -1683,9 +1693,9 @@ class AddonService
                     if (empty($addonsPaths)) {
                         $next = preg_replace('#<!--\{hook\s+(.*?)\}-->#', ' ', $text);
                     } else {
-                        $next = preg_replace_callback('#<!--\{hook\s+(.*?)\}-->#', static function (array $m): string {
+                        $next = preg_replace_callback('#<!--\{hook\s+(.*?)\}-->#', static function (array $m) use ($templateMode): string {
                             $name = trim((string)$m[1]);
-                            if ($name === '' || preg_match('#\s#', $name)) {
+                            if ($name === '' || preg_match('#\s#', $name) || ($templateMode && !self::themeHookAllowed($name))) {
                                 return ' ';
                             }
                             $res = self::compileSourceFileCallback(array($m[0], '@html@' . $name));
@@ -1713,6 +1723,15 @@ class AddonService
             }
         }
         return $s;
+    }
+
+    /** 前台主题模板能否展开这个钩子：前缀白名单，默认拒绝 */
+    private static function themeHookAllowed(string $name): bool
+    {
+        foreach (self::THEME_HOOK_PREFIXES as $prefix) {
+            if (str_starts_with($name, $prefix)) return true;
+        }
+        return false;
     }
 
     /**

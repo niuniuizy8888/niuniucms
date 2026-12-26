@@ -35,11 +35,14 @@ spl_autoload_register(function (string $class): void {
     }
 });
 
-function_exists('ini_set') and ini_set('display_errors', DEBUG ? '1' : '0');
+// 只有 DEBUG=1 回显错误；2 是线上调试，错误只写日志
+function_exists('ini_set') and ini_set('display_errors', 1 == DEBUG ? '1' : '0');
+// 异常栈会整段写进 php_fatal / debug_error 日志：不记录实参，否则栈帧里的口令、密钥以明文落盘
+function_exists('ini_set') and 1 != DEBUG and ini_set('zend.exception_ignore_args', '1');
 error_reporting(DEBUG ? E_ALL : 0);
 $starttime = microtime(1);
 $time = time();
-define('IN_CMD', !empty($_SERVER['SHELL']) || empty($_SERVER['REMOTE_ADDR']));
+!defined('IN_CMD') and define('IN_CMD', !empty($_SERVER['SHELL']) || empty($_SERVER['REMOTE_ADDR'])); // plugin.php 会先定义
 if (IN_CMD) {
     !isset($_SERVER['REMOTE_ADDR']) and $_SERVER['REMOTE_ADDR'] = '';
     !isset($_SERVER['REQUEST_URI']) and $_SERVER['REQUEST_URI'] = '';
@@ -135,7 +138,7 @@ empty($conf['log_path']) and $conf['log_path'] = './';
 $_SERVER['conf'] = $conf;
 $ip = ip();
 $longip = bull_longip();
-$useragent = _SERVER('HTTP_USER_AGENT');
+$useragent = (string)_SERVER('HTTP_USER_AGENT', '');
 !isset($lang) and $lang = array();
 $errno = 0;
 $errstr = '';

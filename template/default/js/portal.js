@@ -47,6 +47,14 @@
     }, 300);
   });
 
+  // ---- 返回上一页（带 data-nn-back 的链接，如 404 页）：没有上一页时（新标签页打开）照 href 走 ----
+  document.addEventListener('click', function(e) {
+    var back = e.target && e.target.closest ? e.target.closest('[data-nn-back]') : null;
+    if (!back || window.history.length < 2) return;
+    e.preventDefault();
+    window.history.back();
+  });
+
   document.addEventListener('DOMContentLoaded', function() {
 
     // search count fill (from search.html: $('.hl-total').html('{$num}'))

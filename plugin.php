@@ -55,6 +55,9 @@ exit(0);
  */
 function plugin_cli_boot($ROOT)
 {
+    // core.php、runtime.php、kv.php 在文件顶层给这些变量赋值，别处用 global 读取。网页入口在全局作用域引入它们，
+    // 这里是在函数里：不声明就都是局部变量，setting_set() 会把读不到的整档设置当成空档写回库，多层缓存也不生效
+    global $conf, $db, $cache, $g_multi_cache, $g_setting, $g_website, $runtime, $errno, $errstr;
     define('DEBUG', 0);
     define('IN_CMD', 1);
     define('APP_PATH', $ROOT);
@@ -66,10 +69,12 @@ function plugin_cli_boot($ROOT)
         if (substr($conf[$p] ?? '', 0, 2) == './') $conf[$p] = APP_PATH . $conf[$p];
     }
     $_SERVER['conf'] = $conf;
-    $GLOBALS['conf'] = $conf;
     require $ROOT . 'core/App.php';
     App::set('conf', $conf);
     include $ROOT . 'core/core.php'; // func 全模块 + db 层（PdoDriver/QueryBuilder）一站式装配
+    // core.php 会把 database.php 和容器环境变量 NN_REDIS_* 并进 $conf，三处都要是合并后的这一份
+    $_SERVER['conf'] = $conf;
+    App::set('conf', $conf);
     spl_autoload_register(function (string $class): void {
         // 第 2 轮 U-6：与 core/core.php 同口径的类名严格校验（段式标识符，拒绝 ../NUL 等）
         $class = ltrim($class, '\\');
@@ -175,7 +180,8 @@ function plugin_cli_lifecycle($ROOT, $cmd, $dir)
 /**
  * 远程海报缩略图批量生成（R7-P09）。
  * 用法：php plugin.php thumbs [数量上限，默认 500]
- * 说明：仅处理 pic 为 http(s) 的 vod 行；已生成则跳过（幂等）；单张失败只计数不中断；
+ * 说明：仅处理 pic 为 http(s) 的 vod 行；单张失败只计数不中断。数量上限只计真正去生成的张数，
+ *       已有缩略图的行直接走过，定时重复执行会接着往后做，直到整个片库；
  *       出站经 outbound_url_safe + finfo MIME + 体积上限 + GD 缩放，失败原样回退远程图。
  * 属主：请以站点属主运行（su www -s /bin/bash -c '...'），避免 root 属主文件。
  */
@@ -184,21 +190,26 @@ function plugin_cli_thumbs($ROOT, $arg1)
     plugin_cli_boot($ROOT);
     $limit = ctype_digit((string)$arg1) ? max(1, intval($arg1)) : 500;
     $repo = \App\Repository\RepositoryFactory::vod();
-    $page = 1; $processed = 0; $ok = 0; $fail = 0; $skip = 0; $seen = array(); $hostFails = array(); $skipHosts = array();
+    $lastVid = 0; $processed = 0; $ok = 0; $fail = 0; $skip = 0; $exists = 0; $hostFails = array(); $skipHosts = array();
     echo "thumbs: limit={$limit}\n";
     while ($processed < $limit) {
-        $rows = $repo->find(array('pic' => array('LIKE' => 'http')), array('vid' => 1), $page, 100, 'vid', array('vid', 'pic'));
+        // 每次运行都要从头走过已有缩略图的行，所以按 vid 接着取，不用越翻越慢的页码
+        $rows = $repo->find(array('vid' => array('>' => $lastVid), 'pic' => array('LIKE' => 'http')), array('vid' => 1), 1, 100, 'vid', array('vid', 'pic'));
         if (empty($rows)) break;
         foreach ($rows as $row) {
-            $vid = intval($row['vid']);
-            if (isset($seen[$vid])) continue;
-            $seen[$vid] = 1;
             if ($processed >= $limit) break 2;
-            $processed++;
-            $pic = (string)($row['pic'] ?? '');
+            $vid = $lastVid = intval($row['vid']);
+            $pic = trim((string)($row['pic'] ?? ''));
+            if (0 !== stripos($pic, 'http')) continue; // LIKE 是包含匹配，站内地址的参数里也可能有 http
             $host = strtolower((string)parse_url($pic, PHP_URL_HOST));
+            if (\App\Service\System\ThumbnailService::hasThumb($pic)) {
+                $exists++;
+                $hostFails[$host] = 0; // 仍算一次成功：否则零星失败的几张会在下次运行时连成一串，误触发下面的熔断
+                continue;
+            }
             // 熔断：同一图床连续失败达阈值即跳过其剩余条目，避免被不可达图床拖垮整批
             if ($host !== '' && isset($skipHosts[$host])) { $skip++; continue; }
+            $processed++;
             $rel = \App\Service\System\ThumbnailService::generate($pic);
             if ($rel) {
                 $ok++; echo '.'; content_cache_delete('vod_', $vid);
@@ -213,9 +224,8 @@ function plugin_cli_thumbs($ROOT, $arg1)
             if (0 === $processed % 50) echo "  {$processed} (ok={$ok} fail={$fail} skip={$skip})\n";
             usleep(80000); // 温和节流，避免对第三方图床突发压测
         }
-        $page++;
     }
-    echo "\nthumbs done: processed={$processed} ok={$ok} fail={$fail} skip={$skip}\n";
+    echo "\nthumbs done: processed={$processed} ok={$ok} fail={$fail} skip={$skip} exists={$exists}\n";
 }
 
 /**

@@ -13,35 +13,22 @@ class StorageService
     const MAX_DIM = 10000;
     const ALLOWED_IMAGETYPES = array(IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_GIF, IMAGETYPE_WEBP);
 
-    /**
-     * 校验真实图片头与像素上限（不依赖 fileinfo，同时拦截非图/SVG/像素炸弹）
-     */
-    private static function isValidImageFile(string $path): bool
-    {
-        $info = @getimagesize($path);
-        if (!is_array($info) || empty($info[0]) || empty($info[1]) || empty($info[2])) {
-            return false;
-        }
-        $w = (int)$info[0];
-        $h = (int)$info[1];
-        if ($w < 1 || $h < 1 || $w > self::MAX_DIM || $h > self::MAX_DIM || ((float)$w * (float)$h) > self::MAX_PIXELS) {
-            return false;
-        }
-        return in_array((int)$info[2], self::ALLOWED_IMAGETYPES, true);
-    }
+    private const IMAGE_EXT = array(IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_GIF => 'gif', IMAGETYPE_WEBP => 'webp');
 
-    private static function isValidImageBinary(string $binary): bool
+    /**
+     * 校验真实图片头与像素上限（不依赖 fileinfo，同时拦截非图/SVG/像素炸弹），返回真实格式对应的扩展名。
+     * 落盘文件名一律用它：PNG 改名成 .jpg 上传时，按原名保存会让服务器给出错误的图片类型。
+     * @param array|false $info getimagesize() 或 getimagesizefromstring() 的结果
+     * @return string 不是允许的图片时为空串
+     */
+    private static function imageExt($info): string
     {
-        $info = @getimagesizefromstring($binary);
-        if (!is_array($info) || empty($info[0]) || empty($info[1]) || empty($info[2])) {
-            return false;
-        }
-        $w = (int)$info[0];
-        $h = (int)$info[1];
+        $w = (int)($info[0] ?? 0);
+        $h = (int)($info[1] ?? 0);
         if ($w < 1 || $h < 1 || $w > self::MAX_DIM || $h > self::MAX_DIM || ((float)$w * (float)$h) > self::MAX_PIXELS) {
-            return false;
+            return '';
         }
-        return in_array((int)$info[2], self::ALLOWED_IMAGETYPES, true);
+        return self::IMAGE_EXT[(int)($info[2] ?? 0)] ?? '';
     }
 
     /**
@@ -99,7 +86,8 @@ class StorageService
             error_log('storage: mime probe unavailable (fileinfo missing), relying on getimagesize verification');
         }
         // 落盘前校验图片头与像素上限（独立于 fileinfo，且防止先落入 upload/ 再校验）
-        if (!self::isValidImageFile((string)$file['tmp_name'])) {
+        $ext = self::imageExt(@getimagesize((string)$file['tmp_name']));
+        if ($ext === '') {
             return false;
         }
 
@@ -131,7 +119,7 @@ class StorageService
     /**
      * 保存二进制数据（base64 解码后写入）
      * @param string $binary 原始二进制数据
-     * @param string $ext 文件扩展名（jpg/png/gif/webp）
+     * @param string $ext 调用方声明的扩展名，须在白名单内；保存时用图片真实格式对应的扩展名
      * @param string $subdir 子目录（如 ad）
      * @return array|false ['path'=>相对路径,'url'=>访问URL]
      */
@@ -143,9 +131,7 @@ class StorageService
         if ($subdir !== '' && !preg_match('/^[a-zA-Z0-9_-]{1,32}$/', $subdir)) {
             return false;
         }
-        $ext = strtolower($ext);
-        if ($ext === 'jpeg') $ext = 'jpg';
-        if (!in_array($ext, self::ALLOWED_EXT, true)) {
+        if (!in_array(strtolower($ext), self::ALLOWED_EXT, true)) {
             return false;
         }
         if (function_exists('finfo_open')) {
@@ -158,7 +144,8 @@ class StorageService
         } else {
             error_log('storage: mime probe unavailable (fileinfo missing), relying on getimagesizefromstring verification');
         }
-        if (!self::isValidImageBinary($binary)) {
+        $ext = self::imageExt(@getimagesizefromstring($binary));
+        if ($ext === '') {
             return false;
         }
 

@@ -33,7 +33,7 @@
                                 <option value="2" <?php echo (($cate_type ?? 1) == 2) ? 'selected' : ''; ?>>单页（独立内容页）</option>
                             </select>
                         </div>
-                        <div class="col-md-6" id="parent_box">
+                        <div class="col-md-6" id="parent_box" style="display:<?php echo (($cate_type ?? 1) == 2) ? 'none' : 'block'; ?>;">
                             <label class="form-label">上级分类</label>
                             <select name="category" class="form-control">
                                 <option value="0" selected>顶级分类</option>

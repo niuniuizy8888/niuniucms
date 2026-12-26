@@ -1,15 +1,23 @@
 <?php
 !defined('DEBUG') and exit('Access Denied.');
-$cacheKey = "page_tag_" . md5(page_cache_uri_key($_SERVER['REQUEST_URI']) . '_u' . intval($uid) . '_g' . $gid . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
-$cacheKey .= '_access' . \App\Service\Content\ContentVisibilityService::fingerprint();
-if (page_cache_start($cacheKey)) return;
 
 // hook route_tag_start.php
 
 $action = param(1);
+$tagPage = max(1, intval(param(2, 1)));
+// 超过上限的页码直接 404（不查库、不碰缓存），不再钳到末页重复输出
+if ($tagPage > max(1, intval($conf['listsize'] ?? 50))) {
+    http_response_code(404);
+    include _include(APP_PATH . '404.html');
+    return;
+}
+// 页面级缓存 1800s（仅 DEBUG=0 线上模式启用）。键只由校验过的参数组成，无关的查询参数不会生成新键（同 vod.php / art.php）
+$cacheKey = "page_tag_" . md5(('list' === $action ? 'list' : intval(param(1, 0))) . '_p' . $tagPage . '_u' . intval($uid) . '_g' . $gid . '_r' . ($conf['url_rewrite_on'] ?? 0) . '_j' . ($json ? 1 : 0));
+$cacheKey .= '_access' . \App\Service\Content\ContentVisibilityService::fingerprint();
+if (page_cache_start($cacheKey)) return;
 switch ($action) {
     case 'list':
-        $data = \App\Service\Front\TagService::buildList(intval(param(2, 1)), $conf);
+        $data = \App\Service\Front\TagService::buildList($tagPage, $conf);
         if (!($data['found'] ?? false)) {
             http_response_code(404);
             include _include(APP_PATH . '404.html');
@@ -22,7 +30,8 @@ switch ($action) {
         $_SESSION['page'] = $page;
         $_SESSION['pagesize'] = $pagesize;
         $_SESSION['page_url'] = $page_url;
-        $tagListCanon = str_replace('{page}', (string)intval($page), (string)$page_url);
+        // 第 1 页的规范地址不带页码（同 route_list_page()）
+        $tagListCanon = intval($page) > 1 ? str_replace('{page}', (string)intval($page), (string)$page_url) : url($conf['route']['tag'] . '-list');
         \App\Service\Front\SeoService::apply($conf['seo']['tag_list'], [
             'page' => $page,
             'sitename' => $conf['sitename'],
@@ -44,10 +53,7 @@ switch ($action) {
         }
         break;
     default:
-        // 发布前检查修复（C-3）：深分页钳制（route/list.php 同款）
-        // 超过上限的页码直接 404（不查库），不再钳到末页重复输出
-        $tagPage = max(1, intval(param(2, 1)));
-        $data = $tagPage > max(1, intval($conf['listsize'] ?? 50)) ? array('found' => false) : \App\Service\Front\TagService::buildDetail(intval(param(1, 0)), $tagPage, $conf);
+        $data = \App\Service\Front\TagService::buildDetail(intval(param(1, 0)), $tagPage, $conf);
         if (!($data['found'] ?? false)) {
             http_response_code(404);
             include _include(APP_PATH . '404.html');
@@ -56,7 +62,8 @@ switch ($action) {
         extract($data);
         $index_page = index_page($page_url, $num, $page, $pagesize);
         $_SESSION['cid'] = 0;
-        $tagDetailCanon = str_replace('{page}', (string)intval($page), (string)$page_url);
+        // 第 1 页的规范地址就是标签自己的链接
+        $tagDetailCanon = intval($page) <= 1 && !empty($tags['url']) ? (string)$tags['url'] : str_replace('{page}', (string)intval($page), (string)$page_url);
         \App\Service\Front\SeoService::apply($conf['seo']['tag'], [
             'name' => $tags['name'],
             'page' => $page,

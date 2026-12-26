@@ -69,11 +69,13 @@ class TagFlowService
         }
 
         $tagTbl = $db->qi($db->tablepre . 'tag');
+        $qTagid = $db->qi('tagid');
+        $qName = $db->qi('name');
         $tagMap = array(); // lowerName => ['tagid'=>int, 'name'=>string]
-        $fetchNames = static function (array $names) use ($db, $tagTbl, &$tagMap): void {
+        $fetchNames = static function (array $names) use ($db, $tagTbl, $qTagid, $qName, &$tagMap): void {
             foreach (array_chunk(array_values($names), 200) as $chunk) {
                 $marks = implode(',', array_fill(0, count($chunk), '?'));
-                $st = $db->prepare_execute("SELECT `tagid`, `name` FROM {$tagTbl} WHERE `name` IN ({$marks}) ORDER BY `tagid` ASC", $chunk);
+                $st = $db->prepare_execute("SELECT {$qTagid}, {$qName} FROM {$tagTbl} WHERE {$qName} IN ({$marks}) ORDER BY {$qTagid} ASC", $chunk);
                 if (!$st) continue;
                 foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $r) {
                     $n = (string)$r['name'];

@@ -15,9 +15,8 @@
 	  （登录会话落 MySQL nncms_session、匿名会话落 Redis）；否则 ⇒ new Handler\BullSessionHandler()（纯 MySQL）。
 	自定义处理器抛错时，回退 PHP 内置 \SessionHandler（文件存储）。
 	✅ Handler\RedisBullSessionHandler（历史 Redis-only 形态，被 DualSessionHandler 取代）已在
-	  「死代码清理轮」核验后删除：全仓 0 实例化、无动态实例化、无继承关系、无插件 hook 指向它；
-	  原文件可从 /root/cleanup-deadfiles-* 快照恢复。本节旧文案「优先使用它、降级用 BullSessionHandler」
-	  与实现不符，已一并更正。
+	  「死代码清理轮」核验后删除：全仓 0 实例化、无动态实例化、无继承关系、无插件 hook 指向它。
+	  本节旧文案「优先使用它、降级用 BullSessionHandler」与实现不符，已一并更正。
 
 	- 会话存储：Redis（DB 号由 config 的 multi.cache redis 层决定）+ MySQL 双写
 	- 持久连接：pconnect + persistent_id 减少 TCP 握手

@@ -26,16 +26,17 @@ class CategoryService
         if (empty($cate['category'])) {
             return array('found' => false, 'reason' => 'data_malformation');
         }
+        // 先查阅读权限再跳转（同 ListService::build）：跳转地址里就是单页标识，不能告诉无权查看的访客
+        $visibleCids = \App\Service\Content\ContentVisibilityService::categoryIds();
+        if (!in_array(intval($cid), $visibleCids, TRUE)) {
+            return array('found' => false, 'reason' => 'forbidden', 'cid' => intval($cid), 'cate' => $cate);
+        }
         // 单页栏目没有频道内容，cates-<cid> 只会渲染一个空频道页；跳到它自己的 page-<标识> 地址
         if (2 === intval($cate['category']) && '' !== trim((string)($cate['seo_des'] ?? ''))) {
             return array('found' => false, 'reason' => 'redirect', 'url' => (string)($cate['url'] ?? ''));
         }
 
         $cup = $cate['cup'] ?? 0;
-        $visibleCids = \App\Service\Content\ContentVisibilityService::categoryIds();
-        if (!in_array(intval($cid), $visibleCids, TRUE)) {
-            return array('found' => false, 'reason' => 'forbidden', 'cid' => intval($cid), 'cate' => $cate);
-        }
         $sonlist = $cate_nav[$cid]['sonlist'] ?? null;
         if (!is_array($sonlist) || empty($sonlist)) {
             // 频道本身 nav_display=0 时不在 $cate_nav 中，仍从 $catelist 收集可读直属子栏目
@@ -67,8 +68,8 @@ class CategoryService
 
     /**
      * 图文分类页装配：$hit 在白名单（hits/hits_day/hits_week/hits_month）时走
-     * QueryService::rankChannelArtByHit 排行取数（非 hits 维度 $num 取 ranked 总数；
-     * hits 维度取分类文章数并以 pagesize*listsize 封顶），否则走 channelArtListByCids
+     * QueryService::rankChannelArtByHit 排行取数（非 hits 维度 $num 取 ranked 总数，
+     * hits 维度取分类文章数，都以 pagesize*listsize 封顶），否则走 channelArtListByCids
      * 普通列表（含子分类 $cidarr）。
      * items/arrlistall 等均为渲染数据；⚠ 模板 {$var} 输出层不转义（红线 §二.4），行数据源自库内已转义口径。
      * @param int $cid 分类 ID
@@ -99,7 +100,7 @@ class CategoryService
             $arrlistall = \App\Service\Content\CateService::channelArtCache($cid, $pagesize);
             $cate['arts'] = intval(\App\Service\Content\ArtService::countByCid($cidarr));
             if ('hits' != $hit) {
-                $num = $ranked['total'];
+                $num = min(intval($ranked['total']), $pagesize * max(1, intval($conf['listsize'] ?? 50)));
             } else {
                 $num = $cate['arts'] > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $cate['arts'];
             }
@@ -138,7 +139,7 @@ class CategoryService
 
     /**
      * 视频分类页装配：与 buildArt 同构——$hit 在白名单走 rankChannelVideoByHit 排行
-     * （非 hits 维度 $num 取 ranked 总数；hits 维度取分类视频数并以 pagesize*listsize 封顶），
+     * （非 hits 维度 $num 取 ranked 总数，hits 维度取分类视频数，都以 pagesize*listsize 封顶），
      * 否则 channelVideoListByCids 普通列表（含子分类 $cidarr）。
      * @param int $cid 分类 ID
      * @param int $page 页码
@@ -168,7 +169,7 @@ class CategoryService
             $arrlistall = \App\Service\Content\CateService::channelVideoCache($cid, $pagesize);
             $cate['videos'] = intval(\App\Service\Content\VideoService::countByCid($cidarr));
             if ('hits' != $hit) {
-                $num = $ranked['total'];
+                $num = min(intval($ranked['total']), $pagesize * max(1, intval($conf['listsize'] ?? 50)));
             } else {
                 $num = $cate['videos'] > $pagesize * $conf['listsize'] ? $pagesize * $conf['listsize'] : $cate['videos'];
             }

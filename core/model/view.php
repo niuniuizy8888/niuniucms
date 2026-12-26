@@ -186,7 +186,14 @@ function _file($srcfile)
         if ($allow_tpl_php && '' === $tplGateWhy) {
             $s = preg_replace('#\{php\}(.*?)\{\/php\}#s', '<?php \\1 ?>', $s);
         }
-        $s = preg_replace_callback('#\{block\:([a-zA-Z_]\w*)\040?([^\r\n\}]*?)\}(.*?){\/block}#s', 'process_block', $s);
+        // 属性值里可以有成对的花括号（title="{$cate.name}"），不能在第一个 } 处就当标签结束。属性按字面量传给 block 函数：
+        // 生成的调用语句先换成占位符，后面几轮标签替换碰不到它，第 5 步之前再还原，否则引号里的 {$...}、{if:...} 会被改写成语法错误
+        $blockCalls = array();
+        $s = preg_replace_callback(
+            '#\{block\:([a-zA-Z_]\w*)\040?((?>"(?:[^"\r\n{}]++|\{[^"\r\n{}]*+\})*+"|[^\r\n\}])*?)\}(.*?)\{\/block\}#s',
+            static function (array $m) use (&$blockCalls): string { return process_block($m, $blockCalls); },
+            $s
+        );
         while (preg_match('#\{loop\:\$' . $reg_arr . '(?:\040\$[a-zA-Z_]\w*){1,2}\}.*?\{\/loop\}#s', $s))
             $s = preg_replace_callback('#\{loop\:(\$' . $reg_arr . '(?:\040\$[a-zA-Z_]\w*){1,2})\}(.*?)\{\/loop\}#s', 'process_loop', $s);
         while (preg_match('#\{if\:[^\r\n\}]+\}.*?\{\/if\}#s', $s))
@@ -198,6 +205,7 @@ function _file($srcfile)
             $s = preg_replace('#\{\@([^\}]+)\}#', '<?php echo(\\1); ?>', $s);
         }
         $s = preg_replace_callback('#\{(\$' . $reg_arr . ')\}#', 'process_vars', $s);
+        $blockCalls && $s = strtr($s, $blockCalls);
         // 5) 压缩处理在插件 hook 内联与最终语法闸之前完成：仅对 T_INLINE_HTML 段做空白与注释压缩，绝不跨越 PHP 标签边界
         $ext = file_ext($tmpfile);
         $is_html = in_array($ext, array('htm', 'html'), true);
@@ -520,7 +528,7 @@ function process_inc_body($s, $tplScope = false)
     try {
         if (class_exists('\App\Service\System\TemplateService')
             && class_exists('\App\Service\System\LexicalSafetyService')) {
-            $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s);
+            $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s, true); // {php} 块由 _file() 按 tpl_allow_php 剥除或编译
             if (!empty($findings)) {
                 if (function_exists('xn_log')) {
                     $first = $findings[0];
@@ -570,7 +578,7 @@ function view_tpl_body_gate($s)
         }
         // 主体模板只按词法扫描（与编译产物同口径）拦截；旧版正则规则对存量/商店主题误报较多
         // （例如 MacCMS 风格 {:func()} 在本引擎里只是字面文本、不会被编译执行），只记日志不拦截，避免整页被停。
-        $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s);
+        $findings = \App\Service\System\LexicalSafetyService::scanTemplate($s, true); // {php} 块由 _file() 按 tpl_allow_php 剥除或编译
         if (empty($findings)) {
             $legacy = \App\Service\System\TemplateService::legacyRegexFindings($s);
             if (!empty($legacy) && function_exists('xn_log')) {
@@ -652,7 +660,13 @@ function view_tpl_conf($conf = null)
     if (!file_exists($tpl_file)) $tpl_file = APP_PATH . 'template/default/html/' . $filename; 
     return file_get_contents($tpl_file);
 }*/
-function process_block($matches)
+/**
+ * 编译 `{block:名称 属性="值"}...{/block}`：开头是给 $data 赋值的 block_* 调用，结尾 unset。属性值是字面量，其中的模板标签不求值。
+ * @param array $matches preg 捕获数组：[1]=block 名、[2]=属性串、[3]=块内容
+ * @param array|null $stash 传入数组时，调用语句以「占位符 => 代码」存进去，返回值里只留占位符，由调用方在标签全部编译完后还原
+ * @return string
+ */
+function process_block($matches, &$stash = null)
 {
     // hook model_view_process_block_start.php
 
@@ -677,6 +691,11 @@ function process_block($matches)
     $before .= '<?php $data = ' . $func_str . ' ?>';
     $after .= '<?php unset($data); ?>'; 
     // hook model_view_process_block_end.php
+    if (is_array($stash)) {
+        $mark = 'NNBLOCK' . bin2hex(random_bytes(12)) . 'END';
+        $stash[$mark] = $before;
+        $before = $mark;
+    }
     return $before . $s . $after;
 }
 /**

@@ -325,7 +325,11 @@ class AttachmentJobService
                         if(!$asset) $asset=AttachmentService::transfer($item['source'],$o['target'],$c,null,!empty($o['redownload']),$id);
                         $ok=$item['kind']==='asset' || self::apply($item,$asset);
                     }
-                    if($ok && $o['target']==='ftp' && !$o['keep_local']) AttachmentService::cleanupLocal($asset);
+                    if($ok && $o['target']==='ftp' && !$o['keep_local']) {
+                        // 内容里的地址已经换好；本地副本没删掉只是多占空间，不能把这一项记成失败
+                        try { AttachmentService::cleanupLocal($asset); }
+                        catch(\Throwable $e) { LoggerService::channel('attachment_error',LoggerService::LEVEL_WARN,'attachment item #'.$item['id'].' local cleanup deferred: '.$e->getMessage()); }
+                    }
                     $reused=$ok&&$o['target']!=='index'&&!empty($asset['reused']);
                     AttachmentProgress::finish($id,(int)$item['id'],$ok?($reused?'reused':'done'):'skipped',['asset_id'=>$asset['id'],'url'=>$asset['url'],'error'=>$ok?($reused?'已有文件可用，本次未重复下载或上传':''):'内容已修改或删除，保留当前图片','elapsed_ms'=>(int)round((microtime(true)-$started)*1000)]);
                 } catch(\Throwable $e) {

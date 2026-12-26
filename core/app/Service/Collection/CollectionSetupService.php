@@ -215,7 +215,12 @@ class CollectionSetupService
                 throw new \RuntimeException('请填写 1～100 个字符的播放器名称，不支持换行或控制字符');
             }
         }
-        if ($kind === 'source' && $player === 'official' && (empty($source['player']) || !preg_match('#^https?://#i', $source['player']))) throw new \RuntimeException('此采集源未提供可用的官方播放器');
+        // 官方播放器地址由资源站给出，会原样拼进前台播放页的 iframe，与手动填写播放器时同样的格式和内网地址检查
+        if ($kind === 'source' && $player === 'official' && (empty($source['player']) || !is_string($source['player']) || !preg_match('#^https?://#i', $source['player'])
+            || (function_exists('player_parse_kind') && 'bad' === player_parse_kind($source['player']))
+            || (function_exists('outbound_block_private') && outbound_block_private() && function_exists('outbound_url_safe') && !outbound_url_safe($source['player'], TRUE)))) {
+            throw new \RuntimeException('此采集源未提供可用的官方播放器');
+        }
         $db = _SERVER('db'); $pdo = $db->connect();
         $prefix = $db->tablepre;
         if (!$pdo || !preg_match('/^[A-Za-z0-9_]+$/', $prefix)) throw new \RuntimeException('数据库不可用');
@@ -307,6 +312,8 @@ class CollectionSetupService
                 }
             }
             $pdo->commit();
+            // 直接用 PDO 写库，驱动不知道刚写过；不通知它，后面重建缓存时可能从还没同步的从库读到旧值
+            if (method_exists($db, 'notifyWrite')) $db->notifyWrite();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             throw $e;

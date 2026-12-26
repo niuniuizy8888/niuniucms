@@ -93,8 +93,10 @@ class ApiArtService
         
         $catelistarr = array();
         foreach ($apiarr as $key => $value) {
-            $sitetype = $value['type_name'] ?? '';
-            $tname = htmlspecialchars((string)$sitetype, ENT_QUOTES, 'UTF-8');
+            // 缓存里可能还有旧的坏条目：分类名不是文本时不能拿来当数组键
+            if (!is_array($value) || !is_scalar($value['type_name'] ?? null)) continue;
+            $sitetype = (string)$value['type_name'];
+            $tname = htmlspecialchars($sitetype, ENT_QUOTES, 'UTF-8');
             $match_cid = $arrlista[$sitetype] ?? $arrlista[$tname] ?? '';
             if (!empty($sitetype) && !empty($match_cid)) {
                 $catelistarr[] = array(

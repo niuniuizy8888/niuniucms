@@ -78,6 +78,7 @@ function https_post($url, $post = '', $cookie = '', $timeout = 30, $method = 'PO
     if (FALSE === $ch) return FALSE;
     is_array($post) and $post = http_build_query($post);
     is_array($cookie) and $cookie = http_build_query($cookie);
+    $cookie = preg_replace('/[\r\n\0]/', '', (string)$cookie); // 换行会在请求里多写出一个头
     curl_setopt($ch, CURLOPT_HEADER, false);
     curl_setopt($ch, CURLOPT_USERAGENT, outbound_default_ua());
     if ('POST' === $method) {
@@ -369,12 +370,10 @@ function outbound_url_safe($url, $resolve_dns = TRUE, &$resolved = NULL, $contex
  * 手动跟随重定向执行（每跳复查目标 URL 的 SSRF 安全性）
  * @param resource $ch 已初始化的 curl handle（FOLLOWLOCATION 应为 false）
  * @param string $url 起始 URL（按引用更新为最终 URL）
- * @param int $timeout 每跳超时（秒）
+ * @param int $timeout 整次请求的时间预算（秒），所有跳转和域名解析共用，不会每跳重新计时；0 不限时
  * @param int $max_redirects 最大跟随跳数（默认 5）
- * @param bool $msMode TRUE=调用方已用 CURLOPT_TIMEOUT_MS 设定**毫秒**级超时（如安装上报 500ms），
- *                     此时本函数不再写 CURLOPT_TIMEOUT（复核修正：旧实现无条件写秒级超时，会把
- *                     调用方的毫秒设置覆盖掉——`core/install/index.php` 传 `$ms=1` 意图 500ms，
- *                     实际最坏每跳 500s，共 5 跳可挂住 FPM worker 40 分钟）。
+ * @param bool $msMode TRUE=$timeout 的单位是**毫秒**（如安装上报 500ms），每跳按剩余毫秒数设置超时；
+ *                     不能改用秒级选项，那会把 500ms 变成 500 秒，挂住 FPM worker。
  * @param int $maxBytes 解压后的单响应体上限；0 使用 8MB 默认值
  * @param string $context 仅显式商店调用传 cloud；离开商店来源后不可恢复
  * @return string|false 响应体；校验失败或超过限制返回 false
@@ -393,13 +392,27 @@ function outbound_curl_exec(&$ch, &$url, $timeout, $max_redirects = 5, $msMode =
         return $length;
     });
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+    $timeout = (int)$timeout;
+    $deadline = $timeout > 0 ? microtime(TRUE) + ($msMode ? $timeout / 1000 : $timeout) : 0;
     for ($i = 0; $i <= $max_redirects; $i++) {
         $context = outbound_request_context($url, $context);
         $pinned = NULL;
         if (!outbound_url_safe($url, TRUE, $pinned, $context)) return FALSE;
         if (!empty($pinned)) curl_setopt($ch, CURLOPT_RESOLVE, $pinned);
         curl_setopt($ch, CURLOPT_URL, $url);
-        if (empty($msMode)) curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+        if ($deadline) {
+            $rem = $deadline - microtime(TRUE);
+            if ($rem <= 0) return FALSE;
+            if ($msMode) {
+                $hopTimeout = max(1, (int)ceil($rem * 1000));
+                curl_setopt($ch, CURLOPT_TIMEOUT_MS, $hopTimeout);
+                curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, min(10000, $hopTimeout));
+            } else {
+                $hopTimeout = max(1, (int)ceil($rem));
+                curl_setopt($ch, CURLOPT_TIMEOUT, $hopTimeout);
+                curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, min(10, $hopTimeout));
+            }
+        }
         $body = '';
         if (FALSE === curl_exec($ch)) return FALSE;
         $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -518,8 +531,8 @@ function https_request_multi(array $urls, $timeout = 10, $max_redirects = 5, $ma
                 return -1;
             }
             // Count discarded response bodies too: failed/redirected requests cannot reset the budget.
+            // 正好用满不算超出：最后一个响应可能已经收完，只是还没收到结束标记
             $received_total += $length;
-            if ($received_total >= $max_total_bytes) $budget_exhausted = true;
             if (strlen($meta[$k2]['body']) + $length > $max_bytes) {
                 $meta[$k2]['too_big'] = true;
                 return -1;
@@ -531,7 +544,7 @@ function https_request_multi(array $urls, $timeout = 10, $max_redirects = 5, $ma
     };
     try {
         while (microtime(true) < $deadline && !$budget_exhausted) {
-            while (count($meta) < $concurrency && $cursor < count($queue) && microtime(true) < $deadline) {
+            while (count($meta) < $concurrency && $cursor < count($queue) && $received_total < $max_total_bytes && microtime(true) < $deadline) {
                 $url = $queue[$cursor++];
                 $spawn($url, $url, 0);
             }
@@ -612,8 +625,9 @@ function https_request_multi(array $urls, $timeout = 10, $max_redirects = 5, $ma
  * @param string $expectPrefix  期望的响应体起始字节（如 'PK'）；不匹配即失败。'' = 不检查
  * @param int    $totalTimeout  所有重定向共用的传输时间预算（秒）；0 保留逐请求超时
  * @return array{ok:bool,bytes:int,sha256:string,error:string,http_code:int}
- *         error 取值：ssrf / open_failed / http_error / empty / too_big / prefix_mismatch
- *                     / transfer_failed / timeout / write_failed / rename_failed / ok
+ *         error 取值：ssrf（地址不合法、解析失败或指向内网）/ host_not_allowed / open_failed
+ *                     / http_error（最终状态码不是 2xx）/ https_downgrade_blocked / empty / too_big
+ *                     / prefix_mismatch / transfer_failed / timeout / write_failed / rename_failed / ok
  */
 function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout = 60, $maxRedirects = 5, $expectPrefix = '', $totalTimeout = 0, $context = '', $allowedHosts = array())
 {
@@ -629,6 +643,24 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     $timeout  = max(1, (int)$timeout);
     $expectPrefix = (string)$expectPrefix;
 
+    $deadline = $totalTimeout > 0 ? microtime(TRUE) + (int)$totalTimeout : 0;
+    $allowedHosts = is_array($allowedHosts) ? array_values(array_filter(array_map(static function ($h) {
+        return strtolower(rtrim(trim((string)$h), '.'));
+    }, $allowedHosts))) : array();
+    $hostAllowed = static function ($target) use ($allowedHosts) {
+        if (!$allowedHosts) return TRUE;
+        $host = strtolower(rtrim((string)parse_url($target, PHP_URL_HOST), '.'));
+        foreach ($allowedHosts as $ah) {
+            if ($host === $ah || ('' !== $host && substr($host, -strlen('.' . $ah)) === '.' . $ah)) return TRUE;
+        }
+        return FALSE;
+    };
+    // 起始地址先过检查再建临时文件：被拒绝的请求不会碰目标目录
+    $context = outbound_request_context($url, $context);
+    $pinned = NULL;
+    if (!$hostAllowed($url)) return $fail('host_not_allowed');
+    if (!outbound_url_safe($url, TRUE, $pinned, $context)) return $fail('ssrf');
+
     $tmpPath = $destPath . '.' . bin2hex(random_bytes(6)) . '.part';
     $fp = @fopen($tmpPath, 'wb');
     if (!$fp) return $fail('open_failed');
@@ -640,42 +672,23 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     $prefix    = '';
     $code      = 0;
     $current   = $url;
-    $context = outbound_request_context($url, $context);
     $success   = FALSE;
     $lastErr   = '';
     $storeSig  = '';
     $storeSigExp = 0;
     $errno = 0;
-    $deadline = $totalTimeout > 0 ? microtime(TRUE) + (int)$totalTimeout : 0;
-
-    $allowedHosts = is_array($allowedHosts) ? array_values(array_filter(array_map(static function ($h) {
-        return strtolower(rtrim(trim((string)$h), '.'));
-    }, $allowedHosts))) : array();
-    $hostRejected = FALSE;
 
     for ($hop = 0; $hop <= $maxRedirects; $hop++) {
-        $remaining = $deadline ? (int)ceil($deadline - microtime(TRUE)) : $timeout;
-        if ($remaining <= 0) { $errno = CURLE_OPERATION_TIMEDOUT; break; }
-        if (!empty($allowedHosts)) {
-            $hopHost = strtolower(rtrim((string)parse_url($current, PHP_URL_HOST), '.'));
-            $hopAllowed = FALSE;
-            foreach ($allowedHosts as $ah) {
-                if ($hopHost === $ah || ('' !== $hopHost && substr($hopHost, -strlen('.' . $ah)) === '.' . $ah)) {
-                    $hopAllowed = TRUE;
-                    break;
-                }
-            }
-            if (!$hopAllowed) {
-                $hostRejected = TRUE;
-                break;
-            }
-        }
         $storeSig = '';
         $storeManifestSig = '';
         $storeSigExp = 0;
-        $pinned = NULL;
-        $context = outbound_request_context($current, $context);
-        if (!outbound_url_safe($current, TRUE, $pinned, $context)) break;
+        if ($hop > 0) {
+            if ($deadline && microtime(TRUE) >= $deadline) { $errno = CURLE_OPERATION_TIMEDOUT; break; }
+            if (!$hostAllowed($current)) { $lastErr = 'host_not_allowed'; break; }
+            $context = outbound_request_context($current, $context);
+            $pinned = NULL;
+            if (!outbound_url_safe($current, TRUE, $pinned, $context)) { $lastErr = 'ssrf'; break; }
+        }
         $remaining = $deadline ? (int)ceil($deadline - microtime(TRUE)) : $timeout;
         if ($remaining <= 0) { $errno = CURLE_OPERATION_TIMEDOUT; break; }
 
@@ -763,6 +776,8 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
             continue; // 下一跳重新校验（含 DNS 与内网段）
         }
         if ($ok === FALSE || $errno) break;
+        // 304、没有 Location 的 301/302 等：传输虽然正常，内容却不是要下载的文件
+        if ($code < 200 || $code >= 300) { $lastErr = 'http_error'; break; }
 
         $success = TRUE;
         break;
@@ -771,10 +786,6 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     if (!@fclose($fp)) {
         @unlink($tmpPath);
         return $fail('write_failed', $bytes, $code);
-    }
-    if ($hostRejected) {
-        @unlink($tmpPath);
-        return $fail('host_not_allowed', $bytes, $code);
     }
     if ($tooBig) {
         @unlink($tmpPath);

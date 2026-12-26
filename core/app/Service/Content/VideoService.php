@@ -162,6 +162,17 @@ class VideoService
     protected static function querySearchType(): string { return 'vod'; }
 
     /**
+     * 按分集符 `#` 切开一条播放线路。`&#39;`、`&#x27;` 这类 HTML 数字实体里的 `#` 属于集名，不切；
+     * 普通地址末尾的 `&#`、没有分号的 `&#2` 仍按分集符处理。采集、合并和播放页共用，切法必须一致。
+     * @return string[]
+     */
+    public static function splitPlayEpisodes(string $group): array
+    {
+        $parts = preg_split('/(?<!&)#|(?<=&)#(?!(?:\d+|[xX][0-9a-fA-F]+);)/', $group);
+        return is_array($parts) ? $parts : explode('#', $group);
+    }
+
+    /**
      * 播放源 URL 装配（原 core.php video_play 下沉）
      * @param string $play_from 播放源（$$$ 分隔多源）
      * @param string $play_url 播放地址（$$$ 分隔，组内 # 分隔、$ 分隔名称与地址）
@@ -195,7 +206,7 @@ class VideoService
         foreach ($from_list as $i => $from) {
             $info = [];
             if (!isset($url_list[$i])) continue;
-            $group_urls = explode('#', $url_list[$i]);
+            $group_urls = self::splitPlayEpisodes($url_list[$i]);
             $epNo = 0;
             foreach ($group_urls as $j => $ep) {
                 $ep = trim($ep);
@@ -229,7 +240,8 @@ class VideoService
                     : url($route_page_vodplay . '-' . $vid . '-' . ($i + 1) . '-' . $epNo, '', false);
                 $info[] = [
                     'n' => $epNo,
-                    'name' => htmlspecialchars((string)$title, ENT_QUOTES, 'UTF-8'),
+                    // 集名里已有的实体（如 &#39;）不再转一次，否则页面上会显示成 &#39; 字样
+                    'name' => htmlspecialchars((string)$title, ENT_QUOTES, 'UTF-8', false),
                     'url' => $rwurl,
                     // 读侧字符闸：防存量库行中的引号/尖括号经 iframe src 逃逸（入库闸见 xn_url_strip 注释）
                     'play_url' => $cleanPlayUrl,
@@ -252,7 +264,7 @@ class VideoService
     }
 
     /**
-     * 重复视频分组（GROUP BY name + HAVING count > 1）
+     * 重复视频分组（GROUP BY name + HAVING COUNT(*) > 1；PostgreSQL 的 HAVING 不认 SELECT 里的别名）
      * @return array [['group_vid','name','vids'=>array,'count','states'=>状态=>部数], ...]
      */
     public static function findDuplicates(): array
@@ -262,7 +274,7 @@ class VideoService
         $rows = \App\Repository\RepositoryFactory::vod()->builder()
             ->select(array('name', 'COUNT(*) as count'))
             ->groupBy('name')
-            ->having('count', '>', 1)
+            ->having('COUNT(*)', '>', 1)
             ->orderBy('count', 'DESC')
             ->limit(200)
             ->get();

@@ -200,8 +200,9 @@ class QueryService
      * 视频关键词检索（ES 优先 + MySQL 前导通配 LIKE 回退）：
      *  - $keyword 空 ⇒ 不发查询，直接返回空结果；
      *  - conf['es_on']==1：先 ElasticService::search()（ES 不可用/熔断/零命中一律回 '[]' ⇒ 本层判空）；
-     *    ES 零命中 ⇒ 全量走 LIKE（searchKeywordIds，上限 60 条）并标记 mysql_fallback；
-     *    ES 命中不足 10 条 ⇒ mergeUniqueIds 补一批 LIKE 结果（ES 顺序在前）；
+     *    命中先回表并按权限过滤（索引里可能还有已删除、已隐藏或本组不可看的影片），按剩下的条数判断：
+     *    一条不剩 ⇒ 全量走 LIKE（searchKeywordIds，上限 60 条）并标记 mysql_fallback；
+     *    不足 10 条 ⇒ mergeUniqueIds 补一批 LIKE 结果（ES 顺序在前）；
      *  - es_on 非 1 ⇒ 直接 LIKE。⚠ LIKE 是 `%kw%` 前导通配，必然全表扫（search_use_fulltext=1 时底层改走 ngram FULLTEXT）。
      * 三条出口都以 VideoService::findByIdsOrdered() 回表 + listAccessFilter() 按 $gid 剔除受限栏目；
      * num 恒为**过滤后的返回条数**，不是全库命中总数（单通道上限 60：ES size 60、LIKE limit 60，
@@ -228,20 +229,15 @@ class QueryService
         }
 
         if ($conf['es_on'] == 1) {
-            $vidarr = self::elasticSearchIds($keyword);
-            if (empty($vidarr)) {
-                $search_type = 'mysql_fallback';
-                $vidarr = VideoService::searchKeywordIds($keyword, 60, NULL, $visibleCids);
+            $videolist = VideoService::findByIdsOrdered(self::elasticSearchIds($keyword), TRUE);
+            VideoService::listAccessFilter($videolist, $gid);
+            if (empty($videolist)) $search_type = 'mysql_fallback';
+            if (count($videolist) < 10) {
+                // 合并后整批再回表一次，序号 i 才连续
+                $vidarr = self::mergeUniqueIds(array_column($videolist, 'vid'), VideoService::searchKeywordIds($keyword, 60, NULL, $visibleCids));
                 $videolist = VideoService::findByIdsOrdered($vidarr, TRUE);
                 VideoService::listAccessFilter($videolist, $gid);
-                return array('search_type' => $search_type, 'videolist' => $videolist, 'num' => count($videolist));
             }
-
-            if (count($vidarr) < 10) {
-                $vidarr = self::mergeUniqueIds($vidarr, VideoService::searchKeywordIds($keyword, 60, NULL, $visibleCids));
-            }
-            $videolist = VideoService::findByIdsOrdered($vidarr, TRUE);
-            VideoService::listAccessFilter($videolist, $gid);
             return array('search_type' => $search_type, 'videolist' => $videolist, 'num' => count($videolist));
         }
 

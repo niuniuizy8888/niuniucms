@@ -7,6 +7,7 @@ class ApiImportService
 
     private const FASTDB_MAX_BYTES = 67108864;
     private const FASTDB_SNAPSHOT_TTL = 3600;
+    private const FASTDB_SNAPSHOT_KEEP = 86400;
 
     /**
      * 快速采集 - 预览阶段
@@ -28,6 +29,7 @@ class ApiImportService
             'updatable' => intval($preview['updatable'] ?? 0),
             'unchanged' => intval($preview['unchanged'] ?? 0),
             'unbound' => intval($preview['unbound'] ?? 0),
+            'skip' => intval($preview['skip'] ?? 0),
             'update_scope' => $updateScope,
         ));
         
@@ -55,31 +57,36 @@ class ApiImportService
             || !array_key_exists($updateScope, self::fastDbUpdateScopeOptions())) throw new \InvalidArgumentException('快速采集策略无效');
         $categories = self::fastCat($code, $canCreateCategories, $canManageSet);
         if (!$categories['bound']) throw new \RuntimeException('没有可采集的已绑定视频分类，请先在视频采集中配置分类');
-        // 在创建批次事务前确保本地快照已就绪并锁定 sha256 摘要，保证后续 import 阶段快照一致性
+        // 在创建批次事务前确保本地快照已就绪
         self::fastDbLoadList($code, true, false);
-        $digest = self::fastDbSnapshotDigest($code);
         $sourceMeta = \App\Service\Collection\ApiBatchRiskService::sourceMeta($code);
         
         $note = $updateMode === 'update' 
             ? '快速采集批次已创建，策略：新增并更新差异字段，范围：' . (self::fastDbUpdateScopeOptions()[$updateScope] ?? $updateScope) 
             : '快速采集批次已创建，策略：仅新增';
             
-        $db = _SERVER('db');
-        if ($db->inTransaction() || !$db->beginTransaction()) throw new \RuntimeException('无法创建采集批次');
-        try {
-            $batchId = \App\Service\Collection\ApiBatchService::create(array(
-                'source_code' => $code,
-                'source_name' => $sourceMeta['name'] ?? $code,
-                'uid' => $uid,
-                'status' => 0,
-                'limit_num' => $limit,
-                'create_date' => time(),
-                'note' => $note,
-            ));
-            if (!$batchId) throw new \RuntimeException('无法创建采集批次');
-            CollectionBatchStateService::save((int)$batchId, ['v'=>1, 'items_version'=>1, 'code'=>$code, 'limit'=>$limit, 'mode'=>$updateMode, 'scope'=>$updateScope, 'digest'=>$digest]);
-            if (!$db->commit()) throw new \RuntimeException('采集批次保存失败');
-        } catch (\Throwable $e) { $db->rollBack(); throw $e; }
+        // 批次从头到尾只读自己的快照副本；留副本和保存批次在同一把锁里完成，清理时不会误删还没登记的副本
+        $batchId = self::fastDbLocked(static function () use ($code, $sourceMeta, $uid, $limit, $note, $updateMode, $updateScope) {
+            $digest = self::fastDbPinSnapshot($code);
+            $db = _SERVER('db');
+            if ($db->inTransaction() || !$db->beginTransaction()) throw new \RuntimeException('无法创建采集批次');
+            try {
+                $batchId = \App\Service\Collection\ApiBatchService::create(array(
+                    'source_code' => $code,
+                    'source_name' => $sourceMeta['name'] ?? $code,
+                    'uid' => $uid,
+                    'status' => 0,
+                    'limit_num' => $limit,
+                    'create_date' => time(),
+                    'note' => $note,
+                ));
+                if (!$batchId) throw new \RuntimeException('无法创建采集批次');
+                CollectionBatchStateService::save((int)$batchId, ['v'=>1, 'items_version'=>1, 'code'=>$code, 'limit'=>$limit, 'mode'=>$updateMode, 'scope'=>$updateScope, 'digest'=>$digest]);
+                if (!$db->commit()) throw new \RuntimeException('采集批次保存失败');
+                return $batchId;
+            } catch (\Throwable $e) { $db->rollBack(); throw $e; }
+        });
+        self::fastDbGc();
         
         admin_audit_log('api_fastdb_prepare', array(
             'code' => $code, 
@@ -298,16 +305,24 @@ class ApiImportService
     {
         if (!$canCreateCategories) return;
         // 分类名入库转义（红线「输出到 HTML 的内容必须转义」入库侧落点，前台导航裸 echo 依赖此）；
-        // 为兼容存量未转义的特殊字符分类，查重时原名/转义名双查，两查皆无才以转义名新建，避免重复分类
-        $resolve_cate = function ($raw) use (&$typearr) {
-            $esc = \App\Service\Content\VideoService::fitText(htmlspecialchars((string)$raw, ENT_QUOTES, 'UTF-8'), 60);
+        // 名称先去标签，影视分类再去掉斜杠，与 CollectionSetupService、CollectionCategoryService 的匹配口径一致，
+        // 「动作/冒险」这类名称才能随后自动绑定；文章分类按原名绑定，斜杠保留。
+        // 为兼容存量分类，依次按新名称、转义后的原名、原名查重，都没有才新建，避免重复分类
+        $plain_name = static function ($row) use (&$typearr): string {
+            if (!is_array($row) || !is_scalar($row['type_name'] ?? null)) return '';
+            return trim(filter_all_html((string)$row['type_name'], (int)$typearr['model'] === 1));
+        };
+        $resolve_cate = function ($row) use (&$typearr, $plain_name) {
+            $fit = static fn(string $name): string => \App\Service\Content\VideoService::fitText(htmlspecialchars($name, ENT_QUOTES, 'UTF-8'), 60);
+            $raw = (string)$row['type_name'];
+            $esc = $fit($plain_name($row));
             $find = static function ($name) use (&$typearr) {
                 return \App\Repository\RepositoryFactory::cate()->builder()->select(['cid', 'name', 'model', 'category'])
                     ->where('name', '=', $name)->where('model', '=', (int)$typearr['model'])->where('category', '<>', 2)->lock()->first();
             };
-            $hit = $find($esc);
-            if (empty($hit) && (string)$raw !== $esc) {
-                $hit = $find((string)$raw);
+            $hit = null;
+            foreach (array_unique(array($esc, $fit($raw), $raw)) as $name) {
+                if ($hit = $find($name)) break;
             }
             return array($esc, $hit);
         };
@@ -318,15 +333,18 @@ class ApiImportService
                 $m = call_user_func($modelResolver, $value);
                 $m !== NULL and $typearr['model'] = $m;
             }
-            $tname = $resolve_cate($value['type_name']);
+            if ($plain_name($value) === '') continue; // 没有名称的分类不建，它的子分类也无处可挂
+            $tname = $resolve_cate($value);
             $escName = $tname[0];
             $typeData = $tname[1];
-            if (isset($r[$value['type_id']])) {
+            $typeId = is_scalar($value['type_id'] ?? null) ? (string)$value['type_id'] : '';
+            if ($typeId !== '' && isset($r[$typeId])) {
+                // 先去掉没有名称的子分类：一个都不剩时按普通分类创建，不建成空的父分类
+                $subCategories = array_filter($r[$typeId], static fn($v) => $plain_name($v) !== '');
                 if (!empty($typeData)) {
                     $parentId = $typeData['cid'];
-                    $subCategories = $r[$value['type_id']];
                     foreach ($subCategories as $v) {
-                        $sub = $resolve_cate($v['type_name']);
+                        $sub = $resolve_cate($v);
                         if (empty($sub[1])) {
                             $typearr['cup'] = $parentId;
                             $typearr['name'] = $sub[0];
@@ -339,13 +357,12 @@ class ApiImportService
                 } else {
                     $typearr['cup'] = 0;
                     $typearr['name'] = $escName;
-                    $typearr['category'] = 1;
+                    $typearr['category'] = $subCategories ? 1 : 0;
                     $_cid = \App\Repository\RepositoryFactory::cate()->insert($typearr);
                     if (empty($_cid)) continue;
                     $parentIds = $_cid;
-                    $subCategories = $r[$value['type_id']];
                     foreach ($subCategories as $v) {
-                        $sub = $resolve_cate($v['type_name']);
+                        $sub = $resolve_cate($v);
                         if (empty($sub[1])) {
                             $typearr['cup'] = $parentIds;
                             $typearr['name'] = $sub[0];

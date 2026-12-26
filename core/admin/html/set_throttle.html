@@ -122,14 +122,17 @@
                         <div class="col-md-6">
                             <label class="form-label">爬虫验证</label>
                             <div><?php echo $input['verify_robot']; ?></div>
-                            <small class="text-muted">启用搜索引擎爬虫验证</small>
+                            <small class="text-muted">核验自称搜索引擎爬虫的公网请求，拦截仿冒的；普通访客不受影响</small>
                         </div>
                     </div>
 
                     <div class="mb-4">
-                        <label class="form-label fw-semibold">爬虫 User-Agent 白名单</label>
+                        <label class="form-label fw-semibold">爬虫验证关键词</label>
                         <?php echo $input['bot_list']; ?>
-                        <small class="text-muted">每行一个，这些 User-Agent 不受限流限制</small>
+                        <small class="text-muted d-block">每行一个，用来识别自称爬虫的请求。命中关键词不会免除 Session / IP 限流。</small>
+                        <small class="text-muted d-block">开启上面的「爬虫验证」后，User-Agent 含这些关键词的公网请求要通过 DNS 正反向核验（FCrDNS），仿冒的爬虫会被拦截。</small>
+                        <small class="text-muted d-block">内置支持核验的关键词：<code>Googlebot</code>、<code>Baiduspider</code>、<code>bingbot</code>、<code>YandexBot</code>、<code>Sogou</code>、<code>360Spider</code>、<code>DuckDuckBot</code>。自行添加的其他关键词没有登记反查域，开启验证后，含有它们的请求一律拒绝。</small>
+                        <small class="text-muted d-block">DuckDuckGo 官方只公布爬虫的 IP 列表，没有说明反查域名，真正的 <code>DuckDuckBot</code> 也可能被拒。需要它抓取时，从列表里删掉这一行，它就按普通访客限流。</small>
                     </div>
 
                     <div class="mb-4">

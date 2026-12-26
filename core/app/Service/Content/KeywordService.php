@@ -92,9 +92,10 @@ class KeywordService
                 return;
             }
             $now = time();
-            if ($db->type === 'pgsql') {
+            if (in_array($db->type, array('pgsql', 'sqlite'), true)) { // ON DUPLICATE KEY 只有 MySQL 支持
+                $qTable = $db->qi($table);
                 $db->prepare_execute(
-                    "INSERT INTO {$table} (keyword,count,create_time,update_time) VALUES (?,1,?,?) ON CONFLICT (keyword) DO UPDATE SET count = {$table}.count + 1, update_time = ?",
+                    "INSERT INTO {$qTable} (keyword,count,create_time,update_time) VALUES (?,1,?,?) ON CONFLICT (keyword) DO UPDATE SET count = {$qTable}.count + 1, update_time = ?",
                     array($kw, $now, $now, $now)
                 );
             } else {

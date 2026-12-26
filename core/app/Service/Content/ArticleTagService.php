@@ -19,6 +19,19 @@ class ArticleTagService
         return $out;
     }
 
+    /**
+     * 批量插入，已有的行跳过不报错（INSERT IGNORE 的各数据库写法）。
+     * $conflict 只给 pgsql 用：写明按哪个唯一键判断重复；留空时任何唯一键冲突都跳过，与 INSERT IGNORE 一致。
+     */
+    private static function insertIgnore(string $table, string $columns, array $values, array $args, string $conflict = ''): void
+    {
+        $type = _SERVER('db')->type;
+        $sql = (array('pgsql' => 'INSERT', 'sqlite' => 'INSERT OR IGNORE')[$type] ?? 'INSERT IGNORE')
+            . ' INTO ' . Schema::table($table) . ' (' . $columns . ') VALUES ' . implode(',', $values);
+        if ('pgsql' === $type) $sql .= ' ON CONFLICT ' . ($conflict !== '' ? "($conflict) " : '') . 'DO NOTHING';
+        Schema::sql($sql, $args);
+    }
+
     /** Recreate dictionary entries lost by older deletes, preserving the saved tag IDs. */
     public static function ensureNames(array $map): void
     {
@@ -29,7 +42,8 @@ class ArticleTagService
         foreach (array_chunk(array_diff($ids, array_map('intval', $existing)), 200) as $chunk) {
             $values = $args = [];
             foreach ($chunk as $id) { $values[] = '(?,?,0)'; $args[] = $id; $args[] = $map[$id]; }
-            Schema::sql('INSERT IGNORE INTO ' . Schema::table('tag') . ' (tagid,name,`count`) VALUES ' . implode(',', $values), $args);
+            // 标签名也是唯一键：同名标签已用新 ID 重建时同样跳过，所以不能只按 tagid 判断冲突
+            self::insertIgnore('tag', 'tagid,name,' . _SERVER('db')->qi('count'), $values, $args);
         }
     }
 
@@ -54,7 +68,7 @@ class ArticleTagService
                 if (!isset($videos[$aid][$tid])) $remove[$aid][] = $tid;
             }
         }
-        if ($values) Schema::sql('INSERT IGNORE INTO ' . Schema::table('tag_art') . ' (tagid,aid) VALUES ' . implode(',', $values), $args);
+        if ($values) self::insertIgnore('tag_art', 'tagid,aid', $values, $args, 'tagid,aid');
         // Only the article's own legacy labels may be removed, never unrelated video labels.
         $clauses = $args = [];
         foreach ($remove as $aid => $tids) {
@@ -73,7 +87,8 @@ class ArticleTagService
         foreach (array_chunk($ids, 200) as $chunk) {
             $marks = implode(',', array_fill(0, count($chunk), '?'));
             $tag = Schema::table('tag'); $vod = Schema::table('tag_id'); $art = Schema::table('tag_art');
-            Schema::sql('UPDATE ' . $tag . ' t SET t.`count`=(SELECT COUNT(DISTINCT v.vid) FROM ' . $vod . ' v WHERE v.tagid=t.tagid)+(SELECT COUNT(*) FROM ' . $art . ' a WHERE a.tagid=t.tagid) WHERE t.tagid IN (' . $marks . ')', $chunk);
+            $qCount = _SERVER('db')->qi('count'); // SET 左侧不能带表别名，PostgreSQL 会报错
+            Schema::sql('UPDATE ' . $tag . ' AS t SET ' . $qCount . '=(SELECT COUNT(DISTINCT v.vid) FROM ' . $vod . ' v WHERE v.tagid=t.tagid)+(SELECT COUNT(*) FROM ' . $art . ' a WHERE a.tagid=t.tagid) WHERE t.tagid IN (' . $marks . ')', $chunk);
             $tagKeys = array();
             foreach ($chunk as $id) $tagKeys[] = 'web_tag_' . $id;
             if (function_exists('cache_delete_multiple')) {
@@ -85,7 +100,8 @@ class ArticleTagService
         if ($bumpPageCache && $ids && function_exists('page_cache_bump')) page_cache_bump(true);
     }
 
-    public static function post(int $aid, int $cid, string $str): string
+    /** 批量采集传 $bumpPageCache=false：事务还没提交，由调用方在提交后统一刷新一次整页缓存。 */
+    public static function post(int $aid, int $cid, string $str, bool $bumpPageCache = true): string
     {
         Schema::ensureReady();
         if ($aid <= 0) return '';
@@ -99,11 +115,11 @@ class ArticleTagService
             if ($id <= 0) throw new \RuntimeException('文章标签保存失败，请重试');
             $map[$id] = $name;
         }
-        self::sync($aid, $map);
+        self::sync($aid, $map, $bumpPageCache);
         return $map ? xn_json_encode($map) : '';
     }
 
-    public static function sync(int $aid, array $map): void
+    public static function sync(int $aid, array $map, bool $bumpPageCache = true): void
     {
         Schema::ensureReady();
         self::ensureNames($map);
@@ -114,11 +130,11 @@ class ArticleTagService
             Schema::sql('DELETE FROM ' . Schema::table('tag_art') . ' WHERE aid=? AND tagid NOT IN (' . $marks . ')', array_merge([$aid], $ids));
             $values = $args = [];
             foreach ($ids as $id) { $values[] = '(?,?)'; $args[] = $id; $args[] = $aid; }
-            Schema::sql('INSERT IGNORE INTO ' . Schema::table('tag_art') . ' (tagid,aid) VALUES ' . implode(',', $values), $args);
+            self::insertIgnore('tag_art', 'tagid,aid', $values, $args, 'tagid,aid');
         } else {
             Schema::sql('DELETE FROM ' . Schema::table('tag_art') . ' WHERE aid=?', [$aid]);
         }
-        self::recount(array_merge($old, $ids));
+        self::recount(array_merge($old, $ids), $bumpPageCache);
     }
 
     public static function delete(array $aids): void
@@ -174,7 +190,11 @@ class ArticleTagService
     {
         // Before migration, an article ID may occupy this relation's vid. Only a video owning
         // the same tag in its saved JSON may be returned. Do not migrate during frontend reads.
-        return Schema::ready() ? '' : " AND c.tag REGEXP CONCAT('\"',r.tagid,'\"[[:space:]]*:')";
+        if (Schema::ready()) return '';
+        $type = _SERVER('db')->type;
+        // SQLite 没有正则函数，去掉空格后按子串查找，匹配的内容相同
+        if ('sqlite' === $type) return " AND replace(c.tag,' ','') LIKE '%\"' || r.tagid || '\":%'";
+        return ' AND c.tag ' . ('pgsql' === $type ? '~' : 'REGEXP') . " CONCAT('\"',r.tagid,'\"[[:space:]]*:')";
     }
 
     /** Filter before pagination/counting, rather than leaving empty pages after removing denied rows. */

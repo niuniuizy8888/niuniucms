@@ -269,7 +269,7 @@ class ApiBatchService
     }
 
     /**
-     * 明细表是否含某列（DESCRIBE 探测，结果按列名进程内 memo）。
+     * 明细表是否含某列（MySQL 用 SHOW COLUMNS 一次取全部列并进程内 memo；其他数据库没有这条语句，逐列查）。
      * 用于兼容旧库缺新列的降级：表未就绪时直接判 FALSE，不做探测。
      *
      * @param string $field 列名（db_find_field 内部有白名单正则防反引号逃逸）
@@ -283,7 +283,7 @@ class ApiBatchService
             if (!self::tablesReady()) return FALSE;
             $db = _SERVER('db');
             $tbl = self::itemTable();
-            if ($db && method_exists($db, 'prepare_execute')) {
+            if ($db && method_exists($db, 'prepare_execute') && !in_array($db->type ?? 'mysql', array('pgsql', 'sqlite'), TRUE)) {
                 $st = $db->prepare_execute('SHOW COLUMNS FROM ' . $db->qi($tbl));
                 if ($st) {
                     $cols = array();
@@ -864,12 +864,12 @@ class ApiBatchService
         $saved = self::update($batch_id, array(
             'status' => 2,
             'rollback_date' => time(),
-            'rollback_num' => count($deletedVids),
+            'rollback_num' => count($committedDeletedVids), // 批次导入后已被人工删除的影片不算在内
             'note' => '已回滚批次导入内容',
         ));
         if (!$saved) throw new \RuntimeException('批次回滚状态保存失败');
         \App\Service\Content\CateService::deleteCache();
-        return array('code' => 0, 'message' => '回滚成功', 'rollback_num' => count($deletedVids));
+        return array('code' => 0, 'message' => '回滚成功', 'rollback_num' => count($committedDeletedVids));
     }
 
 }

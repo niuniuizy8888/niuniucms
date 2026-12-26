@@ -82,7 +82,8 @@ trait ApiRemoteFetchTrait
         $url = ApiSourceService::withQuery((string)$decodeurl, $params, ['t'=>'','ids'=>'','wd'=>'']);
         $safeLogUrl = $wasEncrypted ? '[redacted-legacy-url]' : \App\Service\System\LoggerService::redactUrl((string)$url);
         $html = https_request($url, '', '', 30, 0, 8 * 1048576); // 传输中 8MB 上限（审查修复：采集页整包入内存面）
-        $json = json_decode((string)$html, true);
+        // 部分源站的响应带 UTF-8 BOM，直接解码会整页失败
+        $json = json_decode(preg_replace('/^\xEF\xBB\xBF/', '', (string)$html), true);
         if (!is_array($json) || !isset($json['page'], $json['pagecount'], $json['limit'], $json['total'], $json['list'])
             || !is_array($json['list']) || !is_numeric($json['pagecount']) || (int)$json['pagecount'] < 0) {
             // 源不可达 / 被出站闸拦截（https_request 返回 FALSE）/ 非 JSON：留错误日志（URL 已剥离 userinfo 与敏感 query），不再静默
@@ -118,13 +119,23 @@ trait ApiRemoteFetchTrait
             $dl = $v['dl'] ?? null;
             unset($v['dl']);
             $v = self::flattenSourceRow($v) + $defaults;
-            $groups = $ac === 'videolist' && is_array($dl) ? array_filter($dl, static fn($urls) => is_string($urls) && $urls !== '') : array();
+            $sources = $urls = array();
+            foreach ($ac === 'videolist' && is_array($dl) ? $dl : array() as $source => $group) {
+                if (!is_string($group)) continue;
+                // `$$$` 是线路分隔符，线路名和地址里都不能有，否则后面的线路会整体错位；
+                // 先剥掉引号等字符再处理，免得入库时剥掉它们又拼出新的分隔符
+                $source = str_replace('$', '', xn_url_strip((string)$source));
+                $group = (string)preg_replace('/\${3,}/', '#', xn_url_strip($group));
+                if ($source === '' || $group === '') continue;
+                $sources[] = $source;
+                $urls[] = $group;
+            }
             // dl 里没有可用地址时保留条目自带的 vod_play_*，不能用空结果覆盖
-            if ($groups) {
-                $v['vod_play_from'] = implode('$$$', array_keys($groups));
-                $v['vod_play_url'] = implode('$$$', $groups);
-                $v['vod_play_server'] = implode('$$$', array_fill(0, count($groups), 'no'));
-                $v['vod_play_note'] = implode('$$$', array_fill(0, count($groups), ''));
+            if ($sources) {
+                $v['vod_play_from'] = implode('$$$', $sources);
+                $v['vod_play_url'] = self::joinPlayUrlGroups($urls);
+                $v['vod_play_server'] = implode('$$$', array_fill(0, count($sources), 'no'));
+                $v['vod_play_note'] = implode('$$$', array_fill(0, count($sources), ''));
             }
             $rows[] = $v;
         }
@@ -200,7 +211,9 @@ trait ApiRemoteFetchTrait
             if ('' === trim((string)$raw)) continue;
             $arr = is_array($raw) ? $raw : xn_json_decode($raw);
             if (is_array($arr) && !empty($arr['class']) && is_array($arr['class'])) {
-                return $arr['class'];
+                // 分类名会被当作数组键使用，不是文本的坏条目在这里就去掉
+                $rows = array_values(array_filter($arr['class'], static fn($row) => is_array($row) && is_scalar($row['type_name'] ?? null)));
+                if ($rows) return $rows;
             }
         }
         xn_log('collect class list failed: ' . \App\Service\System\LoggerService::redactUrl($api), 'error');

@@ -411,9 +411,10 @@ class UpgradeDeployService
             }
             if ($segFailed) continue;
             $delTarget = $destReal . '/' . $delRel;
-            if (is_file($delTarget) && !is_writable(dirname($delTarget)) && !is_writable($delTarget)) {
+            // Linux / macOS 上能不能删文件只看所在目录可不可写，与文件自身权限无关；Windows 上只读文件会先改权限再删
+            if (is_file($delTarget) && (DIRECTORY_SEPARATOR !== '\\' ? !is_writable(dirname($delTarget)) : (!is_writable(dirname($delTarget)) && !is_writable($delTarget)))) {
                 $blockedCount++;
-                if (count($blocked) < 20) $blocked[] = $delRel . '（待删文件及父目录不可写）';
+                if (count($blocked) < 20) $blocked[] = $delRel . '（待删文件所在目录不可写）';
             }
         }
 

@@ -174,7 +174,7 @@ foreach ($phpFiles as $rel => $abs) {
     $isService = (strpos($rel, 'core/app/Service/') === 0);
 
     // 2a. 本机绝对路径泄漏检测
-    if (preg_match_all('#([A-Za-z]:\\\\(?:Users|ant|xampp|wamp|phpstudy|laragon)\\\\|/mnt/[a-z]/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)#i', $code, $m, PREG_OFFSET_CAPTURE)) {
+    if (preg_match_all('#([A-Za-z]:\\\\(?:Users|ant|xampp|wamp|phpstudy|laragon)\\\\|/mnt/[a-z]/|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|(?<![A-Za-z0-9_])/root/)#i', $code, $m, PREG_OFFSET_CAPTURE)) {
         foreach ($m[0] as $hit) {
             $line = substr_count(substr($code, 0, $hit[1]), "\n") + 1;
             guard_add($findings, 'host-abs-path', $rel, $line, '发现本机绝对路径: ' . $hit[0]);
@@ -468,10 +468,11 @@ if (isset($codeCache['index.inc.php']) && preg_match('/\$model_sentinels\s*=\s*a
 // 3b. App::MIRROR_KEYS 与 App::migrateFromServer() 同步检查
 if (isset($codeCache['core/App.php'])) {
     $appCode = $codeCache['core/App.php'];
-    if (preg_match('/const\s+MIRROR_KEYS\s*=\s*\[(.*?)\];/s', $appCode, $mk)
+    if (preg_match('/const\s+MIRROR_KEYS\s*=\s*(?:array\s*\((.*?)\)|\[(.*?)\])\s*;/s', $appCode, $mk)
         && preg_match('/function\s+migrateFromServer\s*\(\)\s*:\s*void\s*\{(.*?)\}/s', $appCode, $mf)) {
         if (strpos($mf[1], 'self::MIRROR_KEYS') === false) {
-            preg_match_all("/'([^']+)'/", $mk[1], $mirrorKeys);
+            $mkBody = $mk[1] !== '' ? $mk[1] : ($mk[2] ?? '');
+            preg_match_all("/'([^']+)'/", $mkBody, $mirrorKeys);
             preg_match_all("/'([^']+)'/", $mf[1], $migratedKeys);
             $missing = array_diff($mirrorKeys[1], $migratedKeys[1]);
             if (!empty($missing)) {

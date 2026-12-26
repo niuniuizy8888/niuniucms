@@ -13,7 +13,7 @@ class SearchService
 
     /** @var int 路径/查询串解析出的搜索页码（resolveKeyword 写入） */
     protected static $pathPage = 1;
-    /** @var string 路径末段被当作页码时的原文（供「关键词本身以 -数字 结尾」回退判定） */
+    /** @var string 路径末段被当作页码时的原文，前导零照留（供「关键词本身以 -数字 结尾」回退判定） */
     protected static $pathPageSeg = '';
 
     /** 路径末段是否被解析为页码 @return string 该段原文；未解析为页码时为空串 */
@@ -35,6 +35,7 @@ class SearchService
     {
         $keyword = param('keyword', '', FALSE);
         self::$pathPage = max(1, intval(param('page', 1)));
+        self::$pathPageSeg = '';
         if ($keyword == '' || $keyword === null) {
             // 路径形态 search-<关键词>[-<页码>]：关键词可含「-」，路由已按「-」拆段，这里重新拼回；
             // 段数 ≥2 且末段为纯数字时视为页码
@@ -45,8 +46,9 @@ class SearchService
                 $segs[] = str_replace('.html', '', $_seg);
             }
             if (count($segs) >= 2 && ctype_digit((string)end($segs))) {
-                self::$pathPage = max(1, intval(array_pop($segs)));
-                self::$pathPageSeg = (string)self::$pathPage;
+                // 先留原文再取整：EVA-01 的「01」、2046-0 的「0」取整后就拼不回原来的关键词了
+                self::$pathPageSeg = substr((string)array_pop($segs), 0, self::MAX_KEYWORD_LENGTH);
+                self::$pathPage = max(1, intval(self::$pathPageSeg));
             }
             $keyword = implode('-', $segs);
         }
@@ -82,10 +84,15 @@ class SearchService
         $pagesize = max(1, intval($conf['pagesize'] ?? 20));
         $maxPage = max(1, (int)ceil($num / $pagesize));
         $page = max(1, intval($page));
-        $redirect = ($num > 0 && $page > $maxPage) ? str_replace('{page}', (string)$maxPage, url('search-' . rawurlencode(html_entity_decode((string)$keyword, ENT_QUOTES, 'UTF-8')) . '-{page}', array())) : '';
+        $linkKeyword = html_entity_decode((string)$keyword, ENT_QUOTES, 'UTF-8');
+        $page_url = url('search-' . rawurlencode($linkKeyword) . '-{page}', array());
+        $redirect = '';
+        if ('' !== (string)$keyword && $page > $maxPage) {
+            // 有结果回末页；没有结果回第 1 页，用不带页码段的写法（search-<词>-1 的「1」会被再次当成关键词的一部分去试）
+            $redirect = $num > 0 ? str_replace('{page}', (string)$maxPage, $page_url) : url('search', array('keyword' => $linkKeyword));
+        }
         $page = min($page, $maxPage);
         $videolist = array_slice((array)$videolist, ($page - 1) * $pagesize, $pagesize);
-        $page_url = url('search-' . rawurlencode(html_entity_decode((string)$keyword, ENT_QUOTES, 'UTF-8')) . '-{page}', array());
         $index_page = '' === (string)$keyword ? '' : index_page($page_url, $num, $page, $pagesize);
 
         return array(

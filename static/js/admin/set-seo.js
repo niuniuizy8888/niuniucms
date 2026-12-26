@@ -15,7 +15,7 @@
             input.focus();
         });
     });
-    $('form.ajax-submit').on('submit', function (e) {
+    $('.seo-form').on('submit', function (e) {
         e.preventDefault();
         var jform = $(this);
         var postdata = jform.serialize();
@@ -23,7 +23,7 @@
         jsubmit.prop('disabled', true).text('提交中...');
         $.xpost(jform.attr('action'), postdata, function (code, message) {
             if (code == 0) { $.alert(message); setTimeout(function () { window.location.reload(); }, 1000); }
-            else { $.alert(message); jsubmit.prop('disabled', false).text('提交'); }
+            else { $.alert(message); jsubmit.prop('disabled', false).text('保存'); }
         });
     });
 })(jQuery);

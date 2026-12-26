@@ -36,7 +36,7 @@
                             <?php $page_modals = ''; ?>
                             <?php if($videolist) { foreach($videolist as &$_video) { ?>
                             <tr vid="<?php echo intval($_video['vid']); ?>">
-                                <td class="text-center"><input type="checkbox" name="delete" value="1"></td>
+                                <td class="text-center"><input type="checkbox" name="delete" value="<?php echo intval($_video['vid']); ?>"></td>
                                 <td class="text-center"><?php echo intval($_video['vid']);?></td>
                                 <td>
                                     <?php if($_video['sticky'] > 0) { ?><span class="badge bg-danger me-1">推荐</span><?php } ?>

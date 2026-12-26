@@ -62,6 +62,8 @@ class LegacyVideoBindingService
                     $write = $pdo->prepare("UPDATE $table SET v=? WHERE k=? AND BINARY v=?");
                     $write->execute([$json, $key, $raw]);
                 }
+                // 直接用 PDO 写库要自己通知驱动，读写分离时后续读取才会改走主库
+                if (method_exists($db, 'notifyWrite')) $db->notifyWrite();
                 if ($write->rowCount() !== 1) continue;
             }
             $catalog['legacy'] = array_intersect_key($next, $legacy);

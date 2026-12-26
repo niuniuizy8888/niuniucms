@@ -13,8 +13,11 @@ class VideoOriginService
 
     public static function sql(string $sql, array $args = []): \PDOStatement
     {
-        $stmt = _SERVER('db')->connect()->prepare($sql);
+        $db = _SERVER('db');
+        $stmt = $db->connect()->prepare($sql);
         if (!$stmt || !$stmt->execute($args)) throw new \RuntimeException('影片来源记录读写失败，请重试');
+        // 直接用 PDO 写库要自己通知驱动，读写分离时后续读取才会改走主库；只读语句不通知，免得读请求全压到主库
+        if (!preg_match('/^\s*\(?\s*(?:SELECT|SHOW|EXPLAIN|DESCRIBE)\b/i', $sql) && method_exists($db, 'notifyWrite')) $db->notifyWrite();
         return $stmt;
     }
 

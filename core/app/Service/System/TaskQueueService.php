@@ -98,6 +98,8 @@ class TaskQueueService
                 . ' (type, param, status, retry, error, create_date, run_date, finish_date) VALUES (?, ?, 0, 0, ?, ?, 0, 0)');
             $stmt->execute(array($type, $json, '', time()));
             $id = (int)$pdo->lastInsertId();
+            // 直接用 PDO 写库要自己通知驱动，读写分离时后续读取才会改走主库
+            if (method_exists($db, 'notifyWrite')) $db->notifyWrite();
             self::bumpQueueVer();
             return array('id' => $id, 'status' => self::STATUS_PENDING, 'reused' => false);
         } finally {
@@ -119,6 +121,7 @@ class TaskQueueService
 
     /**
      * 每条任务每轮只尝试一次；返回真实结果，失败不能按执行条数误报成功。
+     * 正被其他进程执行的任务不占名额：继续往后找，直到执行满 $limit 条或没有待办为止。
      * @param callable|null $filter 领取前逐条判断 fn(array $row): bool，$row 含 id/type/param/status/run_date；
      *                              返回 false 的任务原样留在队列，等有权限的人或命令行 worker 执行。null=全部执行
      */
@@ -146,12 +149,13 @@ class TaskQueueService
             }
         }
         // 轮流执行：没跑过的（run_date=0）在前，其余按上次执行时间；否则分批推进的长任务会一直挡住后面的
-        $attempted = array_column($results, 'id');
+        $seen = array_flip(array_map('intval', array_column($results, 'id')));
         $hasPending = false;
-        $pending = self::pendingCandidates($pdo, $table, $limit, $filter, $hasPending);
-        foreach ($pending as $row) {
+        foreach (self::pendingCandidates($db, $table, $limit, $filter, $hasPending) as $row) {
             if (count($results) >= $limit) break;
-            if (in_array((int)$row['id'], $attempted, true)) continue;
+            // 分批任务执行完一批会带着新的 run_date 回到队尾，翻页时可能再次遇到
+            if (isset($seen[(int)$row['id']])) continue;
+            $seen[(int)$row['id']] = true;
             $result = self::processTask((int)$row['id']);
             if ($result['attempted']) $results[] = $result;
         }
@@ -167,16 +171,18 @@ class TaskQueueService
     }
 
     /**
-     * 按执行顺序取最多 $limit 条可执行的待办任务。有过滤器时继续往后翻页，
-     * 排在前面的无权任务不会挡住后面有权执行的；翻页用 (run_date,id) 定位，不用 OFFSET。
+     * 按执行顺序逐条给出可执行的待办任务，一页用完才查下一页。排在前面的无权任务、
+     * 正被其他进程执行的任务都不会挡住后面能执行的；翻页用 (run_date,id) 定位，不用 OFFSET。
      * @param bool $hasPending 按引用回填：队列里是否还有待办（含被过滤的）
      */
-    private static function pendingCandidates(\PDO $pdo, string $table, int $limit, ?callable $filter, bool &$hasPending): array
+    private static function pendingCandidates($db, string $table, int $limit, ?callable $filter, bool &$hasPending): \Generator
     {
-        $size = $filter === null ? $limit : 100;
-        $found = array();
+        $size = $filter === null ? max($limit * 4, 10) : 100;
         $after = null;
         do {
+            // 上一页的任务可能执行了很久，期间驱动也许换过连接，每页重新取
+            $pdo = $db->connect();
+            if (!$pdo) throw new \RuntimeException('队列读取失败：数据库不可用');
             $stmt = $pdo->prepare('SELECT id,type,param,status,run_date FROM ' . $table . ' WHERE status = ?'
                 . ($after ? ' AND (run_date > ? OR (run_date = ? AND id > ?))' : '')
                 . ' ORDER BY run_date ASC, id ASC LIMIT ' . $size);
@@ -186,13 +192,10 @@ class TaskQueueService
             $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
             if ($rows) $hasPending = true;
             foreach ($rows as $row) {
-                if ($filter !== null && !$filter($row)) continue;
-                $found[] = $row;
-                if (count($found) >= $limit) return $found;
+                if ($filter === null || $filter($row)) yield $row;
             }
             $after = end($rows);
-        } while ($filter !== null && count($rows) === $size);
-        return $found;
+        } while (count($rows) === $size);
     }
 
     /** 主库读取，避免刚入队后从副本读不到任务。 */

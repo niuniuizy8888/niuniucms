@@ -297,7 +297,7 @@ function api_import_batch_item_find_by_batch($batch_id, $page = 1, $pagesize = 1
 }
 
 
-/** 转发 ApiBatchItemService::actionLabel()：动作/结果状态 → 中文标签（create/update/skip/unchanged/skipped_update/unbound）；未知状态回落「新增」。@param string $status @return string。@deprecated 兼容壳。 */
+/** 转发 ApiBatchItemService::actionLabel()：动作/结果状态 → 中文标签（create/update/unchanged/skipped_update/unbound/skip/skip_unknown）；未知状态回落「新增」。@param string $status @return string。@deprecated 兼容壳。 */
 function api_import_batch_item_action_label($status)
 {
     // hook model_api_import_batch_api_import_batch_item_action_label_start.php
@@ -307,7 +307,7 @@ function api_import_batch_item_action_label($status)
 }
 
 
-/** 转发 ApiBatchItemService::actionOptions()：动作筛选下拉（含 all 与六个具体状态 => 中文）。@return array。@deprecated 兼容壳。 */
+/** 转发 ApiBatchItemService::actionOptions()：动作筛选下拉（含 all、聚合项 skip 与各具体状态 => 中文）。@return array。@deprecated 兼容壳。 */
 function api_import_batch_item_action_options()
 {
     // hook model_api_import_batch_api_import_batch_item_action_options_start.php
@@ -348,7 +348,7 @@ function api_import_batch_item_keyword_match($haystack, $needle)
 
 
 /**
- * @deprecated 兼容壳：转发 ApiBatchItemService::matchesFilters()。对单条明细做内存过滤三条件：动作（skip 聚合 unchanged/skipped_update/unbound）、差异字段分组（与 diff_fields_arr 求交集）、关键词（匹配名称/差异字段/前后值快照）。
+ * @deprecated 兼容壳：转发 ApiBatchItemService::matchesFilters()。对单条明细做内存过滤三条件：动作（skip 聚合 ApiBatchItemService::SKIP_STATUSES）、差异字段分组（与 diff_fields_arr 求交集）、关键词（匹配名称/差异字段/前后值快照）。
  * @param array $item 明细行（含 findByBatch 补的 *_arr 字段） @param array $filters action_type/field_group/keyword
  * @return bool 是否命中全部条件
  */
@@ -406,9 +406,9 @@ function api_import_batch_item_analyze($items)
 
 
 /**
- * @deprecated 兼容壳：转发 ApiBatchItemService::skipBreakdown()。统计批次内跳过类明细（unchanged/skipped_update/unbound）的占比、摘要与主导项；老库无 result_status 列或 batch_id 为空时返回 supported=FALSE 的骨架（不发起查询）。
+ * @deprecated 兼容壳：转发 ApiBatchItemService::skipBreakdown()。统计批次内跳过类明细（ApiBatchItemService::SKIP_STATUSES）的占比、摘要与主导项；老库无 result_status 列或 batch_id 为空时返回 supported=FALSE 的骨架（不发起查询）。
  * @param int $batch_id @param int $fetch_limit 最多扫描条数
- * @return array {supported,total,summary,items,dominant_key,dominant_label,unchanged,skipped_update,unbound}
+ * @return array {supported,total,summary,items,dominant_key,dominant_label} 加上每个跳过状态的条数
  */
 function api_import_batch_skip_breakdown($batch_id, $fetch_limit = 5000)
 {

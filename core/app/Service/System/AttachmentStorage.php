@@ -360,10 +360,14 @@ class AttachmentStorage
             // Restrict transport to the administrator's explicitly configured FTP server.
             if ($file !== null) {
                 $opts[CURLOPT_FTP_CREATE_MISSING_DIRS] = CURLFTP_CREATE_DIR_RETRY;
-                $stream = fopen($file, 'rb');
+                $stream = @fopen($file, 'rb');
+                if (!is_resource($stream)) throw new \RuntimeException('本地图片文件不可读');
+                clearstatcache(true, $file);
+                $size = @filesize($file);
+                if ($size === false) throw new \RuntimeException('本地图片文件大小不可读');
                 $opts[CURLOPT_UPLOAD] = true;
                 $opts[CURLOPT_INFILE] = $stream;
-                $opts[CURLOPT_INFILESIZE] = filesize($file);
+                $opts[CURLOPT_INFILESIZE] = $size;
             } else $opts[CURLOPT_NOBODY] = true;
             if ($remove) $opts[CURLOPT_QUOTE] = ['DELE ' . rawurldecode($remote)];
             curl_setopt_array($ch, $opts);

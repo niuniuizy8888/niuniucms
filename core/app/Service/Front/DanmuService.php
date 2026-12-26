@@ -80,7 +80,8 @@ class DanmuService
 
         $result = \App\Service\Content\DanmuService::create($data);
         if ($result) {
-            return array('code' => 1, 'msg' => '发送成功', 'data' => $data, 'safe_token' => $tok);
+            // 回传的弹幕与 danmu-list 同一格式：入库行里有访客 IP 和转义过的文字，不能原样给前端
+            return array('code' => 1, 'msg' => '发送成功', 'data' => \App\Service\Content\DanmuService::formatData(array($data))[0], 'safe_token' => $tok);
         }
         return array('code' => 0, 'msg' => '发送失败', 'safe_token' => $tok);
     }

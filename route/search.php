@@ -54,14 +54,18 @@ exit;
 }
  
 $keyword = \App\Service\Front\SearchService::resolveKeyword();
-if ($keyword) {
-    // 安全审查 U-3：搜索页缓存键只由「解析后的关键词 + 页码 + 用户组 + 伪静态档位」构成（与 build() 实际输入一致），
+$searchPage = \App\Service\Front\SearchService::resolvePage();
+// 路径末段按页码解析时的原文（search-EVA-01 的「01」）；?keyword=…&page=… 没有这一段，为空串
+$pathPageSeg = \App\Service\Front\SearchService::pathPageSegment();
+// 关键词是「0」而末段非空（search-0-1）时下面会改搜「0-1」，同样要过频控
+if ($keyword || '' !== $pathPageSeg) {
+    // 安全审查 U-3：搜索页缓存键只由「解析后的关键词 + 页码 + 路径末段原文 + 用户组 + 伪静态档位」构成（与 build() 实际输入一致），
     // 不再取原始 URI——随机追加参数/编码变体不再各占一键；长关键词（>30 字）与深分页（>10）不缓存，键空间有界。
-    $searchPage = \App\Service\Front\SearchService::resolvePage();
-    $kwLen = function_exists('mb_strlen') ? mb_strlen((string)$keyword, 'UTF-8') : strlen((string)$keyword);
+    // 末段原文必须进键：search-26-7 可能显示「26-7」的结果，不能与 ?keyword=26&page=7 共用一份
+    $kwLen = function_exists('mb_strlen') ? mb_strlen($keyword . $pathPageSeg, 'UTF-8') : strlen($keyword . $pathPageSeg);
     $searchCacheHit = false;
     if (!$json && DEBUG == 0 && $kwLen <= 30 && $searchPage <= 10) {
-        $searchCacheKey = 'page_search_' . md5('kw:' . $keyword . '_p' . $searchPage . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0));
+        $searchCacheKey = 'page_search_' . md5('kw:' . $keyword . '_p' . $searchPage . '_s' . $pathPageSeg . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0));
         $searchCacheHit = page_cache_start($searchCacheKey);
         $search_cache_started = !$searchCacheHit;
     }
@@ -86,24 +90,37 @@ if ($keyword) {
         include _file(view_load('message'));
         exit;
     }
-    // 热词入库放在频控之后：被 429 拦下的请求不写库。命中整页缓存的搜索不占频控额度，
-    // 但热词照常计入（同 vod/art 命中缓存也补记浏览量），record() 自带单 IP 限速
-    \App\Service\Front\SearchService::recordKeyword($keyword);
-    if ($searchCacheHit) exit;
+    // 命中整页缓存的搜索不占频控额度，但热词照常计入（同 vod/art 命中缓存也补记浏览量），record() 自带单 IP 限速。
+    // 这一页当初若改搜了整串，记的也是整串
+    if ($searchCacheHit) {
+        $_hit_kw = '' === $pathPageSeg ? null : cache_get(page_cache_vkey($searchCacheKey . '_kw'));
+        \App\Service\Front\SearchService::recordKeyword(is_string($_hit_kw) && '' !== $_hit_kw ? $_hit_kw : $keyword);
+        exit;
+    }
 }
-$data = \App\Service\Front\SearchService::build($keyword, $conf, \App\Service\Front\SearchService::resolvePage());
-// 关键词本身以「-数字」结尾（如 26-27）：末段按页码解析后越界时，回退为整串关键词第 1 页
-if (!empty($data['redirect']) && '' !== \App\Service\Front\SearchService::pathPageSegment()) {
-    $_alt_kw = $keyword . '-' . \App\Service\Front\SearchService::pathPageSegment();
+$data = \App\Service\Front\SearchService::build($keyword, $conf, $searchPage);
+// 末段的数字也可能属于关键词（26-27、T-800、EVA-01、2046-0）：前面的词没有结果、页码越界或末段带前导零时，
+// 改搜整串的第 1 页；整串也没有结果就维持原来的解析
+if ('' !== $keyword && '' !== $pathPageSeg
+    && (0 === intval($data['num'] ?? 0) || !empty($data['redirect']) || str_starts_with($pathPageSeg, '0'))) {
+    $_alt_kw = $keyword . '-' . $pathPageSeg;
     $_alt = \App\Service\Front\SearchService::build($_alt_kw, $conf, 1);
     if (!empty($_alt['num'])) {
         $keyword = $_alt_kw;
         $data = $_alt;
+        // 供上面命中整页缓存时记热词；存得比页面久，页面还在时一定读得到。条件与 page_cache_end() 写缓存一致
+        if (!empty($search_cache_started) && intval($uid) < 1 && page_cache_host_cacheable()) {
+            cache_set(page_cache_vkey($searchCacheKey . '_kw'), $keyword, 600);
+        }
     }
 }
-// 越界页 → 302 到末页
+// 越界页 → 302：有结果回末页，没有结果回第 1 页
 if (!empty($data['redirect']) && !$json) {
     http_location($data['redirect']);
+}
+// 热词在关键词确定之后才记：被 429 拦下的请求不写库，跳转的请求由跳转后的那一页记一次
+if ($keyword) {
+    \App\Service\Front\SearchService::recordKeyword($keyword);
 }
 extract($data);
 $num = intval($num ?? 0);

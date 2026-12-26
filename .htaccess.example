@@ -3,8 +3,8 @@
 
 Options -Indexes -MultiViews
 
-# 1. 拒绝点文件与敏感扩展名（.git / .env / .sql / .bak / .log / .json 等）
-<FilesMatch "(^\.|^Dockerfile$|^docker-compose\.ya?ml$|\.(bak|old|tmp|swp|sql|log|lock|md|rdb|tar|gz|zip|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf)$)">
+# 1. 拒绝点文件与敏感扩展名（.git / .env / .sql / .bak / .log / .json、SQLite 数据库、压缩包等；\x7e 是编辑器备份 index.php~ 末尾的 ~）；FilesMatch 默认区分大小写，加 (?i) 才拦得住 BACKUP.SQL
+<FilesMatch "(?i)(^\.|^Dockerfile$|^docker-compose\.ya?ml$|\.(bak|old|orig|save|tmp|swp|swo|sql|(?:sqlite3?|db3?)(?:-(?:wal|shm|journal))?|log|lock|md|rdb|tar|tgz|gz|bz2|xz|zst|zip|rar|7z|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf|\w+\x7e)$)">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>
@@ -31,14 +31,14 @@ Options -Indexes -MultiViews
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
-    # 阻断内部与隐藏目录（兼容未单独启用子目录 .htaccess 的场景）
-    RewriteRule ^(?:\.|core/|data/|runtime/|tools/|docker/|route/|vendor/|install/|tests/|task/|preview/) - [F,L,NC]
+    # 阻断内部目录和任意层级的隐藏目录，如 template/<主题>/.git/（兼容未单独启用子目录 .htaccess 的场景）
+    RewriteRule (?:^|/)\.|^(?:core/|data/|runtime/|tools/|docker/|route/|vendor/|install/|tests/|task/|preview/|config/|lang/|model/|deploy/|dev/|graphify-out/) - [F,L,NC]
 
     # 阻断 PATH_INFO 混淆（如 /upload/x.jpg/index.php 或 /index.php/foo.js）
     RewriteRule \.php/ - [F,L,NC]
 
     # 阻断上传/模板/插件目录下的 PHP 脚本与原始模板文件直接访问
-    RewriteRule ^(?:upload|template|plugins)/.*\.(?:php\d*|phtml|phar|pht|phps)(?:/|$) - [F,L,NC]
+    RewriteRule ^(?:upload|template|plugins|addons)/.*\.(?:php\d*|phtml|phar|pht|phps)(?:/|$) - [F,L,NC]
     RewriteRule ^template/.*\.(?:s?html?|xhtml|xht|xml)$ - [F,L,NC]
     RewriteRule ^(?:plugins|addons)/[^/]+/(?:template|hook|overwrite|view/html)/ - [F,L,NC]
     RewriteRule ^upload/.*\.(?:html?|xhtml|xht|shtml|xml)$ - [F,L,NC]

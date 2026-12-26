@@ -296,7 +296,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                 $_SESSION['uid'] = 0;
                 $_SESSION['cid'] = $cid;
                 \App\Service\Account\SessionService::write($id, true);
-                if (function_exists('xn_log')) xn_log('session_redis_unavailable_fallback_mysql sid=' . $id, 'session_write_error');
+                if (function_exists('xn_log')) xn_log('session_redis_unavailable_fallback_mysql sid_hash=' . substr(hash('sha256', (string)$id), 0, 12), 'session_write_error');
             }
         }
         return true;

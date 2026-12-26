@@ -205,6 +205,8 @@ class VodBlockService
         }
 
         // 2 & 3. 各用 1 次 UNION ALL 拿全部频道的最新 ID 与热榜 ID
+        // SQLite 不接受带括号的 UNION 分段，段内也不能直接写 ORDER BY / LIMIT，要包成子查询
+        $part = 'sqlite' === $db->type ? "SELECT ch_cid, {$qId} FROM (%s)" : '(%s)';
         $listParts = array(); $listParams = array();
         $topParts = array();  $topParams = array();
         foreach ($chMeta as $cid => $m) {
@@ -212,13 +214,13 @@ class VodBlockService
             $cidsInt = array_values($m['child_cids']);
             $marks = implode(',', array_fill(0, count($cidsInt), '?'));
             if ($pagesize > 0) {
-                $listParts[] = "(SELECT ? AS ch_cid, {$qId} FROM {$idxTable} WHERE {$qCid} IN ({$marks}) ORDER BY {$qId} DESC LIMIT {$pagesize})";
+                $listParts[] = sprintf($part, "SELECT ? AS ch_cid, {$qId} FROM {$idxTable} WHERE {$qCid} IN ({$marks}) ORDER BY {$qId} DESC LIMIT {$pagesize}");
                 $listParams[] = intval($cid);
                 foreach ($cidsInt as $cc) $listParams[] = $cc;
             }
             if ($topsize > 0) {
-                $statusCond = $isVod ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql('`status`') : '';
-                $topParts[] = "(SELECT ? AS ch_cid, {$qId} FROM {$mainTable} WHERE {$qCid} IN ({$marks}){$statusCond} ORDER BY {$qViews} DESC LIMIT {$topsize})";
+                $statusCond = $isVod ? ' AND ' . \App\Service\Content\ContentVisibilityService::videoStatusSql($db->qi('status')) : '';
+                $topParts[] = sprintf($part, "SELECT ? AS ch_cid, {$qId} FROM {$mainTable} WHERE {$qCid} IN ({$marks}){$statusCond} ORDER BY {$qViews} DESC LIMIT {$topsize}");
                 $topParams[] = intval($cid);
                 foreach ($cidsInt as $cc) $topParams[] = $cc;
             }

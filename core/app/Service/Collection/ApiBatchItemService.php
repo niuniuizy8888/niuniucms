@@ -3,6 +3,12 @@ namespace App\Service\Collection;
 
 class ApiBatchItemService
 {
+    /**
+     * 归入「跳过」的结果状态。其中 skip 是采集时「源站线路在本站都没有对应播放器」的新片；
+     * origin_pending 是历史来源待站长确认、暂不更新的影片；
+     * skip_unknown 不落库，只给没有 result_status 列的旧明细表用：那里只记了跳过，没有记原因。
+     */
+    const SKIP_STATUSES = array('unchanged', 'skipped_update', 'unbound', 'origin_pending', 'skip', 'skip_unknown');
 
     /**
      * 取某采集批次的一页明细行并补齐展示字段（批次明细页/导出/分析的公共底座）。
@@ -11,7 +17,7 @@ class ApiBatchItemService
      * （不是返回空数组），所以调用方无需再判建表状态。经兼容壳 api_import_batch_item__find()
      * → ApiBatchService::itemRawFind()（$key='' ⇒ 返回数字下标的顺序列表，按 id 降序=最新在前）。
      *
-     * 逐行补的派生字段：action_type 缺省 'create'、result_status 缺省取 action_type、
+     * 逐行补的派生字段：action_type 缺省 'create'、result_status 缺省取 action_type（跳过的记为 skip_unknown）、
      * action_type_label 中文标签，以及把 diff_fields / diff_snapshot 两列的 JSON 解码为
      * diff_fields_arr / diff_snapshot_arr（解码失败或非数组一律归零成空数组，不让脏 JSON 打穿视图）。
      *
@@ -35,7 +41,7 @@ class ApiBatchItemService
     private static function hydrateItem(array &$item): void
     {
         $item['action_type'] = $item['action_type'] ?? 'create';
-        $item['result_status'] = $item['result_status'] ?? $item['action_type'];
+        $item['result_status'] = $item['result_status'] ?? ($item['action_type'] === 'skip' ? 'skip_unknown' : $item['action_type']);
         $item['action_type_label'] = self::actionLabel($item['result_status']);
         $item['diff_fields_arr'] = !empty($item['diff_fields']) ? xn_json_decode($item['diff_fields']) : array();
         if (!is_array($item['diff_fields_arr'])) {
@@ -47,21 +53,23 @@ class ApiBatchItemService
         }
     }
 
-    /** 动作/结果状态的中文标签（create 新增 / update 更新 / skip 全部跳过 / unchanged 无变化 / skipped_update 跳过更新 / unbound 未绑定分类）。⚠ 未知或空状态一律回落「新增」——老库无 result_status 列时的兜底口径，不是判定依据。@param string $status 状态原值 @return string */
+    /** 动作/结果状态的中文标签（create 新增 / update 更新 / unchanged 无变化 / skipped_update 跳过更新 / unbound 未绑定分类 / origin_pending 来源待确认 / skip 未配置播放器 / skip_unknown 跳过）。⚠ 未知或空状态一律回落「新增」——老库无 result_status 列时的兜底口径，不是判定依据。@param string $status 状态原值 @return string */
     public static function actionLabel($status): string
     {
         $labels = array(
             'create' => '新增',
             'update' => '更新',
-            'skip' => '全部跳过',
             'unchanged' => '无变化',
             'skipped_update' => '跳过更新',
             'unbound' => '未绑定分类',
+            'origin_pending' => '来源待确认',
+            'skip' => '未配置播放器',
+            'skip_unknown' => '跳过',
         );
         return $labels[$status] ?? '新增';
     }
 
-    /** 后台「动作」筛选下拉的选项集（key=>中文），含 all 与六个具体状态；与 actionLabel() 的标签表同源同口径，改一处要同步另一处。@return array 状态值=>显示文案 */
+    /** 后台「动作」筛选下拉的选项集（key=>中文）。除两项外与 actionLabel() 的标签表同源同口径，改一处要同步另一处：skip 是「全部跳过」的聚合筛选；「未配置播放器」在库里的状态值也叫 skip，单独筛选时用 no_player。@return array 筛选值=>显示文案 */
     public static function actionOptions(): array
     {
         return array(
@@ -72,6 +80,8 @@ class ApiBatchItemService
             'unchanged' => '无变化',
             'skipped_update' => '跳过更新',
             'unbound' => '未绑定分类',
+            'origin_pending' => '来源待确认',
+            'no_player' => '未配置播放器',
         );
     }
 
@@ -112,7 +122,7 @@ class ApiBatchItemService
      * 对单条明细做内存过滤（三条件 AND，任一不满足即 FALSE）——批次明细量大时在 PHP 侧筛，
      * 不拼 LIKE/IN 打 SQL，因此必须先经 findByBatch() 补出 diff_fields_arr 等派生字段。
      *
-     *  · action_type：'all' 跳过；'skip' 是聚合口径，命中 unchanged/skipped_update/unbound 三者之一；
+     *  · action_type：'all' 跳过；'skip' 是聚合口径，命中 SKIP_STATUSES 中任意一个；'no_player' 对应状态 skip；
      *    其余值与 result_status（缺失回落 action_type，再缺失按 'create'）严格比较（in_array/=== 均走严格）。
      *  · field_group：'all' 跳过；否则要求该行差异标签与本分组标签有交集（分组未知/无差异 ⇒ 不命中）。
      *  · keyword：'all' 之外按「名称 → 差异字段串 → 前后值快照(label/old/new)」顺序试匹配，命中即过。
@@ -130,10 +140,10 @@ class ApiBatchItemService
         $item_action = $item['result_status'] ?? ($item['action_type'] ?? 'create');
         if ($action_type !== 'all') {
             if ($action_type === 'skip') {
-                if (!in_array($item_action, array('unchanged', 'skipped_update', 'unbound'), TRUE)) {
+                if (!in_array($item_action, self::SKIP_STATUSES, TRUE)) {
                     return FALSE;
                 }
-            } elseif ($item_action !== $action_type) {
+            } elseif ($item_action !== ($action_type === 'no_player' ? 'skip' : $action_type)) {
                 return FALSE;
             }
         }
@@ -226,17 +236,18 @@ class ApiBatchItemService
     private static function paginateFilteredSql($db, int $batch_id, array $filters, int $page, int $pagesize): array
     {
         $table = $db->qi(\App\Service\Collection\ApiBatchService::itemTable());
-        $cols = '`id`,`batch_id`,`vid`,`cid`,`vod_name`,`action_type`,`result_status`,`diff_fields`,`diff_snapshot`,`update_scope`,`create_date`';
-        $where = array('`batch_id` = ?');
+        $cols = implode(',', array_map(array($db, 'qi'), array('id', 'batch_id', 'vid', 'cid', 'vod_name', 'action_type', 'result_status', 'diff_fields', 'diff_snapshot', 'update_scope', 'create_date')));
+        list($qId, $qName, $qStatus, $qFields, $qSnapshot) = array_map(array($db, 'qi'), array('id', 'vod_name', 'result_status', 'diff_fields', 'diff_snapshot'));
+        $where = array($db->qi('batch_id') . ' = ?');
         $params = array($batch_id);
 
         $action_type = $filters['action_type'] ?? 'all';
         if ($action_type !== 'all') {
             if ($action_type === 'skip') {
-                $where[] = "`result_status` IN ('unchanged','skipped_update','unbound')";
+                $where[] = "{$qStatus} IN ('" . implode("','", self::SKIP_STATUSES) . "')";
             } else {
-                $where[] = '`result_status` = ?';
-                $params[] = (string)$action_type;
+                $where[] = "{$qStatus} = ?";
+                $params[] = $action_type === 'no_player' ? 'skip' : (string)$action_type;
             }
         }
 
@@ -251,10 +262,10 @@ class ApiBatchItemService
                 $utf8 = trim((string)json_encode($lb, JSON_UNESCAPED_UNICODE), '"');
                 $esc = trim((string)json_encode($lb), '"');
                 if ($utf8 === $esc) {
-                    $or[] = '`diff_fields` LIKE ?';
+                    $or[] = "{$qFields} LIKE ?";
                     $params[] = '%"' . like_escape($utf8) . '"%';
                 } else {
-                    $or[] = '(`diff_fields` LIKE ? OR `diff_fields` LIKE ?)';
+                    $or[] = "({$qFields} LIKE ? OR {$qFields} LIKE ?)";
                     $params[] = '%"' . like_escape($utf8) . '"%';
                     $params[] = '%"' . like_escape($esc) . '"%';
                 }
@@ -273,7 +284,7 @@ class ApiBatchItemService
             $items = array();
             if ($total > 0) {
                 $stRows = $db->prepare_execute(
-                    "SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY `id` DESC LIMIT {$pagesize} OFFSET {$offset}",
+                    "SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY {$qId} DESC LIMIT {$pagesize} OFFSET {$offset}",
                     $params
                 );
                 $items = $stRows ? (array)$stRows->fetchAll(\PDO::FETCH_ASSOC) : array();
@@ -296,15 +307,15 @@ class ApiBatchItemService
         $kwEsc = trim((string)json_encode($keyword), '"');
         if ($kwEsc !== $keyword) {
             $likeEsc = '%' . like_escape($kwEsc) . '%';
-            $where[] = '(`vod_name` LIKE ? OR `diff_fields` LIKE ? OR `diff_fields` LIKE ? OR `diff_snapshot` LIKE ? OR `diff_snapshot` LIKE ?)';
+            $where[] = "({$qName} LIKE ? OR {$qFields} LIKE ? OR {$qFields} LIKE ? OR {$qSnapshot} LIKE ? OR {$qSnapshot} LIKE ?)";
             array_push($params, $likeUtf8, $likeUtf8, $likeEsc, $likeUtf8, $likeEsc);
         } else {
-            $where[] = '(`vod_name` LIKE ? OR `diff_fields` LIKE ? OR `diff_snapshot` LIKE ?)';
+            $where[] = "({$qName} LIKE ? OR {$qFields} LIKE ? OR {$qSnapshot} LIKE ?)";
             array_push($params, $likeUtf8, $likeUtf8, $likeUtf8);
         }
         $wSql = implode(' AND ', $where);
         // 设候选行上限 5000，防止大批量批次搜常见词拉取全部 MEDIUMTEXT 快照导致 PHP OOM
-        $stRows = $db->prepare_execute("SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY `id` DESC LIMIT 5000", $params);
+        $stRows = $db->prepare_execute("SELECT {$cols} FROM {$table} WHERE {$wSql} ORDER BY {$qId} DESC LIMIT 5000", $params);
         $candidates = $stRows ? (array)$stRows->fetchAll(\PDO::FETCH_ASSOC) : array();
         $filtered = array();
         foreach ($candidates as $item) {
@@ -354,7 +365,7 @@ class ApiBatchItemService
         return $rows;
     }
 
-    /** 明细集合的动作统计：按 result_status（回落 action_type，再回落 'create'）分桶计数——'update' 计更新、unchanged/skipped_update/unbound 计跳过、其余全算新增；同时累加平均差异字段数与 TOP5 字段/更新范围/动作（arsort 降序 + array_slice 取前 5）。注意 'skip' 这个状态值本身不进 skip_count（只认三个细分状态）。@param array $items 明细行列表 @return array 统计骨架（total/create_count/update_count/skip_count/avg_diff_fields/top_fields/top_scopes/top_actions）；空入参返回全零骨架而非 NULL */
+    /** 明细集合的动作统计：按 result_status（回落 action_type，再回落 'create'）分桶计数——'update' 计更新、SKIP_STATUSES 里的状态计跳过、其余全算新增；同时累加平均差异字段数与 TOP5 字段/更新范围/动作（arsort 降序 + array_slice 取前 5）。@param array $items 明细行列表 @return array 统计骨架（total/create_count/update_count/skip_count/avg_diff_fields/top_fields/top_scopes/top_actions）；空入参返回全零骨架而非 NULL */
     public static function analyze($items): array
     {
         $stats = array(
@@ -378,7 +389,7 @@ class ApiBatchItemService
             $action = $item['result_status'] ?? ($item['action_type'] ?? 'create');
             if ($action === 'update') {
                 $stats['update_count']++;
-            } elseif (in_array($action, array('unchanged', 'skipped_update', 'unbound'), TRUE)) {
+            } elseif (in_array($action, self::SKIP_STATUSES, TRUE)) {
                 $stats['skip_count']++;
             } else {
                 $stats['create_count']++;
@@ -408,7 +419,7 @@ class ApiBatchItemService
         return $stats;
     }
 
-    /** 批次「跳过」明细的构成分析（unchanged/skipped_update/unbound 各自的条数与占比、summary 文案、主导项 dominant_key/label）。老库没有 result_status 列或 $batch_id 为空时返回 supported=FALSE 的骨架且不发起查询 ⇒ 视图须先判 supported。取数复用 filterResult()，受 $fetch_limit 截断。@param int $batch_id @param int $fetch_limit 最多扫描条数（默认 5000） @return array {supported,total,summary,items,dominant_key,dominant_label,unchanged,skipped_update,unbound} */
+    /** 批次「跳过」明细的构成分析（SKIP_STATUSES 各自的条数与占比、summary 文案、主导项 dominant_key/label）。老库没有 result_status 列或 $batch_id 为空时返回 supported=FALSE 的骨架且不发起查询 ⇒ 视图须先判 supported。取数复用 filterResult()，受 $fetch_limit 截断。@param int $batch_id @param int $fetch_limit 最多扫描条数（默认 5000） @return array {supported,total,summary,items,dominant_key,dominant_label} 加上每个跳过状态的条数 */
     public static function skipBreakdown($batch_id, $fetch_limit = 5000): array
     {
         $batch_id = intval($batch_id);
@@ -434,16 +445,17 @@ class ApiBatchItemService
         }
         $counters = array();
         foreach ($ids as $id) {
-            $counters[$id] = array('unchanged' => 0, 'skipped_update' => 0, 'unbound' => 0);
+            $counters[$id] = array_fill_keys(self::SKIP_STATUSES, 0);
         }
         $db = _SERVER('db');
         if ($db && method_exists($db, 'prepare_execute')) {
-            $table = \App\Service\Collection\ApiBatchService::itemTable();
-            $statuses = array('unchanged', 'skipped_update', 'unbound');
+            $table = $db->qi(\App\Service\Collection\ApiBatchService::itemTable());
+            list($qBatch, $qStatus, $qCnt) = array_map(array($db, 'qi'), array('batch_id', 'result_status', 'cnt'));
+            $statuses = self::SKIP_STATUSES;
             foreach (array_chunk($ids, 200) as $chunk) {
                 $idMarks = implode(',', array_fill(0, count($chunk), '?'));
                 $stMarks = implode(',', array_fill(0, count($statuses), '?'));
-                $sql = "SELECT `batch_id`, `result_status`, COUNT(*) AS `cnt` FROM `{$table}` WHERE `batch_id` IN ({$idMarks}) AND `result_status` IN ({$stMarks}) GROUP BY `batch_id`, `result_status`";
+                $sql = "SELECT {$qBatch}, {$qStatus}, COUNT(*) AS {$qCnt} FROM {$table} WHERE {$qBatch} IN ({$idMarks}) AND {$qStatus} IN ({$stMarks}) GROUP BY {$qBatch}, {$qStatus}";
                 $stmt = $db->prepare_execute($sql, array_merge($chunk, $statuses));
                 if ($stmt) {
                     foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -459,7 +471,7 @@ class ApiBatchItemService
         $result = array();
         foreach ($counters as $bid => $counter) {
             $stats = self::emptySkipBreakdown(TRUE);
-            $total = $counter['unchanged'] + $counter['skipped_update'] + $counter['unbound'];
+            $total = array_sum($counter);
             $stats['total'] = $total;
             if ($total <= 0) {
                 $stats['summary'] = '暂无跳过明细';
@@ -479,6 +491,7 @@ class ApiBatchItemService
                 $ratio = round($count / max(1, $total) * 100, 1);
                 $stats['items'][] = array(
                     'key' => $status,
+                    'filter' => $status === 'skip' ? 'no_player' : $status,
                     'label' => self::actionLabel($status),
                     'count' => $count,
                     'ratio' => $ratio,
@@ -502,10 +515,7 @@ class ApiBatchItemService
             'items' => array(),
             'dominant_key' => '',
             'dominant_label' => '',
-            'unchanged' => 0,
-            'skipped_update' => 0,
-            'unbound' => 0,
-        );
+        ) + array_fill_keys(self::SKIP_STATUSES, 0);
     }
 
     /** 给批次行追加 _skip_breakdown 字段（skipBreakdown(intval($batch['id']))）后**返回新数组**——值传递不回写入参，调用方必须接住返回值；入参为空或非数组时原样返回。@param array $batch 批次行 @param int $fetch_limit 透传给 skipBreakdown() @return array|mixed 追加派生键的批次行；非数组入参为原值（类型不定） */

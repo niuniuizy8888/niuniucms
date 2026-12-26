@@ -1595,6 +1595,7 @@ class HTML_White
         foreach ($attrs as $name => $value) {
 
             $name = strtolower($name);
+            $value = (string)$value; // 没写值的属性（<a href>）解析出来是 NULL，PHP 8.1 起传给字符串函数会报弃用
 
             if (str_contains($name, 'on')) continue;
 
@@ -1745,10 +1746,6 @@ class HTML_White
                 }
             } else {
                 continue;
-            }
-
-            if (($value === true) || (is_null($value))) {
-                $value = $name;
             }
 
             $tempval = preg_replace_callback('/&#(\d+);?/m', array($this, 'chr_callback'), $value); //"'

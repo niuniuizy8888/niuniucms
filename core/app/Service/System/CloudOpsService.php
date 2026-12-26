@@ -767,16 +767,20 @@ class CloudOpsService
      * 下载并应用云端升级包（整站覆盖，高危写路径）。链路与防线：
      * ① $url 非 http(s) 形态先试 core_decrypt 还原（兼容商店旧密文下发），仍不合法拒绝；
      * ② 主机白名单纵深 = 仅 cloud_api 主机及其子域（302 逐跳复查不变）；
-     * ③ http_download_to_file 流式下载（200MB 上限、PK 魔数校验）落 runtime/cache/<版本>.zip；
+     * ③ http_download_to_file 流式下载（200MB 上限、全程 120 秒、PK 魔数校验）落 runtime/cache/<版本>.zip；
      * ④ zip 闸：条目 ≤5000、validateUpgradeZip、总解压体积 ≤1GB、符号链接条目拒收；
      * ⑤ 解压临时目录 → 复制回站点根；记录版本以包内自陈为准（与传入不一致时按包内值并写 upgrade_error 日志）。
      * 任一闸失败即返回 FALSE 并清理已下载的包。
+     * 从下载到收尾全程持有 acquireUpgradeLock() 的独占锁，同一站点同时只会有一个升级在跑；浏览器断开不会中断。
      * @param string $url 商店下发的包地址（明文或 core_encrypt 密文）
      * @param string $cloud_version 商店下发版本号（仅用作临时路径命名，最终记录值取包内版本）
      * @return bool TRUE=下载校验并覆盖成功；FALSE=任一环节拒绝（error_log 留痕）
      */
     public static function updateDown($url, $cloud_version)
     {
+        // 从下载到收尾要跑几分钟：浏览器断开、默认的执行时长上限都不能把进程停在写文件的半途
+        @ignore_user_abort(true);
+        function_exists('set_time_limit') && @set_time_limit(300);
         $conf = _SERVER('conf');         global $config;
         self::$upgradeFinishError = '';
         $configFile = \nncms_runtime_path_w('config.php');
@@ -825,17 +829,11 @@ class CloudOpsService
             self::upgradeLogError('update_down error: invalid cloud_version format');
             return false;
         }
-        $upgradeLock = 'cms_upgrade';
-        if (function_exists('xn_lock_start') && !xn_lock_start($upgradeLock, 120)) {
-            self::upgradeLogError('update_down error: another upgrade is already in progress');
-            return false;
-        }
+        $lockFp = self::acquireUpgradeLock((string)($conf['cache_path'] ?? ''));
+        if (!is_resource($lockFp)) return false;
         $save_path = APP_PATH . 'runtime/cache/upgrade_' . $cloud_version . '_' . getmypid() . '_' . bin2hex(random_bytes(4)) . '.zip';
-        $releaseLock = static function () use ($upgradeLock) {
-            if (function_exists('xn_lock_end')) xn_lock_end($upgradeLock);
-        };
         try {
-        $dl = http_download_to_file($url, $save_path, 200 * 1048576, 60, 5, 'PK', 0, 'cloud', $cloudHosts);
+        $dl = http_download_to_file($url, $save_path, 200 * 1048576, 60, 5, 'PK', 120, 'cloud', $cloudHosts);
         if (!$dl['ok'] || $dl['bytes'] < 4) {
             if (is_file($save_path)) @unlink($save_path);
             self::upgradeLogError('update_down error: download failed (' . $dl['error'] . ', ' . $dl['bytes'] . 'B)');
@@ -959,9 +957,36 @@ class CloudOpsService
             $excludeFiles[] = 'core/config/' . $_cfgName . '.php';
             $excludeFiles[] = 'data/' . $_cfgName . '.php';
         }
+        // 后台入口：出厂包只带 admin.php，线上入口在安装时已随机改名。发布前就把包内 admin.php 改成线上文件名，
+        // 入口才会和其他文件走同一套预检（可写性、符号链接）、备份与回滚，默认名 admin.php 也不会落到站点根。
         $liveAdminEntry = isset($conf['admin_entry']) ? trim((string)$conf['admin_entry']) : '';
-        if ('' !== $liveAdminEntry && 'admin.php' !== $liveAdminEntry && preg_match('#^[A-Za-z0-9_\-]{1,64}\.php$#', $liveAdminEntry)) {
-            $excludeFiles[] = $liveAdminEntry;
+        $pkgHasEntry = is_file($tmpdir . 'admin.php');
+        $hadLiveEntry = false;
+        $entryStaged = false;
+        if ('' !== $liveAdminEntry && (strcasecmp($liveAdminEntry, 'admin.php') !== 0 || self::isSeparateAdminEntry(APP_PATH, $liveAdminEntry))) {
+            if (!preg_match('#^[A-Za-z0-9_\-]{1,64}\.php$#D', $liveAdminEntry)) {
+                // 不知道线上入口是哪个文件，没法升级它；根目录原本没有 admin.php 时也不要新放一个出来
+                if (!file_exists(APP_PATH . 'admin.php')) {
+                    $excludeFiles[] = 'admin.php';
+                    self::upgradeLogError('update_down: admin_entry invalid, admin entry not upgraded: ' . $liveAdminEntry);
+                }
+            } elseif (!$pkgHasEntry) {
+                $excludeFiles[] = $liveAdminEntry;
+            } else {
+                // 包里另有同名文件（不分大小写）时只能留下一个，入口和那个文件必有一个被盖掉，宁可不升级
+                $nameTaken = false;
+                foreach ((array)@scandir($tmpdir) as $_pkgName) {
+                    if ('admin.php' !== $_pkgName && strcasecmp((string)$_pkgName, $liveAdminEntry) === 0) $nameTaken = true;
+                }
+                $entryStaged = !$nameTaken && @rename($tmpdir . 'admin.php', $tmpdir . $liveAdminEntry);
+                if (!$entryStaged) {
+                    @unlink($save_path);
+                    rmdir_recusive($tmpdir, 0);
+                    self::upgradeLogError('update_down rejected: cannot stage admin entry as ' . $liveAdminEntry . ($nameTaken ? ' (the package already contains a file with this name, change admin_entry first)' : ''));
+                    return false;
+                }
+                $hadLiveEntry = is_file(APP_PATH . $liveAdminEntry);
+            }
         }
         $pkgRetiredFile = $tmpdir . 'core/config/upgrade_deleted.php';
         $liveRetiredFile = APP_PATH . 'core/config/upgrade_deleted.php';
@@ -1001,7 +1026,7 @@ class CloudOpsService
         if (!$deploy['ok']) {
             if (is_file($save_path)) @unlink($save_path);
             if (($deploy['stage'] ?? '') !== 'preflight' && ($deploy['stage'] ?? '') !== 'collect') {
-                // 回滚完成后仅恢复插件启用状态；applyDirectory 已将 admin.php 回滚至原状，禁止在回滚态调用 syncAdminEntry 以免误删入口
+                // 回滚完成后仅恢复插件启用状态；applyDirectory 已将后台入口回滚至原状，禁止在回滚态调用 syncAdminEntry 以免误删入口
                 self::restorePluginState($pluginState);
             }
             $rbMsg = (($deploy['stage'] ?? '') === 'preflight' || ($deploy['stage'] ?? '') === 'collect')
@@ -1013,9 +1038,13 @@ class CloudOpsService
             return false;
         }
         self::restorePluginState($pluginState);
-        // 后台入口同理：出厂包只带 admin.php，线上入口在安装时已随机改名
-        // ⇒ 整包覆盖既升级不到线上入口文件（它不在包里），又会把众所周知的 admin.php 写回根目录
-        self::syncAdminEntry();
+        if ($entryStaged) {
+            // 入口已随事务写到线上文件名，这里只清掉以前的升级留在根目录的默认 admin.php；
+            // 线上入口原先不存在时先留着它：管理员可能正是从 admin.php 进来的
+            if ($hadLiveEntry) self::removeDefaultAdminEntry(APP_PATH, $liveAdminEntry);
+        } elseif ($pkgHasEntry) {
+            self::syncAdminEntry();
+        }
         if (is_file($save_path)) @unlink($save_path);
         // 版本号属启动期配置：入口与云版本展示在 KV 注入前即读取，保留物理写 config.php；收尾任一步失败返回 false 避免假成功
         $settingsBefore = setting_get('conf');
@@ -1025,8 +1054,42 @@ class CloudOpsService
         setting_set('conf', $config);
         return TRUE;
         } finally {
-            $releaseLock();
+            // 只解锁、不删锁文件：删掉它会让正等着的进程锁到另一个文件上，互斥就失效了
+            flock($lockFp, LOCK_UN);
+            fclose($lockFp);
         }
+    }
+
+    /**
+     * 抢占本站点的升级独占锁（非阻塞 flock）。
+     *
+     * 锁跟着文件句柄走，进程退出时由系统自动释放，因此不需要「超过多少秒算过期」——旧的 120 秒过期回收
+     * 会在升级还没结束时放进第二个升级，且先结束的一方会删掉后来者的锁。
+     * 优先用缓存目录里的点文件（清缓存不会删它）；缓存目录不可写时退到系统临时目录，文件名按站点根路径区分。
+     *
+     * @return resource|null 已加锁的句柄；已有升级在跑或两处都建不了锁文件时为 null（已写 upgrade_error 日志）
+     */
+    private static function acquireUpgradeLock(string $cachePath): mixed
+    {
+        $files = array();
+        if ('' !== $cachePath && is_dir($cachePath)) $files[] = rtrim($cachePath, '/\\') . '/.cms_upgrade.lock';
+        $files[] = rtrim(sys_get_temp_dir(), '/\\') . '/nncms_upgrade_' . substr(hash('sha256', (string)(realpath(APP_PATH) ?: APP_PATH)), 0, 16) . '.lock';
+        foreach ($files as $file) {
+            if (is_link($file)) continue;
+            // 锁文件可能是另一个系统用户（如命令行）建的，没有写权限时只读打开同样能加锁
+            $lockFp = @fopen($file, 'cb') ?: @fopen($file, 'rb');
+            if (!is_resource($lockFp)) continue;
+            $busy = 0;
+            if (flock($lockFp, LOCK_EX | LOCK_NB, $busy)) return $lockFp;
+            fclose($lockFp);
+            if ($busy) {
+                self::upgradeLogError('update_down error: another upgrade is already in progress');
+                return null;
+            }
+            // 走到这里说明该文件系统不支持文件锁，换下一个位置
+        }
+        self::upgradeLogError('update_down error: cannot create the upgrade lock file');
+        return null;
     }
 
     /**
@@ -1204,20 +1267,63 @@ class CloudOpsService
     }
 
     /**
-     * 升级后同步后台入口文件（发布打包轮）。
+     * $entry 是不是与默认名 admin.php 互不相干的另一个文件。
      *
-     * 事实：出厂包**只带 `admin.php`**（config.default.php 的 admin_entry 出厂值），
-     * 而安装向导成功后会把根目录 admin.php 随机改名（如 `admin.php`）并回写 config.admin_entry
-     * ⇒ 对这类站点，`updateDown()` 的整包覆盖既 ①升级不到真正的入口文件（随机名文件不在包里，
-     * 永远停在旧版本），又 ②把众所周知的 `admin.php` 重新写回根目录（改名站点因此多出一个可被扫描到的第二入口）。
+     * Windows / macOS 的文件系统默认不区分大小写，`Admin.php` 就是 `admin.php`；硬链接、软链接也会让两个名字
+     * 指向同一份内容。结果直接决定能不能删 admin.php，所以拿不准时一律回答「不是」。
+     */
+    private static function isSeparateAdminEntry(string $base, string $entry): bool
+    {
+        clearstatcache(true);
+        $packed = $base . 'admin.php';
+        $live = $base . $entry;
+        if (strcasecmp($entry, 'admin.php') === 0) {
+            // 只差大小写：目录里同时列得出两个名字才是两个文件；只列得出 $entry 时，还要用默认名确实访问不到它
+            $names = @scandir($base);
+            if (!is_array($names) || !in_array($entry, $names, true)) return false;
+            if (!in_array('admin.php', $names, true)) return !file_exists($packed);
+        }
+        $realPacked = realpath($packed);
+        $realLive = realpath($live);
+        if (false === $realPacked || false === $realLive || $realPacked === $realLive) return false;
+        if (DIRECTORY_SEPARATOR === '\\' && strcasecmp($realPacked, $realLive) === 0) return false;
+        $statPacked = @stat($packed);
+        $statLive = @stat($live);
+        if (!is_array($statPacked) || !is_array($statLive)) return false;
+        return $statPacked['dev'] !== $statLive['dev'] || $statPacked['ino'] !== $statLive['ino'];
+    }
+
+    /** 删除站点根的默认入口 admin.php；它就是线上入口本身（或无法确认不是）时不删，否则后台会没有入口可进 */
+    private static function removeDefaultAdminEntry(string $base, string $entry): bool
+    {
+        $packed = $base . 'admin.php';
+        if (!is_file($packed) || is_link($packed) || !self::isSeparateAdminEntry($base, $entry)) return false;
+        if (!@unlink($packed)) {
+            self::upgradeLogError('update_down: cannot remove the default admin.php, please delete it manually');
+            return false;
+        }
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($packed, true);
+        }
+        return true;
+    }
+
+    /**
+     * 用站点根的默认入口 `admin.php` 更新改过名的线上入口（发布打包轮）。
+     *
+     * 出厂包**只带 `admin.php`**（config.default.php 的 admin_entry 出厂值），而安装向导成功后会把它随机改名
+     * 并回写 config.admin_entry。`updateDown()` 在发布前就把包内 admin.php 改成线上文件名，入口随事务一起预检、
+     * 备份和回滚；没有这样改名的升级（如入口名不合法）才由本方法收尾。
      *
      * 处理：线上入口名合法且该文件确实存在时，用**包内新版入口内容**覆盖它（保留文件名与权限位），
      * 成功后删除包内带回的 `admin.php`。任一条不满足即维持原状：
+     *   - 入口名就是 admin.php（只差大小写也算，Windows / macOS 上是同一个文件）⇒ 不动
      *   - 入口名非法（非 `^[A-Za-z0-9_-]{1,64}\.php$` / 含路径分隔 / realpath 逃出站点根）⇒ 不写，
      *     且**保留** admin.php（防配置被改成任意路径写；admin_entry 已在 KV 剥除名单内，属纵深防御）
      *   - 线上入口文件不存在或是软链 ⇒ 不写且**保留** admin.php（否则会把后台彻底锁死，包内 admin.php 至少还能作为线索）
      *   - 包内无 admin.php（非本出厂形态）⇒ 不动
      *   - 内容已一致 ⇒ 只删 admin.php
+     *   - 两个名字指向同一个文件（硬链接等）或无法确认 ⇒ 不删 admin.php
      *
      * @param string|null $base 站点根（默认 APP_PATH；仅供离线/沙箱场景注入）
      * @return string noop|removed|synced|skipped
@@ -1228,7 +1334,7 @@ class CloudOpsService
         if (!is_file($packed) || is_link($packed)) return 'noop';
         $conf = function_exists('_SERVER') ? _SERVER('conf') : NULL;
         $entry = (is_array($conf) && isset($conf['admin_entry'])) ? trim((string)$conf['admin_entry']) : '';
-        if ('' === $entry || 'admin.php' === $entry) return 'noop'; // 未改名：包内 admin.php 就是本机入口
+        if ('' === $entry || strcasecmp($entry, 'admin.php') === 0) return 'noop'; // 未改名：包内 admin.php 就是本机入口
         // 入口名白名单（与安装向导同口径 + 末尾必须是 .php）
         if (!preg_match('#^[A-Za-z0-9_\-]{1,64}\.php$#', $entry) || basename($entry) !== $entry) {
             self::upgradeLogError('update_down: admin_entry invalid, keep packed admin.php: ' . $entry);
@@ -1258,8 +1364,7 @@ class CloudOpsService
         $old = file_get_contents($live);
         if ($old === $new) {
             // 已是同一份代码：入口无需改写，仅清掉包内带回的默认名文件
-            @unlink($packed);
-            return 'removed';
+            return self::removeDefaultAdminEntry($base, $entry) ? 'removed' : 'noop';
         }
         $mode = fileperms($live);
         $r = file_put_contents_try($live, $new);
@@ -1271,10 +1376,7 @@ class CloudOpsService
         if (function_exists('opcache_invalidate')) {
             @opcache_invalidate($live, true);
         }
-        @unlink($packed);
-        if (function_exists('opcache_invalidate')) {
-            @opcache_invalidate($packed, true);
-        }
+        self::removeDefaultAdminEntry($base, $entry);
         return 'synced';
     }
 

@@ -255,7 +255,7 @@
                     html: '画中画',
                     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 1024 1024"><path d="M844.8 219.648H179.2c-6.144 0-10.24 4.608-10.24 10.752v563.2c0 5.632 4.096 10.24 10.24 10.24h256V896h-256A102.4 102.4 0 0 1 76.8 793.6V230.4c0-56.832 45.568-102.4 102.4-102.4h665.6a102.4 102.4 0 0 1 102.4 102.4v204.8h-92.16V230.4c0-6.144-4.608-10.752-10.24-10.752M614.4 588.8c-28.672 0-51.2 22.528-51.2 51.2v204.8c0 28.16 22.528 51.2 51.2 51.2H896c28.16 0 51.2-23.04 51.2-51.2V640c0-28.672-23.04-51.2-51.2-51.2Z"></path></svg>',
                     switch: false,
-                    onSwitch: function (item, $dom, event) {
+                    onSwitch: function (item, dom, event) {
                         const nextState = !item.switch;
                         art.pip = nextState;
                         item.tooltip = nextState ? '开启画中画' : '关闭画中画';
@@ -266,7 +266,7 @@
                     html: '网页全屏',
                     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" class="icon" viewBox="0 0 1152 1024"><path d="M1075.2 0H76.8A76.8 76.8 0 0 0 0 76.8v870.4a76.8 76.8 0 0 0 76.8 76.8h998.4a76.8 76.8 0 0 0 76.8-76.8V76.8A76.8 76.8 0 0 0 1075.2 0M1024 128v768H128V128Zm-576 64a64 64 0 0 1 7.488 127.552L448 320H320v128a64 64 0 0 1-56.512 63.552L256 512a64 64 0 0 1-63.552-56.512L192 448V262.592c0-34.432 25.024-66.112 61.632-70.144l8-.448Zm256 640a64 64 0 0 1-7.488-127.552L704 704h128V576a64 64 0 0 1 56.512-63.552L896 512a64 64 0 0 1 63.552 56.512L960 576v185.408c0 34.496-25.024 66.112-61.632 70.208l-8 .384Z"></path></svg>',
                     switch: false,
-                    onSwitch: function (item, $dom, event) {
+                    onSwitch: function (item, dom, event) {
                         const nextState = !item.switch;
                         art.fullscreenWeb = nextState;
                         item.tooltip = nextState ? '开启网页全屏' : '关闭网页全屏';
@@ -277,7 +277,7 @@
                     html: '全屏',
                     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" class="icon" viewBox="0 0 1024 1024"><path d="M625.778 256H768v142.222h113.778v-256h-256ZM256 398.222V256h142.222V142.222h-256v256Zm512 227.556V768H625.778v113.778h256v-256ZM398.222 768H256V625.778H142.222v256h256Z"></path></svg>',
                     switch: false,
-                    onSwitch: function (item, $dom, event) {
+                    onSwitch: function (item, dom, event) {
                         const nextState = !item.switch;
                         art.fullscreen = nextState;
                         item.tooltip = nextState ? '开启全屏' : '关闭全屏';
@@ -474,124 +474,136 @@
             showEpisodePanel();
         });
         setTimeout(function () {
-            $('.art-control-episode').on('click', function () {
-                showEpisodePanel();
+            document.querySelectorAll('.art-control-episode').forEach(function (el) {
+                el.addEventListener('click', function () {
+                    showEpisodePanel();
+                });
             });
-            $('.art-control-episode span').on('click', function (e) {
-                e.stopPropagation(); // 阻止事件冒泡
-                showEpisodePanel();
+            document.querySelectorAll('.art-control-episode span').forEach(function (el) {
+                el.addEventListener('click', function (e) {
+                    e.stopPropagation(); // 阻止事件冒泡
+                    showEpisodePanel();
+                });
             });
         }, 1000);
+        // 选集面板只用原生 DOM，不依赖任何库：有的主题根本不加载，有的用 defer 加载，执行到这里时未必已就绪
         function showEpisodePanel() {
-            var $playerContainer = $('#artplayer');
-            if (!$playerContainer.length) {
+            var playerContainer = document.getElementById('artplayer');
+            if (!playerContainer) {
                 console.error('播放器容器不存在');
                 return;
             }
-            $playerContainer.css('position', 'relative');
-            var $panel = $('#customEpisodePanel');
-            if ($panel.length === 0) {
-                $panel = $('<div id="customEpisodePanel"></div>');
-                $panel.css({
-                    'position': 'absolute',
-                    'top': '0',
-                    'right': '-360px',
-                    'width': '360px',
-                    'background': 'rgba(0, 0, 0, 0.7)',
-                    'color': 'white',
-                    'z-index': '100',
-                    'padding': '15px',
-                    'box-sizing': 'border-box',
-                    'overflow-y': 'auto',
-                    'display': 'none',
-                    'transition': 'right 0.3s ease-in-out',
-                    'height': '100%'
-                }); 
-                var $title = $('<h3>选集</h3>');
-                $title.css({
-                    'margin-top': '0',
-                    'margin-bottom': '15px',
-                    'font-size': '16px'
+            playerContainer.style.position = 'relative';
+            var panel = document.getElementById('customEpisodePanel');
+            if (!panel) {
+                panel = document.createElement('div');
+                panel.id = 'customEpisodePanel';
+                Object.assign(panel.style, {
+                    position: 'absolute',
+                    top: '0',
+                    right: '-360px',
+                    width: '360px',
+                    background: 'rgba(0, 0, 0, 0.7)',
+                    color: 'white',
+                    zIndex: '100',
+                    padding: '15px',
+                    boxSizing: 'border-box',
+                    overflowY: 'auto',
+                    display: 'none',
+                    transition: 'right 0.3s ease-in-out',
+                    height: '100%'
                 });
-                $panel.append($title); 
-                var $closeBtn = $('<button>✕</button>');
-                $closeBtn.css({
-                    'position': 'absolute',
-                    'top': '15px',
-                    'right': '15px',
-                    'background': 'rgba(255, 255, 255, 0.2)',
-                    'color': 'white',
-                    'border': 'none',
-                    'border-radius': '50%',
-                    'width': '24px',
-                    'height': '24px',
-                    'cursor': 'pointer',
-                    'font-size': '16px',
-                    'display': 'flex',
-                    'align-items': 'center',
-                    'justify-content': 'center',
-                    'line-height': '1'
+                var title = document.createElement('h3');
+                title.textContent = '选集';
+                Object.assign(title.style, {
+                    marginTop: '0',
+                    marginBottom: '15px',
+                    fontSize: '16px'
                 });
-                
-                $closeBtn.on('click', function () { 
-                    $panel.css('right', '-360px');
-                    setTimeout(() => {
-                        $panel.hide();
-                    }, 300);
+                panel.appendChild(title);
+                var closeBtn = document.createElement('button');
+                closeBtn.textContent = '✕';
+                Object.assign(closeBtn.style, {
+                    position: 'absolute',
+                    top: '15px',
+                    right: '15px',
+                    background: 'rgba(255, 255, 255, 0.2)',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '50%',
+                    width: '24px',
+                    height: '24px',
+                    cursor: 'pointer',
+                    fontSize: '16px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    lineHeight: '1'
                 });
-                $panel.append($closeBtn); 
-                var $episodeContainer = $('<div class="episode-container"></div>');
-                $episodeContainer.css({
-                    'display': 'grid',
-                    'gridTemplateColumns': 'repeat(3, 1fr)',
-                    'gap': '8px',
-                    'height': 'auto',
-                    'maxHeight': '300px',
-                    'overflowY': 'auto',
-                    'scrollbarWidth': 'thin',
-                    'scrollbarColor': 'rgba(255, 255, 255, 0.3) rgba(0, 0, 0, 0.2)'
-                }); 
-                $('<style>')
-                    .text('.episode-container::-webkit-scrollbar { width: 6px; } .episode-container::-webkit-scrollbar-track { background: rgba(0, 0, 0, 0.2); } .episode-container::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.3); border-radius: 3px; } .episode-container::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.5); }')
-                    .appendTo('head');
-                $panel.append($episodeContainer);
-                $playerContainer.append($panel);
+                closeBtn.addEventListener('click', hideEpisodePanel);
+                panel.appendChild(closeBtn);
+                var episodeContainer = document.createElement('div');
+                episodeContainer.className = 'episode-container';
+                Object.assign(episodeContainer.style, {
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gap: '8px',
+                    height: 'auto',
+                    maxHeight: '300px',
+                    overflowY: 'auto',
+                    scrollbarWidth: 'thin',
+                    scrollbarColor: 'rgba(255, 255, 255, 0.3) rgba(0, 0, 0, 0.2)'
+                });
+                var scrollbarStyle = document.createElement('style');
+                scrollbarStyle.textContent = '.episode-container::-webkit-scrollbar { width: 6px; } .episode-container::-webkit-scrollbar-track { background: rgba(0, 0, 0, 0.2); } .episode-container::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.3); border-radius: 3px; } .episode-container::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.5); }';
+                document.head.appendChild(scrollbarStyle);
+                panel.appendChild(episodeContainer);
+                playerContainer.appendChild(panel);
             }
-            loadEpisodes($panel.find('.episode-container')); 
-            $panel.show(); 
+            loadEpisodes(panel.querySelector('.episode-container'));
+            panel.style.display = 'block';
+            void panel.offsetWidth; // 先按屏外位置排一次版，滑入动画才会播放
             setTimeout(() => {
-                $panel.css('right', '0');
-            }, 10); 
-            $panel.css('z-index', '100');
-        } 
-        function loadEpisodes($container) {
-            $container.empty();
+                panel.style.right = '0';
+            }, 10);
+            panel.style.zIndex = '100';
+        }
+        function hideEpisodePanel() {
+            var panel = document.getElementById('customEpisodePanel');
+            if (!panel) return;
+            panel.style.right = '-360px';
+            setTimeout(() => {
+                panel.style.display = 'none';
+            }, 300);
+        }
+        function loadEpisodes(container) {
+            container.textContent = '';
             if (player_urls && player_urls.length > 0) {
                 player_urls.forEach(function (episode, index) {
                     var episodeId = index + 1;
                     var isCurrent = (episodeId === nid);
-                    var $episodeBtn = $('<button></button>').text(episode.name);
-                    $episodeBtn.css({
-                        'background': isCurrent ? '#ff4757' : '#333',
-                        'color': 'white',
-                        'border': 'none',
-                        'padding': '8px 16px',
-                        'border-radius': '4px',
-                        'cursor': 'pointer',
-                        'min-width': '80px',
-                        'text-align': 'center'
+                    var episodeBtn = document.createElement('button');
+                    episodeBtn.textContent = episode.name; // 集名来自采集数据，只能当纯文本写入
+                    Object.assign(episodeBtn.style, {
+                        background: isCurrent ? '#ff4757' : '#333',
+                        color: 'white',
+                        border: 'none',
+                        padding: '8px 16px',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                        minWidth: '80px',
+                        textAlign: 'center'
                     });
-                     
-                    $episodeBtn.data('episodeId', episodeId);
-                    $episodeBtn.on('click', function () {
-                        var episodeId = $(this).data('episodeId');
+                    episodeBtn.addEventListener('click', function () {
                         switchEpisode(episodeId);
                     });
-                    
-                    $container.append($episodeBtn);
+                    container.appendChild(episodeBtn);
                 });
             } else {
-                $container.append($('<div style="color: white; padding: 10px; text-align: center;">暂无集数数据</div>'));
+                var emptyTip = document.createElement('div');
+                emptyTip.style.cssText = 'color: white; padding: 10px; text-align: center;';
+                emptyTip.textContent = '暂无集数数据';
+                container.appendChild(emptyTip);
             }
         }
         // 切换集数
@@ -627,13 +639,7 @@
                         art.notice.show = '请点击播放该集';
                     });
                 }
-                var $panel = $('#customEpisodePanel');
-                if ($panel.length > 0) {
-                    $panel.css('right', '-360px');
-                    setTimeout(() => {
-                        $panel.hide();
-                    }, 300);
-                }
+                hideEpisodePanel();
             } catch (error) {
                 console.error('切换集数时出错:', error);
                 if (art && art.notice) {

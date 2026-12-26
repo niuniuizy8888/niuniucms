@@ -156,6 +156,11 @@ class CollectionCategoryService
         if (!$pdo || $pdo->inTransaction()) return false;
         $table = $db->qi($db->tablepre . 'kv');
         $conf = _SERVER('conf');
+        // SQLite 没有行锁语法，并发由它自己的事务锁挡住；PostgreSQL 没有 REPLACE INTO
+        $lock = 'sqlite' === $db->type ? '' : ' FOR UPDATE';
+        $save = 'pgsql' === $db->type
+            ? "INSERT INTO $table (k, v, expiry) VALUES (?, ?, 0) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, expiry = 0"
+            : "REPLACE INTO $table (k,v,expiry) VALUES (?,?,0)";
         try {
             $pdo->beginTransaction();
             $current = [];
@@ -163,7 +168,7 @@ class CollectionCategoryService
                 $current[$k] = is_array($conf[$k] ?? null) ? $conf[$k] : [];
             }
             $placeholders = implode(',', array_fill(0, count($keys), '?'));
-            $sel = $pdo->prepare("SELECT k,v FROM $table WHERE k IN ($placeholders) ORDER BY k FOR UPDATE");
+            $sel = $pdo->prepare("SELECT k,v FROM $table WHERE k IN ($placeholders) ORDER BY k$lock");
             $sel->execute($keys);
             foreach ($sel->fetchAll(\PDO::FETCH_ASSOC) as $row) {
                 $value = json_decode((string)$row['v'], true, 512, JSON_THROW_ON_ERROR);
@@ -176,12 +181,14 @@ class CollectionCategoryService
                 return false;
             }
             if (!is_array($updates)) throw new \RuntimeException('采集配置返回结构无效');
-            $stmt = $pdo->prepare("REPLACE INTO $table (k,v,expiry) VALUES (?,?,0)");
+            $stmt = $pdo->prepare($save);
             foreach ($updates as $uk => $uv) {
                 if (!in_array($uk, $keys, true)) continue;
                 $stmt->execute([$uk, json_encode($uv, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]);
             }
             $pdo->commit();
+            // 直接用 PDO 写库要自己通知驱动，读写分离时后续读取才会改走主库
+            if (method_exists($db, 'notifyWrite')) $db->notifyWrite();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             xn_log('保存采集配置失败：' . $e->getMessage(), 'error');

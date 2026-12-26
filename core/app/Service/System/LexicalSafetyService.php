@@ -429,10 +429,14 @@ class LexicalSafetyService
     /**
      * 扫描整个模板文件内容：
      * 1) 全文件 token 流——检测 PHP 段残留（front 模板由 <? 符号禁令拦截，此处为纵深冗余）
-     * 2) 指令表达式提取（与 assertSafeEditableCode 同口径正则）→ 逐条 scanExpression
+     * 2) {php}...{/php} 块（含没有闭合的 {php}）：tpl_allow_php=1 时 view.php 会把块内容原样编译成 PHP，
+     *    而下面的指令正则只认带冒号的 {php:...}
+     * 3) 指令表达式提取（与 assertSafeEditableCode 同口径正则）→ 逐条 scanExpression
+     * @param bool $allowPhpBlock 只有渲染期传 true：那时 _file() 自己按 tpl_allow_php 剥除或编译 {php} 块，在这里报出来会让整页停止渲染；
+     *                            保存模板、下载主题一律用默认值，命中即拒绝
      * @return array[] findings
      */
-    public static function scanTemplate(string $code): array
+    public static function scanTemplate(string $code, bool $allowPhpBlock = false): array
     {
         $findings = array();
         $tokens = @token_get_all($code);
@@ -454,6 +458,9 @@ class LexicalSafetyService
         } elseif (str_contains($code, '<?')) {
             // short_open_tag=0 时 `<?` 分词为 T_INLINE_HTML，在此纵深兜底拦截
             $findings[] = array('kind' => 'php_tag', 'name' => '<?', 'expr' => '<?');
+        }
+        if (!$allowPhpBlock && stripos($code, '{php}') !== false) {
+            $findings[] = array('kind' => 'php_block', 'name' => '{php}', 'expr' => '');
         }
 
         // 指令表达式提取：与编译器 view.php 保持严格同口径（单行内闭合），拦截未闭合/嵌套跨行指令头，
