@@ -32,16 +32,16 @@ Options -Indexes -MultiViews
     RewriteEngine On
 
     # 阻断内部与隐藏目录（兼容未单独启用子目录 .htaccess 的场景）
-    RewriteRule ^(?:\.|core/|data/|runtime/|tools/|docker/|route/|vendor/|install/|tests/|task/) - [F,L,NC]
+    RewriteRule ^(?:\.|core/|data/|runtime/|tools/|docker/|route/|vendor/|install/|tests/|task/|preview/) - [F,L,NC]
 
     # 阻断 PATH_INFO 混淆（如 /upload/x.jpg/index.php 或 /index.php/foo.js）
     RewriteRule \.php/ - [F,L,NC]
 
     # 阻断上传/模板/插件目录下的 PHP 脚本与原始模板文件直接访问
     RewriteRule ^(?:upload|template|plugins)/.*\.(?:php\d*|phtml|phar|pht|phps)(?:/|$) - [F,L,NC]
-    RewriteRule ^template/.*\.(?:html?|xhtml|xml)$ - [F,L,NC]
-    RewriteRule ^plugins/[^/]+/template/ - [F,L,NC]
-    RewriteRule ^upload/.*\.(?:html?|xhtml|shtml)$ - [F,L,NC]
+    RewriteRule ^template/.*\.(?:s?html?|xhtml|xht|xml)$ - [F,L,NC]
+    RewriteRule ^(?:plugins|addons)/[^/]+/(?:template|hook|overwrite|view/html)/ - [F,L,NC]
+    RewriteRule ^upload/.*\.(?:html?|xhtml|xht|shtml|xml)$ - [F,L,NC]
 
     # 站点已安装（存在 install.lock）时隐藏 install.php
     RewriteCond %{DOCUMENT_ROOT}/data/install.lock -f [OR]

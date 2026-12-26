@@ -47,6 +47,10 @@ trait ApiCloudRsyncTrait
             || !preg_match('/^[A-Za-z0-9_.-]{1,32}$/', $code)) {
             return ['code'=>1, 'message'=>'操作或采集源无效'];
         }
+        // 路由已拦一次，这里防止以后新增的入口漏判
+        if ($action === 'register' && isset($GLOBALS['gid']) && intval($GLOBALS['gid']) !== 1) {
+            return ['code'=>1, 'message'=>'仅超级管理员可执行云端站点注册'];
+        }
         $conf = _SERVER('conf');
         if (empty($conf['api'][$code]['api']) || empty($conf['bind'][$code])) {
             return ['code'=>1, 'message'=>'请先选择分类并保存采集配置'];
@@ -62,7 +66,7 @@ trait ApiCloudRsyncTrait
         if ($action === 'status') {
             $token = function_exists('store_wire_token') ? (string)store_wire_token() : (string)api_wire_token('api');
             $taskCode = md5($token . $code . 'all');
-            $r = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', 'token=' . urlencode($token) . '&code=' . $taskCode));
+            $r = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', 'token=' . urlencode($token) . '&code=' . $taskCode), FALSE);
             if (!is_array($r) || (!isset($r['progress']) && !isset($r['total']))) {
                 return ['code'=>1, 'message'=>(string)($r['msg'] ?? '未查询到任务，请先注册并启动采集')];
             }
@@ -216,7 +220,7 @@ trait ApiCloudRsyncTrait
         // token 派生化：出网 URL 一律用 api_wire_token（auth_key 不再出现在 URL/日志/云端存储）
         $token = function_exists('store_wire_token') ? (string)store_wire_token() : (string)api_wire_token('api');
         $status = 0;
-        $res = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', "token=$token"), TRUE, $status, $timeout);
+        $res = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', "token=$token"), FALSE, $status, $timeout);
         if (!is_array($res)) return array();
         $out = array();
         foreach ($res as $row) {
@@ -236,7 +240,7 @@ trait ApiCloudRsyncTrait
         // token 派生化：出网 URL 一律用 api_wire_token（auth_key 不再出现在 URL/日志/云端存储）
         $token = function_exists('store_wire_token') ? (string)store_wire_token() : (string)api_wire_token('api');
         $taskCode = md5($token . $code . 'all');
-        $res = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', "token=$token&code=$taskCode"));
+        $res = self::remoteSyncBase(self::rsyncUrl('tasks', 'status', "token=$token&code=$taskCode"), FALSE);
         if (!is_array($res)) return array();
         $n = self::normalizeRsyncTask($res, $code);
         return empty($n) ? array() : array($n);
@@ -305,9 +309,9 @@ trait ApiCloudRsyncTrait
         if ('' === trim((string)$url)) return array();
         $html = https_request($url, '', '', max(1, $timeout), 0, 8 * 1048576, 'cloud', $httpStatus);
         $arr = xn_json_decode($html);
-        // token 自愈：商店返回「无效 token / 站点未启用」时，尝试按当前 auth_key 补登记一次并重试。
-        // 场景：安装时漏登记、历史 auth_key 变更后商店里还是旧 token。只重试一次，避免坏配置死循环。
-        if ($allowRepair && is_array($arr)) {
+        // token 自愈：仅超级管理员主动触发写操作时允许按当前 auth_key 补登记一次，
+        // 避免只读查询或普通子管理员绕过超管门禁触发向云端上报站点地址与令牌。
+        if ($allowRepair && is_array($arr) && (!isset($GLOBALS['gid']) || 1 === intval($GLOBALS['gid']))) {
             $msg = is_string($arr['msg'] ?? null) ? trim($arr['msg']) : '';
             if ('' !== $msg && preg_match('#无效 token|站点未启用#u', $msg)) {
                 $repair = \App\Service\System\CloudOpsService::storeInstallRegister();

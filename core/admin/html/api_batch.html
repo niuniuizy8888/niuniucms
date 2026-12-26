@@ -51,7 +51,7 @@
                     <div class="mb-2 d-flex overflow-hidden rounded api-slim-bar" style="height:10px">
                         <?php foreach ($batch_risk['items'] as $risk_item) { ?>
                         <?php $risk_href = !empty($risk_item['drill_params']) ? url('api-batch', $risk_item['drill_params'], TRUE) : ''; ?>
-                        <?php if ($risk_href !== '') { ?><a href="<?php echo $risk_href; ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
+                        <?php if ($risk_href !== '') { ?><a href="<?php echo xn_h($risk_href); ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
                         <?php } ?>
                     </div>
                     <div class="small text-muted mb-2">主要风险来源：<?php echo htmlspecialchars($batch_risk['dominant_label'] ?? '-', ENT_QUOTES, 'UTF-8'); ?></div>
@@ -61,7 +61,7 @@
                         <div class="small text-muted">
                             +<?php echo intval($reason['points'] ?? 0); ?> 分，<?php echo htmlspecialchars($reason['text'] ?? '', ENT_QUOTES, 'UTF-8'); ?>
                             <?php if (!empty($reason['drill_text']) && !empty($reason['drill_params'])) { ?>
-                            <a class="ms-2" href="<?php echo url('api-batch', $reason['drill_params'], TRUE); ?>"><?php echo htmlspecialchars($reason['drill_text'], ENT_QUOTES, 'UTF-8'); ?></a>
+                            <a class="ms-2" href="<?php echo xn_h(url('api-batch', $reason['drill_params'], TRUE)); ?>"><?php echo htmlspecialchars($reason['drill_text'], ENT_QUOTES, 'UTF-8'); ?></a>
                             <?php } ?>
                         </div>
                         <?php } ?>
@@ -176,7 +176,7 @@
                     </div>
                     <div class="col-md-12 d-flex align-items-end gap-2">
                         <button type="submit" class="btn btn-primary">筛选</button>
-                        <a class="btn btn-outline-primary" href="<?php echo url('api-batch', array('batch_id' => intval($batch['id']), 'page' => intval($page), 'action_type' => $batch_filter_action_type, 'field_group' => $batch_filter_field_group, 'keyword' => $batch_filter_keyword, 'item_pagesize' => intval($batch_items_pagesize), 'export' => 'csv'), TRUE); ?>">导出当前筛选</a>
+                        <a class="btn btn-outline-primary" href="<?php echo xn_h(url('api-batch', array('batch_id' => intval($batch['id']), 'page' => intval($page), 'action_type' => $batch_filter_action_type, 'field_group' => $batch_filter_field_group, 'keyword' => $batch_filter_keyword, 'item_pagesize' => intval($batch_items_pagesize), 'export' => 'csv'), TRUE)); ?>">导出当前筛选</a>
                     </div>
                 </form>
                 <?php if (empty($batch_item_supports_diff_fields) || empty($batch_item_supports_diff_snapshot) || empty($batch_item_supports_result_status)) { ?>
@@ -334,7 +334,7 @@
                             <div class="mt-2 d-flex overflow-hidden rounded api-slim-bar" style="height:8px">
                                 <?php foreach ($top_risk_profile['items'] as $risk_item) { ?>
                                 <?php $risk_href = !empty($risk_item['drill_params']) ? url('api-batch', $risk_item['drill_params'], TRUE) : ''; ?>
-                                <?php if ($risk_href !== '') { ?><a href="<?php echo $risk_href; ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
+                                <?php if ($risk_href !== '') { ?><a href="<?php echo xn_h($risk_href); ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
                                 <?php } ?>
                             </div>
                             <div class="small mt-2 text-muted">主要风险来源：<?php echo htmlspecialchars($top_risk_profile['dominant_label'] ?? '-', ENT_QUOTES, 'UTF-8'); ?></div>
@@ -393,7 +393,7 @@
                                     <?php if (!empty($row['_skip_breakdown']['items'])) { ?>
                                     <div class="mt-1">
                                         <?php foreach ($row['_skip_breakdown']['items'] as $skip_item) { ?>
-                                        <a class="badge bg-light text-dark text-decoration-none me-1 mb-1" href="<?php echo url('api-batch', array('batch_id' => intval($row['id']), 'page' => intval($page), 'action_type' => $skip_item['key'], 'field_group' => 'all', 'keyword' => '', 'item_page' => 1, 'item_pagesize' => 20), TRUE); ?>"><?php echo htmlspecialchars($skip_item['label'] . ' ' . intval($skip_item['count']), ENT_QUOTES, 'UTF-8'); ?></a>
+                                        <a class="badge bg-light text-dark text-decoration-none me-1 mb-1" href="<?php echo xn_h(url('api-batch', array('batch_id' => intval($row['id']), 'page' => intval($page), 'action_type' => $skip_item['key'], 'field_group' => 'all', 'keyword' => '', 'item_page' => 1, 'item_pagesize' => 20), TRUE)); ?>"><?php echo htmlspecialchars($skip_item['label'] . ' ' . intval($skip_item['count']), ENT_QUOTES, 'UTF-8'); ?></a>
                                         <?php } ?>
                                     </div>
                                     <?php } ?>
@@ -406,17 +406,17 @@
                                     <div class="mt-1 d-flex overflow-hidden rounded api-slim-bar" style="height:8px;min-width:160px;">
                                         <?php foreach ($row_risk['items'] as $risk_item) { ?>
                                         <?php $risk_href = !empty($risk_item['drill_params']) ? url('api-batch', $risk_item['drill_params'], TRUE) : ''; ?>
-                                        <?php if ($risk_href !== '') { ?><a href="<?php echo $risk_href; ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
+                                        <?php if ($risk_href !== '') { ?><a href="<?php echo xn_h($risk_href); ?>" title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="display:block;width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></a><?php } else { ?><div title="<?php echo htmlspecialchars($risk_item['label'] . ' +' . intval($risk_item['points']) . '分（' . $risk_item['ratio'] . '%）', ENT_QUOTES, 'UTF-8'); ?>" style="width:<?php echo htmlspecialchars((string)$risk_item['ratio'], ENT_QUOTES, 'UTF-8'); ?>%;background:<?php echo htmlspecialchars($risk_item['color'] ?? '#6c757d', ENT_QUOTES, 'UTF-8'); ?>;"></div><?php } ?>
                                         <?php } ?>
                                     </div>
                                     <div class="small text-muted mt-1">主因：<?php echo htmlspecialchars($row_risk['dominant_label'] ?? '-', ENT_QUOTES, 'UTF-8'); ?></div>
                                     <?php } ?>
                                     <?php if (!empty($row_risk['primary_reason']['drill_text']) && !empty($row_risk['primary_reason']['drill_params'])) { ?>
-                                    <div class="small mt-1"><a href="<?php echo url('api-batch', $row_risk['primary_reason']['drill_params'], TRUE); ?>"><?php echo htmlspecialchars($row_risk['primary_reason']['drill_text'], ENT_QUOTES, 'UTF-8'); ?></a></div>
+                                    <div class="small mt-1"><a href="<?php echo xn_h(url('api-batch', $row_risk['primary_reason']['drill_params'], TRUE)); ?>"><?php echo htmlspecialchars($row_risk['primary_reason']['drill_text'], ENT_QUOTES, 'UTF-8'); ?></a></div>
                                     <?php } ?>
                                 </td>
                                 <td><?php echo empty($row['create_date']) ? '-' : date('Y-m-d H:i:s', intval($row['create_date'])); ?></td>
-                                <td><a class="btn btn-outline-primary btn-sm" href="<?php echo url('api-batch', array('batch_id' => intval($row['id'])), TRUE); ?>">详情</a></td>
+                                <td><a class="btn btn-outline-primary btn-sm" href="<?php echo xn_h(url('api-batch', array('batch_id' => intval($row['id'])), TRUE)); ?>">详情</a></td>
                             </tr>
                             <?php } } else { ?>
                             <tr><td colspan="<?php echo !empty($batch_supports_updated_num) ? '11' : '10'; ?>" class="text-center text-muted">暂无采集批次</td></tr>

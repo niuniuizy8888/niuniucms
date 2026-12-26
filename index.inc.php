@@ -358,7 +358,7 @@ $maccms =$nncms = array(
     'a'=>findcate($catelist, 1),
     'site_url' => http_url_path(),
     'site_email' => $conf['email'],
-    'logo' => $conf['logo_pc'],
+    'logo' => !empty($conf['logo']) ? $conf['logo'] : ($conf['logo_pc'] ?? ''),
     'path' => http_url_path(),
     'tj' => $conf['agg'],
     'type'=>$catelist,

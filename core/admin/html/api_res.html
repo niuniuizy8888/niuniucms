@@ -21,7 +21,8 @@
                     <button type="submit" class="btn btn-primary" id="apiNextSubmit" data-loading-text="处理中..."><?php if (!empty($result['failed'])) { ?>重试第 <?php echo intval($nextPage ?? 1); ?> 页<?php echo !empty($result['auto_next']) ? '（5 秒后自动重试）' : ''; ?><?php } else { ?>正在采集第 <?php echo intval($result['page'] ?? 1); ?> 页（即将自动继续第 <?php echo intval($nextPage ?? 1); ?> 页）<?php } ?></button>
                 </form>
                 <?php if (!empty($result['auto_next'])) { ?>
-                <script>setTimeout(function(){ var f = document.getElementById('apiNextForm'); if (f) HTMLFormElement.prototype.submit.call(f); }, <?php echo !empty($result['failed']) ? 5000 : 1000; ?>);</script>
+                <script id="nnPageBoot" type="application/json"><?php echo json_encode(['delay' => !empty($result['failed']) ? 5000 : 1000], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+                <script src="/static/js/admin/api-res.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/api-res.js');?>"></script>
                 <?php } ?>
                 <?php } ?>
             </div>

@@ -36,7 +36,7 @@ class VodEditService
             $pic = trim((string)($row['pic_slide'] ?? ''));
             if ('' === $did || !ctype_digit($did) || '' === $pic) continue;
             $pic = xn_url_strip($pic);
-            if ('' === $pic || (!preg_match('#^https?://#i', $pic) && !preg_match('#^/(?![/\\\\])#', $pic))) continue;
+            if (!self::picUrlAllowed($pic)) continue;
             $pic = \App\Service\Content\VideoService::fitText($pic, 255);
             if ('' === $pic) continue;
             $cleanRows[] = array('douban_id' => $did, 'pic_slide' => $pic);
@@ -266,6 +266,26 @@ class VodEditService
     }
 
     /**
+     * 图片地址能否入库：只收 http(s):// 地址和站内 / 开头的路径。
+     * 按浏览器还原实体后的样子判断：`/&#47;host` 看着是站内路径，放进 src 属性后加载的是外站。
+     */
+    public static function picUrlAllowed(string $url): bool
+    {
+        $probe = xn_url_probe($url);
+        return preg_match('#^(?:https?://|/(?!/))#i', $probe) && !str_contains($probe, '\\') && xn_url_scheme_ok($url);
+    }
+
+    /**
+     * 播放地址（`集名$地址#集名$地址`，线路之间用 `$$$`）逐集过协议闸：写了协议的只留 http/https，其余整集丢弃；
+     * 没写协议的解析 ID 和站内路径原样保留。线路段数不变，否则会和 play_from 错位。
+     * 从一集里取地址的规则与采集入库的 filterPlayUrlScheme()、前台的 VideoService::playData() 相同，要改一起改。
+     */
+    public static function filterPlayUrls(string $playUrl): string
+    {
+        return \App\Service\Collection\ApiExecutionService::filterPlayUrlGroups($playUrl);
+    }
+
+    /**
      * 视频编辑保存（route case 'update' POST）——后台写操作三件套中的 Service 侧：
      * admin_bull_token_guard('admin_vod_update', 用路由 $uid 而非会话 uid，失配修复注释在案) →
      * admin_param_int/text 取参 → **入库转义**（纯文本 htmlspecialchars、content 走 xn_html_safe、
@@ -285,13 +305,13 @@ class VodEditService
         admin_bull_token_guard($uid, 'admin_vod_update', $safe_token);
 
         $cleanPic = static function (string $key): string {
-            $v = trim(admin_param_text($key, '', 1024));
+            // 先剥字符再检查，检查的就是最终入库的值：`/"/host` 剥掉引号后是外站地址
+            $v = xn_url_strip(trim(admin_param_text($key, '', 1024)));
             if ($v === '') return '';
-            $probe = preg_replace('/[\x00-\x20\x7F]/', '', $v);
-            if (!preg_match('#^(https?://|/)#i', (string)$probe) || preg_match('#^[/\\\\]{2}#', (string)$probe) || str_contains((string)$probe, '\\')) {
+            if (!self::picUrlAllowed($v)) {
                 message(-1, '图片地址仅支持 http://、https:// 或站内 / 相对路径');
             }
-            return xn_url_strip($v);
+            return $v;
         };
         $update = array(
             // 纯文本展示字段入库转义（与采集导入面同口径，防管理端输入 → 前台存储型 XSS；审计修复）
@@ -323,7 +343,8 @@ class VodEditService
             'remarks' => htmlspecialchars(admin_param_text('remarks', '', 100), ENT_QUOTES, 'UTF-8'),
             'content' => ($content = param('content', '', FALSE)) ? xn_html_safe($content) : '',
             // play_url 为「名$址#名$址」拼接串且前台以 {$player} 裸 echo 进 iframe src——控制符清洗之上叠加 HTML 危险字符闸（红线：URL 仅 http/https + 输出必须转义）
-            'play_url' => ($play_url = param('play_url', '', FALSE)) ? xn_url_strip(preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $play_url)) : '',
+            // 协议闸同样放在剥字符之后，否则 `java"script:` 会先通过检查再变成脚本地址
+            'play_url' => ($play_url = param('play_url', '', FALSE)) ? self::filterPlayUrls(xn_url_strip(preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $play_url))) : '',
             'uptime' => date('Y-m-d H:i:s'),
         );
 

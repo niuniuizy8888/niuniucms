@@ -157,6 +157,11 @@ class UserAuthService
         $conf = _SERVER('conf');         $time = _SERVER('time');
         $opt = \App\Service\Account\SessionService::cookieOptions($time - 8640000, is_array($conf) ? $conf : null);
         setcookie($conf['cookie_pre'] . 'token', '', $opt);
+        if (($opt['path'] ?? '') !== '/') {
+            $rootOpt = $opt;
+            $rootOpt['path'] = '/';
+            setcookie($conf['cookie_pre'] . 'token', '', $rootOpt);
+        }
     }
 
     public static function tokenGen($uid): string

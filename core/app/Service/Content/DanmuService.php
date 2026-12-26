@@ -112,7 +112,7 @@ class DanmuService
      * 从请求参数组装待入库弹幕行（发送接口的"输入侧"）。转义边界（红线 §二.4）：
      * text 取原始值（param 第三参 FALSE）→ mb_substr 截 100 字 → htmlspecialchars(ENT_QUOTES) 转义后入库，
      * 播放 JSON 由 formatData() 输出前还原一次；username 同样转义后存（空则"游客"）。
-     * 其余字段白名单/钳制：color 正则校验非法回白色、time 钳 0~86400、mode 钳 0~2、ip 存 long（IPv4 外存 0）。
+     * 其余字段白名单/钳制：color 只收 6 位十六进制并统一成 #大写、非法回白色、time 钳 0~86400、mode 钳 0~2、ip 存 long（IPv4 外存 0）。
      * @param mixed $uid  发送者 uid（内部 intval；游客传 0/空）
      * @param array $user 当前用户行（只读 username 键，游客场景可为空数组）
      * @return array 可直接交给 create() 入库的完整行（status=1 直接发布，无审核态）
@@ -128,10 +128,8 @@ class DanmuService
         $text = mb_substr($text, 0, 100, 'UTF-8');
         // 红线「入库必须转义」：text 转义入库，播放 JSON 输出侧 formatData() 统一 htmlspecialchars_decode 还原；并按 varchar(255) 安全截断防实体膨胀触发 MySQL 8 1406
         $text = VideoService::fitText(htmlspecialchars($text, ENT_QUOTES, 'UTF-8'), 255);
-        $color = param('color');
-        if (!preg_match('/^#?[0-9a-fA-F]{6}$/', $color)) {
-            $color = '#FFFFFF';
-        }
+        // /D：否则 $ 会放过结尾换行；统一存成 #大写，输出端不再面对两种写法
+        $color = preg_match('/^#?([0-9a-fA-F]{6})$/D', (string)param('color'), $cm) ? '#' . strtoupper($cm[1]) : '#FFFFFF';
 
         $username = isset($user['username']) && $user['username']
             ? VideoService::fitText(htmlspecialchars($user['username'], ENT_QUOTES, 'UTF-8'), 30)
@@ -239,8 +237,8 @@ class DanmuService
     }
 
     /**
-     * 弹幕载荷校验：必填 vid/text/color；防重复发送 = 120s 窗口内同 ip+text 只放行一次
-     * （缓存键 danmu_check_md5(ip.text)，校验通过即占位——只看缓存不回查库，属限频非强幂等）。
+     * 弹幕载荷校验：必填 vid/text/color；防重复发送 = 120s 窗口内同来源（IPv6 按 /64）+text 只放行一次
+     * （缓存键 danmu_check_md5(来源.text)，校验通过即占位——只看缓存不回查库，属限频非强幂等）。
      * @param array $data buildSendPayload() 产物（签名已声明）
      * @return array array('ok'=>true) 或 array('ok'=>false,'msg'=>失败原因)
      */
@@ -250,7 +248,8 @@ class DanmuService
             return array('ok' => false, 'msg' => '缺少必要参数：vid、text和color');
         }
 
-        $danmu_cache_key = 'danmu_check_' . md5(ip() . $data['text']);
+        $sender = function_exists('ip_rate_bucket') ? ip_rate_bucket((string)(_SERVER('ip') ?: ip())) : (string)(_SERVER('ip') ?: ip()); // IPv6 按 /64 归并
+        $danmu_cache_key = 'danmu_check_' . md5($sender . $data['text']);
         $check_result = cache_get($danmu_cache_key);
         if ($check_result) {
             return array('ok' => false, 'msg' => '请勿重复发送相同弹幕');

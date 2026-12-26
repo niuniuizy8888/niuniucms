@@ -214,6 +214,16 @@ class VideoService
                     [$title, $real_url] = explode('$', $ep, 2);
                 }
                 if (trim($title) === '') $title = '第' . $epNo . '集';
+                $cleanPlayUrl = xn_url_strip($real_url);
+                // 读侧协议与反斜杠闸：拦截历史脏库或绕过路径注入的 javascript:/data:/vbscript: 与反斜杠伪装
+                if (function_exists('xn_url_scheme_ok') && !xn_url_scheme_ok($cleanPlayUrl, array('http', 'https'))) {
+                    --$epNo;
+                    continue;
+                }
+                if (function_exists('xn_url_probe') && str_contains(xn_url_probe($cleanPlayUrl), '\\')) {
+                    --$epNo;
+                    continue;
+                }
                 $rwurl = $urlTpl !== null
                     ? sprintf($urlTpl, $vid, $i + 1, $epNo)
                     : url($route_page_vodplay . '-' . $vid . '-' . ($i + 1) . '-' . $epNo, '', false);
@@ -222,7 +232,7 @@ class VideoService
                     'name' => htmlspecialchars((string)$title, ENT_QUOTES, 'UTF-8'),
                     'url' => $rwurl,
                     // 读侧字符闸：防存量库行中的引号/尖括号经 iframe src 逃逸（入库闸见 xn_url_strip 注释）
-                    'play_url' => xn_url_strip($real_url),
+                    'play_url' => $cleanPlayUrl,
                 ];
             }
             $result[] = [
@@ -333,10 +343,15 @@ class VideoService
         $update = array();
         foreach (array('play_from', 'play_url', 'play_server', 'play_note') as $field) {
             $values = array_column($lines, $field);
-            $update[$field] = implode('', $values) === '' ? '' : implode('$$$', $values);
-            // 超宽会被截断成残缺线路，宁可不合并
-            if ('play_url' !== $field && mb_strlen($update[$field], 'UTF-8') > 255) {
-                throw new \RuntimeException('合并后共 ' . count($lines) . ' 条线路，超过单部影片能保存的数量，请先删掉一些重复影片');
+            if ('play_url' === $field) {
+                $joined = implode('', $values) === '' ? '' : \App\Service\Collection\ApiExecutionService::joinPlayUrlGroups($values);
+                $update[$field] = '' === $joined ? '' : \App\Service\Collection\ApiExecutionService::filterPlayUrlGroups(xn_url_strip($joined));
+            } else {
+                $update[$field] = implode('', $values) === '' ? '' : implode('$$$', $values);
+                // 超宽会被截断成残缺线路，宁可不合并
+                if (mb_strlen($update[$field], 'UTF-8') > 255) {
+                    throw new \RuntimeException('合并后共 ' . count($lines) . ' 条线路，超过单部影片能保存的数量，请先删掉一些重复影片');
+                }
             }
         }
         if (FALSE === self::update($target_vid, $update)) throw new \RuntimeException('影片保存失败，请稍后重试');

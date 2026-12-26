@@ -116,13 +116,15 @@ function plugin_cli_fix_owner($ROOT, $dir)
     // root 属主日志文件，www 后续追加/轮转静默失败
     $paths = array($ROOT . 'plugins/' . $dir, $ROOT . 'runtime/cache', $ROOT . 'runtime/log', $ROOT . 'runtime/tmp');
     foreach ($paths as $p) {
-        if (!file_exists($p)) continue;
+        if (is_link($p) || !file_exists($p)) continue;
         $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($p, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
         foreach ($it as $f) {
+            if ($f->isLink()) continue;
             if (fileowner($f->getPathname()) !== $siteOwner) @chown($f->getPathname(), $siteOwner);
             if (filegroup($f->getPathname()) !== $siteGroup) @chgrp($f->getPathname(), $siteGroup);
         }
         if (fileowner($p) !== $siteOwner) @chown($p, $siteOwner);
+        if (filegroup($p) !== $siteGroup) @chgrp($p, $siteGroup);
     }
 }
 

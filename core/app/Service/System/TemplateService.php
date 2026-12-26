@@ -4,7 +4,7 @@ namespace App\Service\System;
 class TemplateService
 {
     /** 主题包里不允许出现的可执行后缀（主题根 install.php / uninstall.php 单独过钩子闸） */
-    private const THEME_DANGER_EXT = array('php', 'phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx');
+    private const THEME_DANGER_EXT = array('php', 'phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx', 'shtml', 'xht', 'mhtml', 'mht');
 
     /**
      * 主题/模板下载链统一错误日志：走 runtime/log 模板通道，吃统一脱敏与 10MB 覆盖策略。
@@ -382,7 +382,13 @@ class TemplateService
         }
         $installfile = $path . '/install.php';
         if (is_file($installfile) && self::themeExecHookSafe((string)file_get_contents($installfile), $dir)) {
-            include $installfile;
+            // 隔离主题钩子可能的裸 HTML/空白输出，防止破坏后台 JSON 响应或注入未转义片段
+            ob_start();
+            try {
+                include $installfile;
+            } finally {
+                ob_end_clean();
+            }
         }
         \App\Service\System\AddonService::clearTmpDir($conf['cache_path']);
         return TRUE;
@@ -418,7 +424,12 @@ class TemplateService
         setting_set('conf', $config);
         $uninstallfile = $path . '/uninstall.php';
         if (is_file($uninstallfile) && self::themeExecHookSafe((string)file_get_contents($uninstallfile), $dir)) {
-            include $uninstallfile;
+            ob_start();
+            try {
+                include $uninstallfile;
+            } finally {
+                ob_end_clean();
+            }
         }
         \App\Service\System\AddonService::clearTmpDir($conf['cache_path']);
         return TRUE;
@@ -488,7 +499,8 @@ class TemplateService
             if (!$file->isFile()) continue;
             $ext = strtolower($file->getExtension());
             $isHook = in_array(strtolower($rel), $hooks, true);
-            if (!$isHook && (in_array($ext, self::THEME_DANGER_EXT, true) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|htaccess|user\.ini)(?:\.|$)/i', $file->getFilename()))) return 'executable file ' . $rel;
+            if (!$isHook && (in_array($ext, self::THEME_DANGER_EXT, true) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|shtml|xht|mhtml|mht|htaccess|user\.ini)(?:\.|$)/i', $file->getFilename()))) return 'executable file ' . $rel;
+            if (!$isHook && in_array($ext, array('html', 'htm', 'xhtml', 'xml'), true) && !str_starts_with($rel, $dir . '/html/')) return 'markup outside html/ ' . $rel;
             if (!$isHook && !in_array($ext, array('html', 'htm'), true)) continue;
             $code = @file_get_contents($file->getPathname());
             if (!is_string($code)) return 'unreadable file ' . $rel;
@@ -611,7 +623,7 @@ class TemplateService
             // 唯一 PHP 例外：主题根目录 install.php / uninstall.php（TemplateService::install / uninstall 生命周期钩子）；任何子层或根外 php 一律拒绝。
             $dirNorm = strtolower((string)$dir);
             $isThemeLifecycleHook = ($norm === $dirNorm . '/uninstall.php' || $norm === $dirNorm . '/install.php');
-            if (!$isThemeLifecycleHook && (in_array($ext, self::THEME_DANGER_EXT, TRUE) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|htaccess|user\.ini)(?:\.|$)/i', $base) || str_starts_with($base, '.ht') || str_starts_with($base, '.user'))) {
+            if (!$isThemeLifecycleHook && (in_array($ext, self::THEME_DANGER_EXT, TRUE) || preg_match('/\.(?:php\d*|phtml|phar|pht|phps|shtml|xht|mhtml|mht|htaccess|user\.ini)(?:\.|$)/i', $base) || str_starts_with($base, '.ht') || str_starts_with($base, '.user'))) {
                 $zip->close();
                 @unlink($savePath);
                 self::templateLogError('ZipArchive error: executable entry blocked: ' . $entry);
@@ -647,7 +659,9 @@ class TemplateService
             // {if:EXPR} 表达式经 view.php process_if 原样拼进编译产物（「保存期校验是唯一防线」），
             // 下载链此前只查结构不查内容——恶意主题包可经模板指令在渲染期任意代码执行。
             // 主题包仅允许在 <dir>/html/ 下包含 HTML/XML 模板文件，禁止在主题根或静态子目录放置可被同源直访执行脚本的 .html/.htm/.xhtml/.xml
-            if (in_array($ext, array('html', 'htm', 'xhtml', 'xml'), TRUE) && !str_starts_with($norm, $dirNorm . '/html/')) {
+            $rawRel = str_replace('\\', '/', (string)$entry);
+            while (str_starts_with($rawRel, './')) $rawRel = substr($rawRel, 2);
+            if (in_array($ext, array('html', 'htm', 'xhtml', 'xml'), TRUE) && !str_starts_with($rawRel, $dir . '/html/')) {
                 $zip->close();
                 @unlink($savePath);
                 self::templateLogError('ZipArchive error: html/xml entry outside html/ blocked: ' . $entry);
@@ -716,6 +730,17 @@ class TemplateService
             message(-1, 'conf.json ' . lang('not_exists'));
         }
         $targetDir = $destpath . $dir;
+        if (is_file($targetDir . '/conf.json')) {
+            $oldConf = json_decode((string)@file_get_contents($targetDir . '/conf.json'), true);
+            $newConf = json_decode((string)@file_get_contents($stageDir . $dir . '/conf.json'), true);
+            $oldVer = is_array($oldConf) ? trim((string)($oldConf['version'] ?? '')) : '';
+            $newVer = is_array($newConf) ? trim((string)($newConf['version'] ?? '')) : '';
+            if ('' !== $oldVer && '' !== $newVer && version_compare($newVer, $oldVer, '<')) {
+                rmdir_recusive($stageDir);
+                self::templateLogError('ZipArchive error: theme downgrade rejected (' . $newVer . ' < ' . $oldVer . ') for ' . $dir);
+                return false;
+            }
+        }
         $backupDir = '';
         if (is_dir($targetDir)) {
             $backupDir = \APP_PATH . 'runtime/backup/theme_' . $dir . '_' . date('YmdHis') . '_' . bin2hex(random_bytes(4));

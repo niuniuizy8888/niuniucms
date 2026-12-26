@@ -535,7 +535,8 @@ class LexicalSafetyService
      *       true/false/null、允许常量（DEBUG）、比较/逻辑/算术/位运算、括号、方括号下标、
      *       点号数组路径段、三元 ?:、(int)/(float)/(string)/(bool) 转换、函数调用名（具体名单
      *       由 scanTokens unknown_call 施加）、isset/empty/array 构造、数组 => 。
-     * 拒绝：= / 自增减、-> / :: / new / use（多由 scanTokens 另报）、裸标识符（未闭合常量，
+     * 拒绝：紧跟在点号后面的调用（`$v.count(...)`、`'x'.count(...)`；要拼接请写成 `'x' . count(...)`）、
+     *       = / 自增减、-> / :: / new / use（多由 scanTokens 另报）、裸标识符（未闭合常量，
      *       如 {if:$conf.db} 的 db——改为编译期拒绝，而非 undefined constant 的 500）、
      *       命名空间限定名、反引号/变量变量/字符串插值引号/heredoc/(array)/(object) 等未枚举 token。
      * @param array  $tokens token_get_all('<?php EXPR;') 结果
@@ -598,6 +599,13 @@ class LexicalSafetyService
             $bkNext = $p + 1 < $m ? $norm($tokens[$sig[$p + 1]]) : null;
             if ($bkPrev !== null && $bkPrev[1] === '[' && $bkNext !== null && $bkNext[1] === ']'
                 && isset($tok[1]) && preg_match('/^[a-zA-Z_]\w*$/', $tok[1])) continue;
+            // `$v.name(` 可以读成「拼接 name(...)」，也可以读成「调用 $v['name']」。这里按前者查名单、编译时却按后者改写，
+            // 就会把任意变量当函数执行，所以整类写法不收。`.0(`、`.array(` 同理，因此要放在类型白名单之前判断
+            $afterDot = $bkPrev !== null && $bkPrev[1][0] === '.' && $sig[$p] === $sig[$p - 1] + 1;
+            if ($bkNext !== null && $bkNext[1] === '(' && ($tok[1][0] === '.' || ($afterDot && preg_match('/^\w/', $tok[1])))) {
+                $findings[] = array('kind' => 'dynamic_call', 'name' => '.' . ltrim($tok[1], '.'), 'expr' => $expr);
+                continue;
+            }
             if (isset($allowTypes[$type])) continue;
             $isName = ($type === T_STRING)
                 || (defined('T_NAME_FULLY_QUALIFIED') && $type === T_NAME_FULLY_QUALIFIED)

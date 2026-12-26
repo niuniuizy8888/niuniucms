@@ -110,13 +110,13 @@ class ElasticService
     {
         $origin = outbound_origin((string)($conf['es']['host'] ?? ''));
         if ('' === $origin) return '';
+        // outbound_origin() 去掉了 IPv6 的方括号（内部比对用）；校验与展示都要先恢复标准方括号形式
+        $shown = (string)preg_replace_callback('#^(https?://)(.*):(\d+)$#', static fn($m) => $m[1] . (str_contains($m[2], ':') ? '[' . $m[2] . ']' : $m[2]) . ':' . $m[3], $origin);
         $pinned = NULL;
-        if (outbound_url_safe($origin . '/', TRUE, $pinned, 'es')) return '';
-        if (FALSE === outbound_host_ips((string)parse_url($origin, PHP_URL_HOST))) {
+        if (outbound_url_safe($shown . '/', TRUE, $pinned, 'es')) return '';
+        if (FALSE === outbound_host_ips((string)parse_url($shown, PHP_URL_HOST))) {
             return 'ES 主机名无法解析，请检查填写的地址。';
         }
-        // outbound_origin() 去掉了 IPv6 的方括号（内部比对用）；给站长复制的地址要写回标准形式
-        $shown = preg_replace_callback('#^(https?://)(.*):(\d+)$#', static fn($m) => $m[1] . (str_contains($m[2], ':') ? '[' . $m[2] . ']' : $m[2]) . ':' . $m[3], $origin);
         return "这是内网或本机地址，出于安全默认不允许访问。确认地址无误后，请在站点配置文件中加入一行：'es_private_origin' => '" . $shown . "'，保存后刷新本页。";
     }
 

@@ -117,8 +117,12 @@ class TaskQueueService
         return count(self::processDetailed($limit));
     }
 
-    /** 每条任务每轮只尝试一次；返回真实结果，失败不能按执行条数误报成功。 */
-    public static function processDetailed(int $limit = 1): array
+    /**
+     * 每条任务每轮只尝试一次；返回真实结果，失败不能按执行条数误报成功。
+     * @param callable|null $filter 领取前逐条判断 fn(array $row): bool，$row 含 id/type/param/status/run_date；
+     *                              返回 false 的任务原样留在队列，等有权限的人或命令行 worker 执行。null=全部执行
+     */
+    public static function processDetailed(int $limit = 1, ?callable $filter = null): array
     {
         $verBefore = self::readQueueVer();
         $flagVal = function_exists('cache_shared_get') ? cache_shared_get(self::EMPTY_FLAG) : cache_get(self::EMPTY_FLAG);
@@ -130,28 +134,29 @@ class TaskQueueService
         $pdo = $db->connect();
         if (!$pdo) throw new \RuntimeException('队列读取失败：数据库不可用');
         $table = $db->qi($db->tablepre . 'scheduler_tasks');
-        $stRun = $pdo->prepare('SELECT id, run_date FROM ' . $table . ' WHERE status = ? LIMIT 100');
+        $stRun = $pdo->prepare('SELECT id,type,param,status,run_date FROM ' . $table . ' WHERE status = ? LIMIT 100');
         if (!$stRun || !$stRun->execute(array(self::STATUS_RUNNING))) throw new \RuntimeException('执行中任务读取失败');
         $running = $stRun->fetchAll(\PDO::FETCH_ASSOC);
         foreach ($running as $row) {
             if (count($results) >= $limit) break;
             if ((int)$row['run_date'] > 0 && time() - (int)$row['run_date'] > 1800) {
+                if ($filter !== null && !$filter($row)) continue;
                 $result = self::processTask((int)$row['id']);
                 if ($result['attempted']) $results[] = $result;
             }
         }
         // 轮流执行：没跑过的（run_date=0）在前，其余按上次执行时间；否则分批推进的长任务会一直挡住后面的
-        $stPend = $pdo->prepare('SELECT id FROM ' . $table . ' WHERE status = ? ORDER BY run_date ASC, id ASC LIMIT ' . (int)$limit);
-        if (!$stPend || !$stPend->execute(array(self::STATUS_PENDING))) throw new \RuntimeException('待执行任务读取失败');
-        $pending = $stPend->fetchAll(\PDO::FETCH_ASSOC);
         $attempted = array_column($results, 'id');
+        $hasPending = false;
+        $pending = self::pendingCandidates($pdo, $table, $limit, $filter, $hasPending);
         foreach ($pending as $row) {
             if (count($results) >= $limit) break;
             if (in_array((int)$row['id'], $attempted, true)) continue;
             $result = self::processTask((int)$row['id']);
             if ($result['attempted']) $results[] = $result;
         }
-        if (!$results && !$running && !$pending && self::readQueueVer() === $verBefore) {
+        // 只剩被过滤的任务不算空队列，否则命令行 worker 会在标志有效期内跳过它们
+        if (!$results && !$running && !$hasPending && self::readQueueVer() === $verBefore) {
             if (function_exists('cache_shared_set')) {
                 cache_shared_set(self::EMPTY_FLAG, $verBefore, self::EMPTY_FLAG_TTL);
             } else {
@@ -159,6 +164,35 @@ class TaskQueueService
             }
         }
         return $results;
+    }
+
+    /**
+     * 按执行顺序取最多 $limit 条可执行的待办任务。有过滤器时继续往后翻页，
+     * 排在前面的无权任务不会挡住后面有权执行的；翻页用 (run_date,id) 定位，不用 OFFSET。
+     * @param bool $hasPending 按引用回填：队列里是否还有待办（含被过滤的）
+     */
+    private static function pendingCandidates(\PDO $pdo, string $table, int $limit, ?callable $filter, bool &$hasPending): array
+    {
+        $size = $filter === null ? $limit : 100;
+        $found = array();
+        $after = null;
+        do {
+            $stmt = $pdo->prepare('SELECT id,type,param,status,run_date FROM ' . $table . ' WHERE status = ?'
+                . ($after ? ' AND (run_date > ? OR (run_date = ? AND id > ?))' : '')
+                . ' ORDER BY run_date ASC, id ASC LIMIT ' . $size);
+            $args = array(self::STATUS_PENDING);
+            if ($after) array_push($args, $after['run_date'], $after['run_date'], $after['id']);
+            if (!$stmt || !$stmt->execute($args)) throw new \RuntimeException('待执行任务读取失败');
+            $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            if ($rows) $hasPending = true;
+            foreach ($rows as $row) {
+                if ($filter !== null && !$filter($row)) continue;
+                $found[] = $row;
+                if (count($found) >= $limit) return $found;
+            }
+            $after = end($rows);
+        } while ($filter !== null && count($rows) === $size);
+        return $found;
     }
 
     /** 主库读取，避免刚入队后从副本读不到任务。 */
@@ -297,31 +331,34 @@ class TaskQueueService
 
     /**
      * 队列状态统计
+     * @param array $exceptIds 不计入的任务编号（当前操作者无权看到的任务）
      */
-    public static function stats(): array
+    public static function stats(array $exceptIds = array()): array
     {
         $repo = \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id');
+        $count = static fn(int $status): int => $repo->builder()->where('status', '=', $status)->where('id', 'NOT IN', $exceptIds)->count();
         return array(
-            'pending'  => (int)$repo->count(array('status' => self::STATUS_PENDING)),
-            'running'  => (int)$repo->count(array('status' => self::STATUS_RUNNING)),
-            'finished' => (int)$repo->count(array('status' => self::STATUS_FINISHED)),
-            'failed'   => (int)$repo->count(array('status' => self::STATUS_FAILED)),
+            'pending'  => $count(self::STATUS_PENDING),
+            'running'  => $count(self::STATUS_RUNNING),
+            'finished' => $count(self::STATUS_FINISHED),
+            'failed'   => $count(self::STATUS_FAILED),
         );
     }
 
     /**
      * 任务列表（倒序分页）
+     * @param array $exceptIds 不列出、也不计入总数的任务编号
      */
-    public static function listPage(int $page = 1, int $pagesize = 20): array
+    public static function listPage(int $page = 1, int $pagesize = 20, array $exceptIds = array()): array
     {
         $repo = \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id');
         $rows = $repo->builder()->select(array('id', 'type', 'param', 'status', 'retry', 'error', 'create_date', 'run_date', 'finish_date'))
-            ->orderBy('id', 'DESC')->page(max(1, $page), $pagesize)->get();
+            ->where('id', 'NOT IN', $exceptIds)->orderBy('id', 'DESC')->page(max(1, $page), $pagesize)->get();
         if ($rows === false) throw new \RuntimeException('任务列表读取失败');
         return array(
             // 本页需从 param 显示采集源和小时窗口，限页读取。
             'list' => array_column($rows, null, 'id'),
-            'total' => (int)$repo->count(array()),
+            'total' => $repo->builder()->where('id', 'NOT IN', $exceptIds)->count(),
         );
     }
 

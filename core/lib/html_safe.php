@@ -1452,7 +1452,7 @@ class HTML_White
      * @var array
      */
     public $protocolAttributes = array(
-        'action', 'background', 'codebase', 'dynsrc', 'href', 'lowsrc', 'src',
+        'action', 'background', 'cite', 'codebase', 'dynsrc', 'href', 'lowsrc', 'src',
     );
     /**
      * List of dangerous attributes
@@ -1578,6 +1578,8 @@ class HTML_White
      *  **命名实体解码 + 去空白与控制符**后取协议前缀判定（命名实体如 &colon; 可穿过字符类白名单
      *  直达浏览器解码，故必须解码后再看协议），非 whiteProtocols 的协议直接丢弃；
      *  唯一例外是 src 上的 data 协议图片（image 的 jpg/jpeg/png/gif/webp + base64 前缀）放行。
+     *  同一批属性还原实体后以 `//`、`/\` 开头或含反斜杠的也丢弃：浏览器会把它们当外站地址，
+     *  而白名单正则只看得到编码前的 `/&#47;host`。
      * ⚠ 写出值本身只做**双引号转义**（双引号换成 &amp;quot; 实体），其余靠上面的白名单与钳值兜——
      *  定位是「富文本入库前的白名单过滤」层（红线 §二.4），**不是通用输出转义函数**，
      *  模板输出侧仍按上下文转义（模板裸 echo，审计 S-1）。
@@ -1762,6 +1764,11 @@ class HTML_White
                     if (!in_array($proto, $this->whiteProtocols) && !$dataImageOk) {
                         continue; // 非白名单协议：丢弃该属性
                     }
+                }
+                // 用原值而不是 $tempval：后者把实体按 256 取模，`&#20828;`（兜）会被读成反斜杠
+                $urlProbe = xn_url_probe((string)$value);
+                if (preg_match('#^[/\\\\]{2}#', $urlProbe) || str_contains($urlProbe, '\\')) {
+                    continue;
                 }
             }
 

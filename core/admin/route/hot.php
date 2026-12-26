@@ -9,7 +9,7 @@ $action = param(1, 'search');
 if ('GET' == $method) {
     $filters = array(
         'page' => param('page', 1),
-        'keyword' => trim(param('keyword')),
+        'keyword' => admin_param_text('keyword', '', 100),
     );
     extract(\App\Service\Admin\HotManageService::searchPage($filters, $uid), EXTR_SKIP);
     include _include(ADMIN_PATH . 'html/hot_search.html');

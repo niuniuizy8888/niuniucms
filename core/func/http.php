@@ -131,10 +131,6 @@ function outbound_ipv6_safe($ip)
     if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) return FALSE;
     $ip = strtolower(trim($ip, '[]'));
     if ($ip === '::' || $ip === '::1') return FALSE;
-    // IPv4 内嵌（::ffff:x.x.x.x）转 IPv4 校验
-    if (preg_match('/::ffff:(\d+\.\d+\.\d+\.\d+)$/', $ip, $m)) {
-        return outbound_ipv4_safe($m[1]);
-    }
     $bin = @inet_pton($ip);
     if (FALSE === $bin || strlen($bin) !== 16) return FALSE;
     // 修复（SSRF 绕过）：此前仅拦点分 v4-mapped 文本形态，hex 形态（::ffff:7f00:1）与
@@ -194,17 +190,42 @@ function outbound_v6_embedded4($bin)
 }
 
 /**
+ * 是否是会被 inet_aton 当成 IPv4 的数字主机：点分十进制、八进制（0177.0.0.1）、十六进制（0x7f000001）、
+ * 十进制大整数（2130706433）、两/三段简写（127.1）。不含尾点，调用方先去掉再判断。
+ */
+function outbound_host_numeric(string $host): bool
+{
+    return 1 === preg_match('/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i', $host) || false !== @ip2long($host);
+}
+
+/**
+ * 出站主机名形态：中括号里的 IPv6 字面量，或点分的 ASCII 标签（下划线放行，容器内部服务名会用到）。
+ * - 只收 ASCII 字面形态：cURL 会解码 %xx、把非 ASCII 转成 punycode，实际连接的域名就不再是校验过的那个；中文域名须填 xn-- 形式。
+ * - 标签不得为空，也不得以 `-` 开头：CURLOPT_RESOLVE 里 `-host:port` 是「删除这条记录」，IP 固定会悄悄失效。
+ * - 尾点默认拒绝：cURL 7.82 之前会去掉它、之后保留，校验和固定的写法与实际连接的可能对不上。
+ *   $allowRootDot 给不解析、不固定 IP 的纯形态检查用；数字主机带尾点（127.0.0.1.）任何情况下都拒绝。
+ */
+function outbound_host_shape_ok(string $host, bool $allowRootDot = false): bool
+{
+    if (!preg_match('/^(?:\[[0-9A-Fa-f:.]+\]|(?!-)[A-Za-z0-9_-]+(?:\.(?!-)[A-Za-z0-9_-]+)*\.?)$/D', $host)) return false;
+    if (!str_ends_with($host, '.')) return true;
+    return $allowRootDot && !outbound_host_numeric(rtrim($host, '.'));
+}
+
+/**
  * 主机解析为全部 A/AAAA 记录（防 gethostbyname 单记录漏检）
  * @return array|false IP 列表；解析失败返回 false（fail-closed）
  */
 function outbound_host_ips($host)
 {
     $host = trim((string)$host, '[]');
-    if ($host === '') return FALSE;
-    if (filter_var($host, FILTER_VALIDATE_IP)) return array($host);
-    // 安全加固：拒绝八进制（0177.0.0.1）、十六进制（0x7f000001）、十进制大整数（2130706433）及两/三段简写 IPv4（127.1），
+    // 判断数字主机要先去掉尾点：127.0.0.1.、127.1. 过不了 filter_var，会被当成域名送去解析
+    $checkHost = rtrim($host, '.');
+    if ($checkHost === '') return FALSE;
+    if (filter_var($checkHost, FILTER_VALIDATE_IP)) return $checkHost === $host ? array($host) : FALSE;
+    // 安全加固：拒绝非标准写法的数字 IPv4，
     // 消除 PHP filter_var 与 libcurl inet_aton 归一化差异配合 resolv.conf search 域造成的 SSRF 绕过面
-    if (preg_match('/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i', $host) || false !== @ip2long($host)) {
+    if (outbound_host_numeric($checkHost)) {
         return FALSE;
     }
     $ips = array();
@@ -304,15 +325,14 @@ function outbound_url_safe($url, $resolve_dns = TRUE, &$resolved = NULL, $contex
     $parsed = @parse_url($url);
     if (!$parsed || empty($parsed['scheme']) || empty($parsed['host']) || isset($parsed['user']) || isset($parsed['pass'])) return FALSE;
     if (!in_array(strtolower($parsed['scheme']), array('http', 'https'), TRUE)) return FALSE;
-    // 主机名只收 ASCII 字面形态：cURL 会解码 %xx、把非 ASCII 转成 punycode，
-    // 实际连接的域名就不再是这里解析和校验过的那个，IP 固定也随之失效。中文域名须填 xn-- 形式。
-    if (!preg_match('/^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)$/D', $parsed['host'])) return FALSE;
+    // 主机名写法必须与 cURL 实际连接的一致，否则下面的校验和 IP 固定都落空；不解析时没有固定记录要对，域名的尾点可以留
+    if (!outbound_host_shape_ok($parsed['host'], !$resolve_dns)) return FALSE;
     $port = isset($parsed['port']) ? intval($parsed['port']) : ('https' === strtolower($parsed['scheme']) ? 443 : 80);
     if ($port < 1 || $port > 65535) return FALSE;
     if (!$resolve_dns) return TRUE;
     $ips = outbound_host_ips($parsed['host']);
     if (FALSE === $ips) return FALSE; // 解析失败 fail-closed
-    $hostname = trim($parsed['host'], '[]');
+    $hostname = strtolower(trim($parsed['host'], '[]'));
     $block_private = outbound_block_private();
     $trusted = !$block_private || '' !== outbound_request_context($url, $context);
     $resolved = array();
@@ -419,10 +439,15 @@ function http_url_resolve($base, $relative)
     $bp = @parse_url($base);
     if (!$bp || empty($bp['scheme']) || empty($bp['host'])) return $relative;
     if ($relative === '' || $relative[0] === '#') return $base;
-    if (preg_match('#^https?://#i', $relative)) return $relative;
+    // 自带协议的地址原样返回：ftp:、file: 等由 outbound_url_safe() 拒绝，不能当成相对路径拼到来源站点上
+    if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $relative)) return $relative;
+    // //host/path 自带主机，只沿用 $base 的协议；必须先于下面的 / 开头判断，否则会被拼到 $base 主机后面
+    if (str_starts_with($relative, '//')) return $bp['scheme'] . ':' . $relative;
     $scheme = $bp['scheme'] . '://' . $bp['host'];
     if (!empty($bp['port'])) $scheme .= ':' . $bp['port'];
     if ($relative[0] === '/') return $scheme . $relative;
+    // 只有查询串时沿用来源的完整路径，末段文件名不能丢
+    if ($relative[0] === '?') return $scheme . (isset($bp['path']) && $bp['path'] !== '' ? $bp['path'] : '/') . $relative;
     $path = isset($bp['path']) ? $bp['path'] : '/';
     $dir = preg_replace('#/[^/]*$#', '/', $path);
     if ($dir === '') $dir = '/';
@@ -617,6 +642,7 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     $current   = $url;
     $context = outbound_request_context($url, $context);
     $success   = FALSE;
+    $lastErr   = '';
     $storeSig  = '';
     $storeSigExp = 0;
     $errno = 0;
@@ -760,7 +786,7 @@ function http_download_to_file($url, $destPath, $maxBytes = 209715200, $timeout 
     }
     if (!$success) {
         @unlink($tmpPath);
-        return $fail($errno === CURLE_OPERATION_TIMEDOUT ? 'timeout' : ($code >= 400 ? 'http_error' : 'transfer_failed'), $bytes, $code);
+        return $fail($lastErr !== '' ? $lastErr : ($errno === CURLE_OPERATION_TIMEDOUT ? 'timeout' : ($code >= 400 ? 'http_error' : 'transfer_failed')), $bytes, $code);
     }
     if (0 === $bytes) {
         @unlink($tmpPath);

@@ -34,7 +34,8 @@ $conf = (include APP_PATH . 'core/config/config.default.php');
 // 5 条 auth_key_error 全是 /install.php 请求）。向导期给一个仅内存、跨请求稳定的临时值即可；
 // 真正的站点密钥由下方 xn_rand(64) 写入 config.php 并回读校验。
 if (empty($conf['auth_key'])) {
-    $conf['auth_key'] = hash('sha256', 'nncms-installer|' . APP_PATH . '|' . @filemtime(APP_PATH . 'core/config/config.default.php') . '|' . php_uname('n'));
+    // 仅在真正未安装态（DEBUG !== 0）才持久化向导 CSRF 密钥；已安装站点命中 /install.php 时只用纯内存随机值，绝不写盘
+    $conf['auth_key'] = DEBUG ? install_csrf_secret() : bin2hex(random_bytes(32));
 }
 $conf['log_path'] = APP_PATH .'runtime/log/';
 $conf['cache_path'] = APP_PATH . 'runtime/cache/';
@@ -304,7 +305,7 @@ if (empty($action)) {
         unset($writtenConf);
         $conf['auth_key'] = $rand;
         $dbConfigFile = nncms_runtime_path('database.php');
-        is_file($dbConfigFile) and @rename($dbConfigFile, $dbConfigFile . '.installed.bak');
+        is_file($dbConfigFile) and @rename($dbConfigFile, preg_replace('/\.php$/i', '.installed.bak.php', $dbConfigFile));
         $conf['cache']['mysql']['db'] = $db;
         $_SERVER['cache'] = $cache = !empty($conf['cache']) ? cache_new($conf['cache']) : NULL;
         // 先完成导库与覆盖默认管理员密码，再将临时 config 原子切换为正式 config.php 并写 install.lock，杜绝中途异常导致半成品 302 死循环
@@ -322,7 +323,7 @@ if (empty($action)) {
             $post = array(
                 'token' => $storeReportToken,
                 'host' => _SERVER('HTTP_HOST'),
-                'domain' => _SERVER('REQUEST_SCHEME').'://'._SERVER('HTTP_HOST'),
+                'domain' => (http_is_https($conf) ? 'https' : 'http') . '://' . _SERVER('HTTP_HOST'),
                 'serverip' =>_SERVER('SERVER_ADDR'),
                 'cms_version' => isset($defaults['version']) ? (string)$defaults['version'] : '',
                 'php_version' => PHP_VERSION,
@@ -352,7 +353,7 @@ if (empty($action)) {
             message(-1, '无法写入 install.lock（' . $lockWritePath . '）：已回滚 config.php 避免重定向死循环，请确认 data/ 或 core/config/ 可写后重新提交安装。');
         }
         function_exists('ensure_dir_deny_htaccess') && ensure_dir_deny_htaccess(dirname($lockWritePath));
-        foreach (array(APP_PATH . 'runtime/install_token.php', APP_PATH . 'runtime/install_token.txt') as $tokFile) {
+        foreach (array(APP_PATH . 'runtime/install_token.php', APP_PATH . 'runtime/install_token.txt', APP_PATH . 'runtime/.install_csrf_key.php', install_csrf_fallback_path()) as $tokFile) {
             is_file($tokFile) and @unlink($tokFile);
         }
         // 独立安装完成页（成功走专用完成页，风格与安装向导一致；失败仍走 message.html）
@@ -657,7 +658,106 @@ function install_is_local_request(): bool
     return true;
 }
 
-/** 生成安装表单无状态 CSRF 令牌（绑定机器临时密钥与 UTC 日期，免除未配置 PHP 会话环境的 Cookie 依赖） */
+/** 校验目录为本用户独享的非软链私有目录（防共享主机 /tmp 预创建或软链劫持） */
+function install_csrf_dir_is_private(string $dir): bool
+{
+    if (!is_dir($dir) || is_link($dir)) return false;
+    if (DIRECTORY_SEPARATOR === '\\') return true;
+    $st = @lstat($dir);
+    if (!is_array($st)) return false;
+    if (function_exists('posix_geteuid') && (int)$st['uid'] !== posix_geteuid()) return false;
+    if (((int)$st['mode'] & 0077) !== 0) return false;
+    return true;
+}
+
+/** 临时目录兜底路径（仅在 runtime/ 尚不可写时于当前用户独享 0700 子目录存放安装期随机 CSRF 密钥，安装完成即删） */
+function install_csrf_fallback_path(): string
+{
+    $uidTag = function_exists('posix_geteuid') ? (string)posix_geteuid() : '0';
+    $tag = substr(hash('sha256', 'nncms_install_csrf|' . APP_PATH . '|' . $uidTag), 0, 16);
+    $dir = rtrim(sys_get_temp_dir(), '/\\') . '/nncms_install_' . $uidTag . '_' . $tag;
+    return $dir . '/.install_csrf_key.php';
+}
+
+/** 安全读取非软链 CSRF 密钥文件（若为符号链接或属主异常直接忽略） */
+function install_csrf_read_secret_file(string $path): string
+{
+    if (is_link($path) || !is_file($path)) return '';
+    if (DIRECTORY_SEPARATOR !== '\\') {
+        $st = @lstat($path);
+        if (!is_array($st)) return '';
+        if (function_exists('posix_geteuid') && (int)$st['uid'] !== posix_geteuid()) return '';
+    }
+    $raw = (string)@file_get_contents($path);
+    $existing = trim((string)preg_replace('/^<\?php\b.*?\?>\s*/is', '', $raw));
+    return preg_match('/^[a-f0-9]{64}$/iD', $existing) ? strtolower($existing) : '';
+}
+
+/** 原子写入 CSRF 密钥文件（不跟随软链、先 0600 临时文件再 rename） */
+function install_csrf_write_secret_file(string $path, string $payload): bool
+{
+    if (is_link($path)) return false;
+    $dir = dirname($path);
+    if (is_link($dir)) return false;
+    $tmp = $dir . '/.install_csrf_' . getmypid() . '_' . bin2hex(random_bytes(4)) . '.tmp';
+    $fp = @fopen($tmp, 'xb');
+    if (!is_resource($fp)) return false;
+    @chmod($tmp, 0600);
+    $ok = (fwrite($fp, $payload) === strlen($payload));
+    fclose($fp);
+    if (!$ok) {
+        @unlink($tmp);
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    @chmod($path, 0600);
+    return true;
+}
+
+/** 读取或生成安装期随机 32 字节 CSRF 签名密钥（跨请求稳定，不依赖可预测路径/主机名，安装完成即删） */
+function install_csrf_secret(): string
+{
+    $runtimePath = APP_PATH . 'runtime/.install_csrf_key.php';
+    $existing = install_csrf_read_secret_file($runtimePath);
+    if ($existing !== '') return $existing;
+
+    // 若上一请求因 runtime/ 尚不可写已落盘在私有兜底目录，优先复用并迁移到 runtime/，避免修改权限后首次提交 CSRF 失配
+    $fallbackPath = install_csrf_fallback_path();
+    $fallbackDir = dirname($fallbackPath);
+    $runtimeDir = dirname($runtimePath);
+    if (!is_dir($runtimeDir)) @mkdir($runtimeDir, 0755, TRUE);
+    $runtimeWritable = is_dir($runtimeDir) && !is_link($runtimeDir) && is_writable($runtimeDir);
+
+    if (install_csrf_dir_is_private($fallbackDir)) {
+        $existingTmp = install_csrf_read_secret_file($fallbackPath);
+        if ($existingTmp !== '') {
+            if ($runtimeWritable) {
+                install_csrf_write_secret_file($runtimePath, "<?php exit('Access Denied'); ?>\n" . $existingTmp . "\n");
+            }
+            return $existingTmp;
+        }
+    }
+
+    $secret = bin2hex(random_bytes(32));
+    $payload = "<?php exit('Access Denied'); ?>\n" . $secret . "\n";
+    if ($runtimeWritable && install_csrf_write_secret_file($runtimePath, $payload)) {
+        return $secret;
+    }
+
+    if (!is_dir($fallbackDir)) {
+        @mkdir($fallbackDir, 0700, TRUE);
+        @chmod($fallbackDir, 0700);
+    }
+    if (install_csrf_dir_is_private($fallbackDir)) {
+        install_csrf_write_secret_file($fallbackPath, $payload);
+    }
+    return $secret;
+}
+
+/** 生成安装表单无状态 CSRF 令牌（绑定随机安装密钥与 UTC 日期，免除未配置 PHP 会话环境的 Cookie 依赖） */
 function install_csrf_token(string $authKey, int $dayOffset = 0): string
 {
     $day = gmdate('Y-m-d', time() + ($dayOffset * 86400));

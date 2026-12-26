@@ -347,13 +347,13 @@ class AttachmentJobService
     public static function overview(array $query): array
     {
         AttachmentSchema::ensure();
-        $page=max(1,(int)($query['page']??1));
+        $page=min(10000,max(1,(int)($query['page']??1)));
         $filter=(string)($query['backend']??'');
         $table=AttachmentSchema::table('attachments');
         $q=trim((string)($query['q']??'')); $args=[];
         $where="(a.backend<>'external' OR a.stored_id=0 OR NOT EXISTS (SELECT 1 FROM $table saved WHERE saved.id=a.stored_id))";
         if(in_array($filter,['external','local','ftp'],true)) { $where.=' AND a.backend=?';$args[]=$filter; }
-        if($q!=='') { $where.=" AND (a.url LIKE ? OR a.origin LIKE ? OR EXISTS (SELECT 1 FROM $table original WHERE original.stored_id=a.id AND original.url LIKE ?))";$args[]='%'.$q.'%';$args[]='%'.$q.'%';$args[]='%'.$q.'%'; }
+        if($q!=='') { $qEsc=strtr($q,['!'=>'!!','%'=>'!%','_'=>'!_']); $where.=" AND (a.url LIKE ? ESCAPE '!' OR a.origin LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM $table original WHERE original.stored_id=a.id AND original.url LIKE ? ESCAPE '!'))";$args[]='%'.$qEsc.'%';$args[]='%'.$qEsc.'%';$args[]='%'.$qEsc.'%'; }
         $assets=AttachmentSchema::sql('SELECT a.'.str_replace(',',',a.',AttachmentService::COLS).' FROM '.$table.' a WHERE '.$where.' ORDER BY a.id DESC LIMIT 24 OFFSET '.(($page-1)*24),$args)->fetchAll(\PDO::FETCH_ASSOC);
         $originals=[];
         if($assets) {

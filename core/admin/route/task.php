@@ -6,16 +6,18 @@
 FALSE === group_access($gid, 'manageset') and message(1, lang('user_group_insufficient_privilege'));
 $action = param(1, 'list');
 if ('GET' == $method) {
-    extract(\App\Service\Admin\TaskManageService::listPage($uid), EXTR_SKIP);
+    extract(\App\Service\Admin\TaskManageService::listPage($uid, intval($gid)), EXTR_SKIP);
     include _include(ADMIN_PATH . 'html/task.html');
 } elseif ('POST' == $method) {
     $type = admin_param_int('type');
     if (1 == $type) {
+        // 会把全部采集源加入队列，等同发起采集
+        FALSE === group_access($gid, 'manageapi') and message(1, lang('user_group_insufficient_privilege'));
         $result = \App\Service\Admin\TaskManageService::cronRunOnce($uid);
         message($result['code'], $result['message']);
     } elseif (2 == $type) {
         // 队列化：手动执行采集队列（最多 20 条）
-        $result = \App\Service\Admin\TaskManageService::queueRunOnce($uid);
+        $result = \App\Service\Admin\TaskManageService::queueRunOnce($uid, intval($gid));
         message($result['code'], $result['message']);
     } else {
         message(-1, lang('parameter_error'));

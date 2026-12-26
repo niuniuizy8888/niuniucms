@@ -203,12 +203,12 @@ class ApiBatchService
 
         $csvSafe = array(__CLASS__, 'sanitizeCsvCell');
         if (!empty($export_rows)) {
-            fputcsv($fp, array_map($csvSafe, array_keys($export_rows[0])));
+            fputcsv($fp, array_map($csvSafe, array_keys($export_rows[0])), ',', '"', '');
             foreach ($export_rows as $row) {
-                fputcsv($fp, array_map($csvSafe, $row));
+                fputcsv($fp, array_map($csvSafe, $row), ',', '"', '');
             }
         } else {
-            fputcsv($fp, array('动作', '结果', 'VID', 'CID', '名称', '差异字段', '更新范围', '前后值', '导入时间'));
+            fputcsv($fp, array('动作', '结果', 'VID', 'CID', '名称', '差异字段', '更新范围', '前后值', '导入时间'), ',', '"', '');
         }
         fclose($fp);
         exit;

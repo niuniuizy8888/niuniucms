@@ -345,38 +345,52 @@ class SetManageService
     }
 
     /**
-     * 「一键应用全部云端替换记录」——合并商店 api=replacements 与 ?macapi replist 去重后本地批量改写
+     * 合并商店的两份替换清单（api=replacements 近期窗口、?macapi 全量历史），按发生时间从早到晚排好：
+     * a→b、b→c 倒着执行会停在 b。没有时间的记录当作最早，时间相同的保持清单原有顺序。
+     * 两份清单大量重叠，每条规则都要扫一遍影片表，重复的只留一次；
+     * 但又换回某个域名之后，当初把它换走的规则可以再出现（a→b→a→b 最后要落在 b）。
+     * @return array 形如 [['type'=>'play','old_domain'=>'a','new_domain'=>'b'], …]，供 DomainReplaceService::runBatch
+     */
+    private static function orderedReplaceRules(array $storeRows, array $macRows): array
+    {
+        $rules = array();
+        foreach (array_merge(array_values($storeRows), array_values($macRows)) as $i => $r) {
+            if (!is_array($r)) continue;
+            $o = trim((string)($r['old_domain'] ?? ($r['old'] ?? '')));
+            $n = trim((string)($r['new_domain'] ?? ($r['new'] ?? '')));
+            if ($o === '' || $n === '') continue;
+            $t = in_array(strtolower((string)($r['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
+            $time = intval($r['created_at'] ?? 0) ?: (strtotime((string)($r['addtime'] ?? '')) ?: 0);
+            $rules[] = array('order' => array($time, $i), 'rule' => array('type' => $t, 'old_domain' => $o, 'new_domain' => $n));
+        }
+        usort($rules, static fn(array $a, array $b): int => $a['order'] <=> $b['order']);
+        $merged = array();
+        $seen = array();
+        foreach (array_column($rules, 'rule') as $rule) {
+            $t = $rule['type'];
+            $o = strtolower($rule['old_domain']);
+            $n = strtolower($rule['new_domain']);
+            if (isset($seen[$t][$o][$n])) continue;
+            $seen[$t][$o][$n] = true;
+            unset($seen[$t][$n]);
+            $merged[] = $rule;
+        }
+        return $merged;
+    }
+
+    /**
+     * 「一键应用全部云端替换记录」——合并商店 api=replacements 与 ?macapi replist 去重后，按发生先后在本地批量改写
      */
     public static function replacePull(int $uid): array
     {
         self::verifyToken($uid, 'admin_set_rep');
         list($rows, $err) = \App\Service\System\CloudOpsService::storeReplacements();
+        if ('' !== $err && (str_contains($err, '验签') || str_contains($err, '签名'))) {
+            return array('code' => -1, 'message' => '拉取失败：' . $err);
+        }
         $mac = \App\Service\System\CloudOpsService::niuniuzsCodes(FALSE);
         $macRows = (is_array($mac) && isset($mac['replist']) && is_array($mac['replist'])) ? $mac['replist'] : array();
-        $merged = array();
-        $seen = array();
-        foreach ((array)$rows as $r) {
-            if (!is_array($r)) continue;
-            $t = in_array(strtolower((string)($r['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
-            $o = trim((string)($r['old_domain'] ?? ($r['old'] ?? '')));
-            $n = trim((string)($r['new_domain'] ?? ($r['new'] ?? '')));
-            if ($o === '' || $n === '') continue;
-            $k = $t . '|' . strtolower($o) . '|' . strtolower($n);
-            if (isset($seen[$k])) continue;
-            $seen[$k] = true;
-            $merged[] = array('type' => $t, 'old_domain' => $o, 'new_domain' => $n);
-        }
-        foreach ($macRows as $mr) {
-            if (!is_array($mr)) continue;
-            $t = in_array(strtolower((string)($mr['type'] ?? 'play')), array('pic', 'img'), true) ? 'pic' : 'play';
-            $o = trim((string)($mr['old'] ?? ''));
-            $n = trim((string)($mr['new'] ?? ''));
-            if ($o === '' || $n === '') continue;
-            $k = $t . '|' . strtolower($o) . '|' . strtolower($n);
-            if (isset($seen[$k])) continue;
-            $seen[$k] = true;
-            $merged[] = array('type' => $t, 'old_domain' => $o, 'new_domain' => $n);
-        }
+        $merged = self::orderedReplaceRules((array)$rows, $macRows);
         if (empty($merged) && '' !== $err) return array('code' => -1, 'message' => '拉取失败：' . $err);
         if (empty($merged)) return array('code' => 0, 'message' => '当前没有可应用的云端替换记录');
         $timeout = \App\Service\Content\DomainReplaceService::normalizeTimeout(admin_param_int('timeout', 0, 0, 3600));

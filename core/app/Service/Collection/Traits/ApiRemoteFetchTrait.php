@@ -68,6 +68,8 @@ trait ApiRemoteFetchTrait
      */
     private static function fetchJson($encodeurl, $t, $pg, $h, $ac): array
     {
+        // 旧密文地址解密后不得出现在报错和日志里，否则提交密文看报错就等于拿到明文
+        $wasEncrypted = !preg_match('#^https?://#i', trim((string)$encodeurl));
         $decodeurl = core_decrypt($encodeurl);
         // 新商店对接：商店下发的是**明文** URL（不加密），core_decrypt 解不出即返回空串，
         // 旧实现据此把整条链判死（症状：后台「今日/本周/全部采集」报 `JSON格式错误, url: ?ac=…`——
@@ -78,12 +80,12 @@ trait ApiRemoteFetchTrait
         $params = ['ac'=>$ac, 'pg'=>$pg, 'h'=>$h];
         if ($t !== '' && $t !== null) $params['t'] = $t;
         $url = ApiSourceService::withQuery((string)$decodeurl, $params, ['t'=>'','ids'=>'','wd'=>'']);
+        $safeLogUrl = $wasEncrypted ? '[redacted-legacy-url]' : \App\Service\System\LoggerService::redactUrl((string)$url);
         $html = https_request($url, '', '', 30, 0, 8 * 1048576); // 传输中 8MB 上限（审查修复：采集页整包入内存面）
         $json = json_decode((string)$html, true);
         if (!is_array($json) || !isset($json['page'], $json['pagecount'], $json['limit'], $json['total'], $json['list'])
             || !is_array($json['list']) || !is_numeric($json['pagecount']) || (int)$json['pagecount'] < 0) {
-            // 源不可达 / 被出站闸拦截（https_request 返回 FALSE）/ 非 JSON：留错误日志（URL 预先剥离 userinfo 与敏感 query），不再静默
-            $safeLogUrl = \App\Service\System\LoggerService::redactUrl((string)$url);
+            // 源不可达 / 被出站闸拦截（https_request 返回 FALSE）/ 非 JSON：留错误日志（URL 已剥离 userinfo 与敏感 query），不再静默
             xn_log('collect fetch failed: ' . (FALSE === $html ? 'request blocked or unreachable' : 'invalid json') . ', url: ' . $safeLogUrl, 'error');
             return array('code' => 1002, 'msg' => 'JSON格式错误' . ', url: ' . $safeLogUrl . ', response: ' . mb_substr((string)$html, 0, 150));
         }
@@ -95,7 +97,7 @@ trait ApiRemoteFetchTrait
         $array_page['url'] = $url;
         $array_data = self::normalizeSourceRows($json['list'], $ac);
         if (count($array_data) < count($json['list'])) {
-            xn_log('collect: dropped ' . (count($json['list']) - count($array_data)) . ' malformed item(s), url: ' . \App\Service\System\LoggerService::redactUrl((string)$url), 'error');
+            xn_log('collect: dropped ' . (count($json['list']) - count($array_data)) . ' malformed item(s), url: ' . $safeLogUrl, 'error');
         }
         return array('code' => 1, 'msg' => $ac === 'videolist' ? 'json' : 'ok', 'page' => $array_page, 'type' => array(), 'data' => $array_data);
     }

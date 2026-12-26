@@ -369,6 +369,7 @@ function getStaticMime(): array
 
 /**
  * 静态路径归一化与敏感目录/点文件阻断判定（统一折叠 `//` 与 `\`，防分段错位绕过）。
+ * 以点或空格结尾的路径段一律拒绝：Windows 打开文件时会忽略它们，`html./x` 读到的就是 `html/x`。
  */
 function static_path_is_blocked(string $reqPath): bool
 {
@@ -378,7 +379,7 @@ function static_path_is_blocked(string $reqPath): bool
     if ($trimmed === '') return false;
     $seg = explode('/', $trimmed);
     foreach ($seg as $s) {
-        if ($s === '..' || ($s !== '' && $s[0] === '.')) {
+        if ($s === '..' || ($s !== '' && $s[0] === '.') || rtrim($s, '. ') !== $s) {
             return true;
         }
     }
@@ -386,11 +387,13 @@ function static_path_is_blocked(string $reqPath): bool
     if (in_array($firstLower, array('core', 'runtime', 'data', 'tools', 'docker', 'vendor', 'route', 'preview'), TRUE)) {
         return true;
     }
-    if (count($seg) > 1) {
-        if (($firstLower === 'template' && isset($seg[2]) && strtolower($seg[2]) === 'html')
-            || ($firstLower === 'plugins' && isset($seg[2]) && strtolower($seg[2]) === 'template')) {
-            return true;
-        }
+    $third = strtolower($seg[2] ?? '');
+    if ($firstLower === 'template') {
+        return $third === 'html';
+    }
+    if (in_array($firstLower, array('plugins', 'addons'), TRUE)) {
+        return in_array($third, array('template', 'hook', 'overwrite'), TRUE)
+            || ($third === 'view' && strtolower($seg[3] ?? '') === 'html');
     }
     return false;
 }
@@ -405,18 +408,33 @@ function serveStaticFile(string $reqPath): bool
         header('HTTP/1.1 400 Bad Request');
         exit;
     }
-    if (static_path_is_blocked($normPath)) {
-        header('HTTP/1.1 404 Not Found');
-        exit;
-    }
     $trimmedPath = trim((string)preg_replace('#/+#', '/', $normPath), '/');
     $seg = ($trimmedPath === '') ? array() : explode('/', $trimmedPath);
     $first = isset($seg[0]) ? $seg[0] : '';
+    $isStaticDir = in_array($first, array('static', 'upload', 'template', 'plugins', 'addons'), TRUE);
+    // 其他路径不读磁盘、交给动态路由，中间可以有以点或纯空格结尾的关键词（如 `/search/S.W.A.T./2.html` 或 `/search/%20/1.html`），所以先对非点前缀段去掉段尾点/空格再查
+    $checkPath = $normPath;
+    if (!$isStaticDir && $seg) {
+        $normSegs = array();
+        foreach ($seg as $_s) {
+            if ($_s !== '' && $_s[0] !== '.') {
+                $_t = rtrim($_s, '. ');
+                $normSegs[] = ($_t === '' && trim($_s, ' ') === '') ? '_' : $_t;
+            } else {
+                $normSegs[] = $_s;
+            }
+        }
+        $checkPath = '/' . implode('/', $normSegs);
+    }
+    if (static_path_is_blocked($checkPath)) {
+        header('HTTP/1.1 404 Not Found');
+        exit;
+    }
     $ext = strtolower(pathinfo($trimmedPath, PATHINFO_EXTENSION));
     $mime = getStaticMime();
     if (!$ext || !isset($mime[$ext])) return false;
     if (count($seg) > 1) {
-        if (!in_array($first, array('static', 'upload', 'template', 'plugins', 'addons'), TRUE)) {
+        if (!$isStaticDir) {
             return false;
         }
     } else {
@@ -442,6 +460,13 @@ function serveStaticFile(string $reqPath): bool
             // 根目录仅允许真实 favicon.ico / robots.txt，不允许软链指向站外或敏感目录
             $inAllowedDir = ($real === rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $first);
         }
+    }
+    if ($inAllowedDir) {
+        // 上面查的是请求路径；目录软链能让合规的请求读到 html/、hook/ 里的文件，所以对真实路径再查一遍
+        $rootDir = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        // 允许目录可以整个软链到站外的数据盘，这时按它在站内的名字换算
+        $realRel = (0 === strpos($real, $rootDir)) ? substr($real, strlen($rootDir)) : $first . substr($real, strlen(rtrim($allowedBase, DIRECTORY_SEPARATOR)));
+        $inAllowedDir = !is_link($file) && !static_path_is_blocked($realRel);
     }
     if ($inAllowedDir) {
         header('Content-Type: ' . $mime[$realExt]);

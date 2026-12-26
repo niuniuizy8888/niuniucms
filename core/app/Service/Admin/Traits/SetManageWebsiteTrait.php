@@ -178,15 +178,15 @@ trait SetManageWebsiteTrait
                         $maxBits = $bin === false ? 0 : strlen($bin) * 8;
                         $minBits = ($maxBits === 32) ? 8 : 16;
                         if ($bin === false || !ctype_digit(trim($bitsRaw)) || intval($bitsRaw) > $maxBits) {
-                            return array('code' => -1, 'message' => 'CDN 受信回源网段格式无效：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                            return array('code' => -1, 'message' => 'CDN 受信回源网段格式无效：' . $item);
                         }
                         if (intval($bitsRaw) < $minBits) {
-                            return array('code' => -1, 'message' => 'CDN 受信回源网段范围过宽（前缀须至少 /' . $minBits . '）：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                            return array('code' => -1, 'message' => 'CDN 受信回源网段范围过宽（前缀须至少 /' . $minBits . '）：' . $item);
                         }
                         $parsedIps[] = trim($net) . '/' . intval($bitsRaw);
                     } else {
                         if (false === filter_var($item, FILTER_VALIDATE_IP)) {
-                            return array('code' => -1, 'message' => 'CDN 受信回源 IP 格式无效：' . htmlspecialchars($item, ENT_QUOTES, 'UTF-8'));
+                            return array('code' => -1, 'message' => 'CDN 受信回源 IP 格式无效：' . $item);
                         }
                         $parsedIps[] = $item;
                     }

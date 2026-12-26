@@ -616,10 +616,11 @@ trait ApiVideoImportTrait
             $v['vod_play_url'] = '';
         }
 
-        $sources = explode('$$$', (string)($v['vod_play_from'] ?? ''));
-        $sourceUrls = explode('$$$', (string)($v['vod_play_url'] ?? ''));
-        $sourceServers = explode('$$$', (string)($v['vod_play_server'] ?? ''));
-        $sourceNotes = explode('$$$', (string)($v['vod_play_note'] ?? ''));
+        // 先做字符闸（剔引号/尖括号/控制符）再按 $$$ 拆组，避免剥离字符后拼出新的 $$$ 分隔或脚本协议
+        $sources = explode('$$$', xn_url_strip((string)($v['vod_play_from'] ?? '')));
+        $sourceUrls = explode('$$$', xn_url_strip((string)($v['vod_play_url'] ?? '')));
+        $sourceServers = explode('$$$', xn_url_strip((string)($v['vod_play_server'] ?? '')));
+        $sourceNotes = explode('$$$', xn_url_strip((string)($v['vod_play_note'] ?? '')));
         $cj_play_from_arr = $cj_play_url_arr = $cj_play_server_arr = $cj_play_note_arr = $positions = array();
         $dropped_from = array();
         foreach ($sources as $kk => $vv) {
@@ -634,7 +635,7 @@ trait ApiVideoImportTrait
             if (isset($positions[$vv])) {
                 // 同一条源数据中的重复播放组是并列资源，不是先后更新；保留全部不同地址。
                 $index = $positions[$vv];
-                $entries = array_merge(explode('#', $cj_play_url_arr[$index]), explode('#', $url));
+                $entries = array_merge(self::splitPlayEpisodes($cj_play_url_arr[$index]), self::splitPlayEpisodes($url));
                 $cj_play_url_arr[$index] = implode('#', array_unique(array_filter($entries, static fn($entry) => $entry !== '')));
                 continue;
             }
@@ -645,8 +646,8 @@ trait ApiVideoImportTrait
             $cj_play_note_arr[] = $sourceNotes[$kk] ?? '';
         }
         $arr['play_from'] = (string)join('$$$', (array)$cj_play_from_arr);
-        // play 族入库字符闸：剔除引号/尖括号/控制字符（防前台 iframe src 属性逃逸，红线「输出必须转义」入库侧落点）
-        $arr['play_url'] = xn_url_strip((string)join('$$$', (array)$cj_play_url_arr));
+        // play 族入库字符闸：剔除引号/尖括号/控制字符，并在组尾 $ 与 $$$ 之间补 # 防止分隔位左移把下一组集名变成地址
+        $arr['play_url'] = xn_url_strip(self::joinPlayUrlGroups($cj_play_url_arr));
         $arr['play_server'] = xn_url_strip((string)join('$$$', (array)$cj_play_server_arr));
         $arr['play_note'] = xn_url_strip((string)join('$$$', (array)$cj_play_note_arr));
 
@@ -676,8 +677,54 @@ trait ApiVideoImportTrait
     }
 
     /**
-     * 单个播放组（`集名$地址#集名$地址`）逐集协议闸：地址带 scheme 时只放行 http/https，
-     * javascript:/data:/vbscript: 等整集剔除；无 scheme 的解析 ID（如 `第1集$abc123`）原样保留，交播放器解析。
+     * 按分集符 `#` 切分单个播放组，避免把 HTML 数字字符实体（如 `&#106;` / `&#x6a;`）里的 `#` 误切开；
+     * 普通 URL 尾部的 `&#` 或无分号的 `&#2` 仍按分集符切开，与前台 VideoService::playData() 口径保持一致。
+     * @return string[]
+     */
+    private static function splitPlayEpisodes(string $group): array
+    {
+        $parts = preg_split('/(?<!&)#|(?<=&)#(?!(?:\d+|[xX][0-9a-fA-F]+);)/', $group);
+        return is_array($parts) ? $parts : explode('#', $group);
+    }
+
+    /** 与 VideoService::playData() 一致的单集地址提取 */
+    private static function extractPlayEpisodeUrl(string $ep): string
+    {
+        $trimmed = trim($ep);
+        if (preg_match('#^(.*)\$(https?://.*)$#i', $trimmed, $em)) {
+            return trim($em[2]);
+        }
+        if (preg_match('#^https?://#i', $trimmed)) {
+            return $trimmed;
+        }
+        $pos = strpos($trimmed, '$');
+        return trim(false === $pos ? $trimmed : substr($trimmed, $pos + 1));
+    }
+
+    /** 校验单集（及包含 `#` 实体时按字面 `#` 切出的每一段）都不携带非 http/https 协议 */
+    private static function playEpisodeSchemeAllowed(string $ep): bool
+    {
+        $url = self::extractPlayEpisodeUrl($ep);
+        if (!xn_url_scheme_ok($url, array('http', 'https')) || (function_exists('xn_url_probe') && str_contains(xn_url_probe($url), '\\'))) {
+            return false;
+        }
+        if (str_contains($ep, '#')) {
+            foreach (explode('#', $ep) as $piece) {
+                $trimmed = trim($piece);
+                if ($trimmed === '') continue;
+                if (!preg_match('#^https?://#i', $trimmed) && !str_contains($trimmed, '$')) continue;
+                $partUrl = self::extractPlayEpisodeUrl($trimmed);
+                if (!xn_url_scheme_ok($partUrl, array('http', 'https')) || (function_exists('xn_url_probe') && str_contains(xn_url_probe($partUrl), '\\'))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 单个播放组（`集名$地址#集名$地址`）逐集协议闸：地址带 scheme（含 HTML 实体/控制符混淆）时只放行 http/https，
+     * javascript:/data:/vbscript: 等整集剔除；无 scheme 的解析 ID（如 `第1集$abc123`）和空地址集（`第1集$`）原样保留。
      * @param string $group 单个播放组原文
      * @return string 过滤后的播放组
      */
@@ -685,21 +732,44 @@ trait ApiVideoImportTrait
     {
         if ('' === $group) return '';
         $out = array();
-        foreach (explode('#', $group) as $ep) {
-            if (preg_match('#^(.*)\$(https?://.*)$#i', $ep, $em)) {
-                $url = trim($em[2]);
-            } else {
-                $pos = strpos($ep, '$');
-                $url = trim(false === $pos ? $ep : substr($ep, $pos + 1));
+        foreach (self::splitPlayEpisodes($group) as $ep) {
+            if (self::playEpisodeSchemeAllowed($ep)) {
+                $out[] = $ep;
             }
-            // 去控制字符/空白后再判 scheme（防 `java\tscript:` 之类分隔绕过）
-            $probe = preg_replace('/[\x00-\x20\x7F]/', '', $url);
-            if (preg_match('#^([a-z][a-z0-9+.\-]*):#i', $probe, $m) && !in_array(strtolower($m[1]), array('http', 'https'), true)) {
-                continue;
-            }
-            $out[] = $ep;
         }
         return implode('#', $out);
+    }
+
+    /**
+     * 用 `$$$` 拼接多条播放线路：若非末段线路以 `$` 结尾（如空地址集 `第1集$`），补 `#` 与 `$$$` 隔开，
+     * 防止 `explode('$$$')` 贪婪左切把下一条线路的集名吞成播放地址。
+     * @param array<int,string> $groups
+     */
+    public static function joinPlayUrlGroups(array $groups): string
+    {
+        $vals = array_values($groups);
+        $last = count($vals) - 1;
+        for ($i = 0; $i < $last; $i++) {
+            $g = (string)$vals[$i];
+            if (str_ends_with($g, '$')) {
+                $g .= '#';
+            }
+            $vals[$i] = $g;
+        }
+        if ($last >= 0) {
+            $vals[$last] = (string)$vals[$last];
+        }
+        return implode('$$$', $vals);
+    }
+
+    /** 多线路播放地址统一协议闸（保持线路段数不变，防 `$`+`$$$` 分隔错位） */
+    public static function filterPlayUrlGroups(string $playUrl): string
+    {
+        $groups = array();
+        foreach (explode('$$$', $playUrl) as $group) {
+            $groups[] = self::filterPlayUrlScheme($group);
+        }
+        return self::joinPlayUrlGroups($groups);
     }
 
     /**
@@ -957,9 +1027,13 @@ trait ApiVideoImportTrait
             }
             return $joined;
         };
+        $alignedUrls = array();
+        foreach ($from as $i => $_) {
+            $alignedUrls[] = (string)($urls[$i] ?? '');
+        }
         return array(
             'play_from' => implode('$$$', $from),
-            'play_url' => xn_url_strip($aligned($urls)),
+            'play_url' => xn_url_strip(self::joinPlayUrlGroups($alignedUrls)),
             'play_server' => xn_url_strip($aligned($servers, 255)),
             'play_note' => xn_url_strip($aligned($notes, 255)),
         );

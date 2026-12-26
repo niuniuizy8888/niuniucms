@@ -78,7 +78,7 @@ server {
     # 【2026-10-08】原清单里的 .agent 目录已废弃删除，内容归口到 .skills/，故条目改用 .skills。
     # 【2026-09-02】补 .domian（应用商店接口目录，实际目录名带点；未配 mall_api_token
     # 时虽 fail-closed，仍不建议暴露）。
-    location ~* ^/(config|core|data|tools|docker|lang|model|route|runtime|deploy|dev|install|tests|task|\.skills|\.domian|\.git|\.svn)(/|$) {
+    location ~* ^/(config|core|data|tools|docker|lang|model|route|runtime|deploy|dev|install|tests|task|preview|\.skills|\.domian|\.git|\.svn)(/|$) {
         deny all;
     }
     # 【2026-10-10 文档整合轮实测】**本段不是可选项，是目录级必需项**：
@@ -92,6 +92,10 @@ server {
     location ~* ^/template/[^/]+/html/ {
         deny all;
     }
+    # 阻断主题目录内任意位置的原始 HTML/XML 标记文件直访（防存储型 XSS 与模板源码泄露）
+    location ~* ^/template/.*\.(s?html?|xhtml|xht|xml)$ {
+        deny all;
+    }
     # 禁止可写目录（template/plugins/runtime）直接执行任何 PHP 文件（含 pathinfo）
     location ~* ^/(template|plugins|runtime)/.*\.php(/|$) {
         deny all;
@@ -103,18 +107,19 @@ server {
     location ~* ^/(template|plugins)/.+\.(php\d*|phtml|phar|pht|phps)$ {
         deny all;
     }
-    # 【复核批次 R29 实测缺口】插件「服务端模板源」保护：plugins/<插件>/template/*.html 只经服务端
-    # _file() 编译（实测此前可被公网 200 直下，暴露模板结构与内部注释）；**注意保留
+    # 【复核批次 R29 实测缺口】插件「服务端模板源」保护：plugins/<插件>/ 下的 template、hook、overwrite、
+    # view/html 只经服务端编译管线读取（实测此前可被公网 200 直下，暴露模板结构与内部注释），
+    # 目录清单与 core/func/static.php 的 static_path_is_blocked() 一致；**注意保留
     # plugins/<插件>/player/**——live 插件的公开播放器页 player_url 默认就指向
     # /plugins/live/player/player.html（deny 它会打断直播播放器）**。
-    location ~* ^/plugins/[^/]+/template/ {
+    location ~* ^/(plugins|addons)/[^/]+/(template|hook|overwrite|view/html)/ {
         deny all;
     }
     # 上传目录禁止执行 PHP、禁止点文件与危险归档/页面下载，并启用 SVG 沙箱 CSP 防存储型 XSS
     location ^~ /upload/ {
         autoindex off;
         location ~ /\. { deny all; }
-        location ~* \.(php\d*|phtml|phar|pht|phps|html?|xhtml|shtml|json|zip|tar|gz|tgz|rar|7z|bak|sql|log|env|sh|py|pl|cgi)$ { deny all; }
+        location ~* \.(php\d*|phtml|phar|pht|phps|html?|xhtml|xht|shtml|xml|json|zip|tar|gz|tgz|rar|7z|bak|sql|log|env|sh|py|pl|cgi)$ { deny all; }
         location ~* \.svgz?$ {
             add_header X-Content-Type-Options nosniff always;
             add_header X-Frame-Options SAMEORIGIN always;
@@ -134,9 +139,12 @@ server {
     location ~ /\. {
         deny all;
     }
-    # 备份/缓存/日志/源码/产物禁止下载（【2026-08-29】补 go|env|sh|py|key|pem|crt；
+    # 备份/缓存/日志/源码/产物/容器配置禁止下载（【2026-08-29】补 go|env|sh|py|key|pem|crt；
     # 【2026-10-07】补 dic——core/dict/base_dic_full.dic 实测 8.4MB 可被直接下载）
-    location ~* \.(bak|old|tmp|swp|sql|log|lock|md|rdb|tar|gz|zip|json|ini|go|env|sh|py|key|pem|crt|dic)$ {
+    location = /Dockerfile {
+        deny all;
+    }
+    location ~* \.(bak|old|tmp|swp|sql|log|lock|md|rdb|tar|gz|zip|json|ini|go|env|sh|py|key|pem|crt|dic|yml|yaml|conf)$ {
         deny all;
     }
     # 【2026-10-07】graphify 建图产物整体封禁：graph.json/graph.html 含全量文件路径、
@@ -225,10 +233,14 @@ server {
     access_log  <日志目录>/example.com.log;
     error_log   <日志目录>/example.com.error.log;
 
-    # ---------- 【2026-08-29 提示】后台入口与 cron ----------
+    # ---------- 【2026-08-29 提示】后台入口、反代透传与 cron ----------
     # 1) 后台入口随机改名后（如 3x9k2m.php），可对其加来源 IP 白名单：
     #location = /3x9k2m.php { allow 1.2.3.4; deny all; }
-    # 2) api.php cron URL 含 auth_key，会明文进入本机 access_log；
+    # 2) 若本站前置反向代理（Nginx/Caddy/OpenResty）并开启 cdn_on=1，反代侧必须覆盖真实来源头，
+    #    防止客户端伪造 X-Real-IP 冒充 Cloudflare 边缘 IP：
+    #    proxy_set_header X-Real-IP $remote_addr;
+    #    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # 3) api.php cron URL 含 auth_key，会明文进入本机 access_log；
     #    对调度 IP 可关闭该路径日志（自行评估取舍）：
     #location = /api.php { access_log off; fastcgi_pass ... }（需复制完整 PHP location）
 }

@@ -256,6 +256,11 @@ class UserService
         if (isset($_COOKIE[$conf['cookie_pre'] . 'admin_token'])) {
             $opt = \App\Service\Account\SessionService::cookieOptions(time() - 86400, is_array($conf) ? $conf : null);
             setcookie($conf['cookie_pre'] . 'admin_token', '', $opt);
+            if (($opt['path'] ?? '') !== '/') {
+                $rootOpt = $opt;
+                $rootOpt['path'] = '/';
+                setcookie($conf['cookie_pre'] . 'admin_token', '', $rootOpt);
+            }
             unset($_COOKIE[$conf['cookie_pre'] . 'admin_token']);
         }
         session_regenerate_id(true);

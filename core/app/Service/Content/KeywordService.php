@@ -75,15 +75,16 @@ class KeywordService
         return $items;
     }
 
-    /** 记录搜索热词（按 IP 与 IP+词 双层 60s 限速抑制写放大） */
+    /** 记录搜索热词（按 IP 与 IP+词 双层 60s 限速抑制写放大；IPv6 归并到 /64，轮换后缀不会得到新额度） */
     public static function record($keyword): void
     {
         $db = _SERVER('db');
         $table = $db->tablepre . 'search_hot';
         $kw = trim((string)$keyword);
         if ($kw !== '' && db_find_table($table)) {
-            $kw = mb_substr($kw, 0, 64);
-            $throttle_key = (string)ip();
+            // 入参已转义，直接按字符截断会把 &amp; / &#039; 切成半截；fitText 会去掉半截实体
+            $kw = \App\Service\Content\VideoService::fitText($kw, 64);
+            $throttle_key = function_exists('ip_rate_bucket') ? ip_rate_bucket((string)ip()) : (string)ip();
             if (!\App\Service\System\ThrottleService::check('search_hot_ip', $throttle_key, 20, 60)) {
                 return;
             }

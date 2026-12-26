@@ -118,7 +118,7 @@ class UserManageService
 
     /**
      * 后台编辑用户（POST 写路径）：admin_update_user token + manageupdateuser 权限位 +
-     * 越权闸（目标原组及分配组的权限均须为操作者权限子集）→
+     * 越权闸（目标原组及分配组的权限均须为操作者权限子集，且不得是别的后台账号）→
      * userPayload(FALSE,$gid,$targetUid) 采集校验 → 与库内旧行逐值 diff 后仅写变更字段。
      * 改密走 userPayload 的 password_hash_custom 分支；user_update 内部负责会话/查询缓存失效。
      * @param int $targetUid 被编辑用户 uid
@@ -133,8 +133,8 @@ class UserManageService
 
         $old = \App\Service\Account\UserService::read($targetUid);
         empty($old) and message('username', lang('uid_not_exists'));
-        // 先检查目标当前权限，不能通过提交一个低权限组来重置高权限账号。
-        if (!self::canManageGroup($gid, intval($old['gid']))) {
+        // 先检查目标当前权限，不能通过提交一个低权限组来重置高权限账号，也不能改同级管理员的密码。
+        if (!self::canManageTargetUser($uid, $gid, $old, false)) {
             message(1, lang('user_group_insufficient_privilege'));
         }
 
@@ -152,7 +152,7 @@ class UserManageService
 
     /**
      * 后台删除用户（POST 写路径）：managedeleteuser 权限位 + admin_user_delete 场景 token
-     * 双闸（fail-closed）；gid=1 超管恒不可删；非超管不得删权限高于本组的账号；
+     * 双闸（fail-closed）；gid=1 超管恒不可删；非超管不得删任何后台账号（含自己），见 canManageTargetUser()；
      * user_delete 内部清用户缓存并回退 users 计数。
      * @param int $targetUid 被删用户 uid
      * @param int $uid 操作者 uid
@@ -167,7 +167,7 @@ class UserManageService
         $user = \App\Service\Account\UserService::read($targetUid);
         empty($user) and message(-1, lang('user_not_exists'));
         (1 == intval($user['gid'])) and message(-1, lang('user_admin_cant_be_deleted'));
-        if (!self::canManageGroup($gid, intval($user['gid']))) {
+        if (!self::canManageTargetUser($uid, $gid, $user, true)) {
             message(1, lang('user_group_insufficient_privilege'));
         }
         FALSE === \App\Service\Account\UserService::delete($targetUid) and message(-1, lang('delete_failed'));
@@ -488,6 +488,24 @@ class UserManageService
         }
 
         return $arr;
+    }
+
+    /**
+     * 能否编辑或删除某个账号。组权限不高于自己还不够：同级管理员互相改密、互删等于接管账号，
+     * 所以非超级管理员在后台账号里只能编辑自己，且不能删除自己；普通会员照常管理。
+     * @param array $targetUser 目标用户行（读 uid/gid）
+     * @param bool $isDelete true=删除，false=编辑
+     */
+    public static function canManageTargetUser(int $operatorUid, int $operatorGid, array $targetUser, bool $isDelete = false): bool
+    {
+        $targetGid = intval($targetUser['gid'] ?? 0);
+        if ($operatorGid === 1) return !$isDelete || $targetGid !== 1;
+
+        if (!self::canManageGroup($operatorGid, $targetGid)) return false;
+        $isSelf = intval($targetUser['uid'] ?? 0) === $operatorUid;
+        $groups = $GLOBALS['grouplist'] ?? array();
+        $targetIsAdmin = !empty($groups[$targetGid]['intoadmin']);
+        return $isDelete ? (!$isSelf && !$targetIsAdmin) : ($isSelf || !$targetIsAdmin);
     }
 
     /** 自定义组编号不代表权限高低；只允许管理同等或更少权限的账号。 */

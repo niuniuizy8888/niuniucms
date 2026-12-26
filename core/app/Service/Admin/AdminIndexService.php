@@ -92,7 +92,7 @@ class AdminIndexService
         if (!$familiarSubnet && $acctKey !== ''
             && (!\App\Service\System\ThrottleService::peek('login', login_account_key('admin_', $acctKey), 30, 600)
                 || !\App\Service\System\ThrottleService::peek('login', login_uid_key('admin_', intval($_user['uid'])), 30, 600))) {
-            message(-1, '该账户登录失败次数过多，请稍后再试或使用上次常用网络登录');
+            message(-1, '该账户登录失败次数过多，请稍后再试');
         }
         self::verifyPassword($_user, $password, $acctKey);
 

@@ -764,7 +764,7 @@ function xn_h($text)
  * 外链输出辅助：白名单式校验 + 转义，用在 href/src 这类「URL 直接进属性」的位置。
  * 判定顺序：trim 后为空、scheme 不是 http/https（javascript、data、vbscript、协议相对串等一律拒）、
  * 或串内出现控制字符/引号/反引号/尖括号，三者任一命中都**原样返回 $fallback**（不转义，
- * 所以 $fallback 必须是调用方给的硬编码安全字面量，默认值是「什么都不做」的 javascript 空动作）；
+ * 所以 $fallback 必须是调用方给的硬编码安全字面量，默认值是停在当前页的 #）；
  * 全部通过才返回 htmlspecialchars(ENT_QUOTES, UTF-8) 的结果。
  * 口径来源：「外部资源 URL 必须校验 scheme」红线，与 xn_html_safe() 的 href 协议判定同向。
  * ⚠ 调用面（复核更正）：**后台 PHP 视图里有 4 处真实调用**——
@@ -773,10 +773,11 @@ function xn_h($text)
  *   这类含 PHP 代码的视图**，导致这三个后台页 500；现已恢复，并作为「删除面核验必须覆盖 .html 视图」
  *   的反例记录在案。
  * @param string $url 待输出的 URL（取证：语义要求字符串；传 NULL 在 PHP 8.5 只发弃用通知）
- * @param string $fallback 校验不过时的回退值，默认是空动作的伪协议串
+ * @param string $fallback 校验不过时的回退值，默认 #（不用 javascript: 地址，后台 CSP 会拦）。
+ *                         用在 src 上要传空串：# 会让浏览器把当前页面当图片再请求一次
  * @return string 通过校验 = 转义后的 URL；否则 = $fallback 原文
  */
-function xn_url_h($url, $fallback = 'javascript:void(0);')
+function xn_url_h($url, $fallback = '#')
 {
     $url = trim((string)$url);
     if ($url === '' || !preg_match('#^https?://#i', $url) || preg_match('/[\x00-\x1F\x7F"\'`<>]/', $url)) {

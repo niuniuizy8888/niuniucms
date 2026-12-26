@@ -91,12 +91,21 @@ class CloudOpsService
         return '' === $u ? '' : rtrim($u, '/') . '/';
     }
 
-    /** 当前请求站点 host（安装上报/补登记口径）；沿用安装器白名单规则，避免把脏 Host 带到商店侧。 */
+    /** 当前请求站点 host（安装上报/补登记口径）；遵循 http_host_allowed() 与 site_host 回退，防止 Host 头欺骗登记 */
     private static function reportHost(): string
     {
-        $host = preg_replace('#[^A-Za-z0-9._:\-]#', '', (string)_SERVER('HTTP_HOST'));
-        if ('' === $host) $host = preg_replace('#[^A-Za-z0-9._:\-]#', '', (string)_SERVER('SERVER_NAME'));
-        return (string)$host;
+        $conf = _SERVER('conf');
+        $confArr = is_array($conf) ? $conf : array();
+        $domain = (isset($GLOBALS['domain']) && is_array($GLOBALS['domain'])) ? $GLOBALS['domain'] : array();
+        $rawHost = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', (string)_SERVER('HTTP_HOST'));
+        if ('' !== $rawHost && (!function_exists('http_host_allowed') || http_host_allowed($rawHost, $domain, $confArr))) {
+            return (string)$rawHost;
+        }
+        $fallback = '';
+        if (!empty($confArr['site_host'])) $fallback = (string)$confArr['site_host'];
+        if ('' === $fallback) $fallback = (string)_SERVER('SERVER_NAME');
+        $fallback = preg_replace('#[^A-Za-z0-9._:\[\]-]#', '', $fallback);
+        return (string)$fallback;
     }
 
     /** 当前请求站点 scheme（统一复用可信代理与 force_https 规则）。 */
@@ -309,26 +318,63 @@ class CloudOpsService
         $store = self::storeBase();
         if ('' === $store) return array(array(), '未配置商店地址（config: cloud_api）');
         $rawBody = (string)https_request($store . 'index.php?api=replacements', '', '', 20, 0, 8 * 1048576, 'cloud');
+        return self::parseStoreReplacementsResponse($rawBody);
+    }
+
+    /**
+     * 解析并校验商店替换清单响应：带签名时只返回验签通过的 list_json 解码结果，
+     * 绝不返回未验签的 data.list（防止 signed list_json + tampered list 拼装绕过）。
+     * @return array{0:array,1:string} [行数组, 错误文案]
+     */
+    public static function parseStoreReplacementsResponse(string $rawBody): array
+    {
         $arr = xn_json_decode($rawBody);
-        if (!is_array($arr) || !isset($arr['data']['list']) || !is_array($arr['data']['list'])) {
+        if (!is_array($arr) || !isset($arr['data']) || !is_array($arr['data'])) {
             return array(array(), '商店无响应或返回格式异常');
         }
-        // 前向兼容签名校验：若商店服务端返回了 Ed25519 签名（data.sig / data.exp + data.list_json），强制验签通过才放行
-        if (!empty($arr['data']['sig']) || !empty($arr['sig'])) {
-            $sig = (string)($arr['data']['sig'] ?? ($arr['sig'] ?? ''));
-            $exp = intval($arr['data']['exp'] ?? ($arr['exp'] ?? 0));
-            $signedPayload = isset($arr['data']['list_json']) && is_string($arr['data']['list_json'])
-                ? $arr['data']['list_json']
-                : json_encode($arr['data']['list'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $data = $arr['data'];
+        $rawSig = (array_key_exists('sig', $data) && $data['sig'] !== '' && $data['sig'] !== null)
+            ? $data['sig']
+            : (array_key_exists('sig', $arr) ? $arr['sig'] : '');
+        $hasSig = ($rawSig !== '' && $rawSig !== null);
+        if ($hasSig) {
+            if (!is_string($rawSig)) {
+                return array(array(), '商店替换清单验签失败：签名格式无效');
+            }
+            $sig = trim($rawSig);
+            $exp = intval($data['exp'] ?? ($arr['exp'] ?? 0));
             if ($exp <= time() || $exp > time() + 7 * 86400) {
                 return array(array(), '商店替换清单签名已过期或时间戳无效');
             }
-            $chk = self::verifyStoreSignature('store_push|' . hash('sha256', (string)$signedPayload) . '|' . $exp, $sig);
+            $hasListJson = array_key_exists('list_json', $data);
+            if ($hasListJson) {
+                if (!is_string($data['list_json'])) {
+                    return array(array(), '商店替换清单签名载荷格式无效');
+                }
+                $signedPayload = $data['list_json'];
+            } else {
+                if (!isset($data['list']) || !is_array($data['list']) || !array_is_list($data['list'])) {
+                    return array(array(), '商店无响应或返回格式异常');
+                }
+                $signedPayload = (string)json_encode($data['list'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            }
+            $chk = self::verifyStoreSignature('store_push|' . hash('sha256', $signedPayload) . '|' . $exp, $sig);
             if (!$chk['ok']) {
                 return array(array(), '商店替换清单验签失败：' . (string)($chk['msg'] ?? 'invalid signature'));
             }
+            if ($hasListJson) {
+                $decoded = json_decode($signedPayload, true);
+                if (!is_array($decoded) || !array_is_list($decoded)) {
+                    return array(array(), '商店替换清单签名载荷格式无效');
+                }
+                return array($decoded, '');
+            }
+            return array($data['list'], '');
         }
-        return array($arr['data']['list'], '');
+        if (!isset($data['list']) || !is_array($data['list']) || !array_is_list($data['list'])) {
+            return array(array(), '商店无响应或返回格式异常');
+        }
+        return array($data['list'], '');
     }
 
     /**
@@ -608,6 +654,116 @@ class CloudOpsService
     }
 
     /**
+     * 升级包版本准入校验（防回滚与版本调包）：
+     * - 包内版本号不能为空；
+     * - 传入了预期版本时必须精确一致；
+     * - 不能低于当前站点版本（同版本允许用于修复安装）。
+     */
+    public static function upgradeVersionAllowed(string $pkgVer, string $currentVer, string $expectedVer = ''): bool
+    {
+        $pkgVer = trim($pkgVer);
+        $currentVer = trim($currentVer);
+        $expectedVer = trim($expectedVer);
+        if ('' === $pkgVer) return false;
+        if ('' !== $expectedVer && $pkgVer !== $expectedVer) return false;
+        if ('' !== $currentVer && version_compare($pkgVer, $currentVer, '<')) return false;
+        return true;
+    }
+
+    /**
+     * 纯词法解析「仅返回字符串字面量列表」的 PHP 文件（如 upgrade_deleted.php），全程不 include/不执行任何代码。
+     * 只允许 `<?php return array('a', ...);` 或 `<?php return ['a', ...];`（可含注释与尾逗号）；
+     * 含任何变量、调用、常量、拼接、键映射、双引号插值或尾随语句一律返回 null。
+     */
+    public static function loadLiteralStringListPhp(string $file): ?array
+    {
+        if (!is_file($file)) return null;
+        $code = @file_get_contents($file);
+        if (!is_string($code) || '' === $code) return null;
+        if (str_starts_with($code, "\xEF\xBB\xBF")) {
+            $code = substr($code, 3);
+        }
+        $raw = @token_get_all($code);
+        if (!is_array($raw) || empty($raw)) return null;
+        $tokens = array();
+        foreach ($raw as $t) {
+            if (is_array($t)) {
+                if (in_array($t[0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) continue;
+                $tokens[] = $t;
+            } else {
+                $tokens[] = array(0, $t);
+            }
+        }
+        $n = count($tokens);
+        if ($n < 5 || $tokens[0][0] !== T_OPEN_TAG || $tokens[1][0] !== T_RETURN) return null;
+        $pos = 2;
+        if ($tokens[$pos][0] === T_ARRAY) {
+            $pos++;
+            if ($pos >= $n || $tokens[$pos][1] !== '(') return null;
+            $close = ')';
+            $pos++;
+        } elseif ($tokens[$pos][1] === '[') {
+            $close = ']';
+            $pos++;
+        } else {
+            return null;
+        }
+        $items = array();
+        $expectItem = true;
+        $closed = false;
+        while ($pos < $n) {
+            $tok = $tokens[$pos];
+            if ($tok[0] === 0 && $tok[1] === $close) {
+                $closed = true;
+                $pos++;
+                break;
+            }
+            if (!$expectItem) {
+                if ($tok[0] === 0 && $tok[1] === ',') {
+                    $expectItem = true;
+                    $pos++;
+                    continue;
+                }
+                return null;
+            }
+            if ($tok[0] !== T_CONSTANT_ENCAPSED_STRING) return null;
+            $val = self::decodePhpStringLiteral((string)$tok[1]);
+            if ($val === null) return null;
+            $items[] = $val;
+            $expectItem = false;
+            $pos++;
+        }
+        if (!$closed) return null;
+        if ($pos >= $n || $tokens[$pos][0] !== 0 || $tokens[$pos][1] !== ';') return null;
+        $pos++;
+        if ($pos < $n && $tokens[$pos][0] === T_CLOSE_TAG) {
+            $pos++;
+            if ($pos < $n && $tokens[$pos][0] === T_INLINE_HTML && '' === trim((string)$tokens[$pos][1])) {
+                $pos++;
+            }
+        }
+        if ($pos !== $n) return null;
+        return $items;
+    }
+
+    /** 仅解码无插值的 PHP 字符串字面量（单引号 / 双引号），用于 loadLiteralStringListPhp */
+    private static function decodePhpStringLiteral(string $lit): ?string
+    {
+        $len = strlen($lit);
+        if ($len < 2) return null;
+        $q = $lit[0];
+        if ($lit[$len - 1] !== $q) return null;
+        $inner = substr($lit, 1, -1);
+        if ($q === "'") {
+            return str_replace(array("\\\\", "\\'"), array("\\", "'"), $inner);
+        }
+        if ($q === '"') {
+            return stripcslashes($inner);
+        }
+        return null;
+    }
+
+    /**
      * 下载并应用云端升级包（整站覆盖，高危写路径）。链路与防线：
      * ① $url 非 http(s) 形态先试 core_decrypt 还原（兼容商店旧密文下发），仍不合法拒绝；
      * ② 主机白名单纵深 = 仅 cloud_api 主机及其子域（302 逐跳复查不变）；
@@ -636,12 +792,6 @@ class CloudOpsService
         if (!is_string($url) || $url === '') {
             self::upgradeLogError('update_down error: invalid download url payload');
             return false;
-        }
-        if (!preg_match('#^https?://#i', $url)) {
-            $decoded_url = core_decrypt($url);
-            if (is_string($decoded_url) && preg_match('#^https?://#i', $decoded_url)) {
-                $url = $decoded_url;
-            }
         }
         if (!preg_match('#^https?://#i', $url)) {
             self::upgradeLogError('update_down error: unsupported download url');
@@ -687,6 +837,7 @@ class CloudOpsService
         try {
         $dl = http_download_to_file($url, $save_path, 200 * 1048576, 60, 5, 'PK', 0, 'cloud', $cloudHosts);
         if (!$dl['ok'] || $dl['bytes'] < 4) {
+            if (is_file($save_path)) @unlink($save_path);
             self::upgradeLogError('update_down error: download failed (' . $dl['error'] . ', ' . $dl['bytes'] . 'B)');
             return false;
         }
@@ -721,24 +872,24 @@ class CloudOpsService
             @unlink($save_path);
             return false;
         }
-        // 版本号以包内 `core/config/config.default.php` 自陈 version 为权威源，解压前先对齐签名校验版本。
+        // 版本号以包内 `core/config/config.default.php` 自陈 version 为权威源，严禁缺失、与下发不一致或低于当前版本（防降级重放）。
         $pkgVer = self::packageVersionFromZip($save_path);
-        $sigExp = intval($dl['store_sig_exp'] ?? 0);
-        $primaryVer = '' !== $pkgVer ? $pkgVer : (string)$cloud_version;
-        $sigChk = self::verifyStoreManifest('cms', 'upgrade', $primaryVer, (string)$dl['sha256'], $cmsSig, $sigExp);
-        if (!$sigChk['ok'] && '' !== $pkgVer && $pkgVer !== (string)$cloud_version) {
-            $sigChk = self::verifyStoreManifest('cms', 'upgrade', (string)$cloud_version, (string)$dl['sha256'], $cmsSig, $sigExp);
+        $currentVer = defined('APP_VERSION') ? (string)APP_VERSION : (string)($conf['version'] ?? '');
+        if (!self::upgradeVersionAllowed($pkgVer, $currentVer, (string)$cloud_version)) {
+            $zip->close();
+            @unlink($save_path);
+            self::upgradeLogError('update_down version rejected: pkg=' . $pkgVer . ' expected=' . $cloud_version . ' current=' . $currentVer);
+            return false;
         }
+        $sigExp = intval($dl['store_sig_exp'] ?? 0);
+        $sigChk = self::verifyStoreManifest('cms', 'upgrade', $pkgVer, (string)$dl['sha256'], $cmsSig, $sigExp);
         if (!$sigChk['ok']) {
             $zip->close();
             @unlink($save_path);
             self::upgradeLogError('update_down signature rejected: ' . $sigChk['msg']);
             return false;
         }
-        if ('' !== $pkgVer && $pkgVer !== $cloud_version) {
-            xn_log('升级包版本与商店下发版本不一致：包内 ' . $pkgVer . ' / 传入 ' . $cloud_version . '（按包内为准记录）', 'upgrade_error');
-            $cloud_version = $pkgVer;
-        }
+        $cloud_version = $pkgVer;
         // 解压前逐条目校验：总解压体积上限 1GB + 符号链接条目直接拒绝（审计修复）
         $totalSize = 0;
         for ($i = 0; $i < $zipNumFiles; $i++) {
@@ -769,7 +920,6 @@ class CloudOpsService
             self::upgradeLogError('ZipArchive error: cannot create tmp dir');
             return false;
         }
-        $hasUpgradeSql = (false !== $zip->locateName('runtime/upgrade_sql.php'));
         $extracted = self::extractZipBounded($zip, $tmpdir, 1024 * 1048576);
         $zip->close();
         if (!$extracted) {
@@ -778,6 +928,7 @@ class CloudOpsService
             self::upgradeLogError('ZipArchive error: extractTo failed');
             return false;
         }
+        $hasUpgradeSql = is_file($tmpdir . 'runtime/upgrade_sql.php');
         // 扫描解压产物，删除符号链接（文件与目录）——发布前检查修复（B-6）：
         // glob 不匹配点前缀条目（.x 软链可存活到 copy_recusive 被跟随复制），
         // 改 scandir 栈式遍历（含点条目；is_link 先于 is_dir 判定，不跟链下钻）。
@@ -812,11 +963,23 @@ class CloudOpsService
         if ('' !== $liveAdminEntry && 'admin.php' !== $liveAdminEntry && preg_match('#^[A-Za-z0-9_\-]{1,64}\.php$#', $liveAdminEntry)) {
             $excludeFiles[] = $liveAdminEntry;
         }
-        $retiredListFile = is_file($tmpdir . 'core/config/upgrade_deleted.php')
-            ? ($tmpdir . 'core/config/upgrade_deleted.php')
-            : (APP_PATH . 'core/config/upgrade_deleted.php');
-        $retiredFiles = is_file($retiredListFile) ? (include $retiredListFile) : array();
-        $retiredFiles = self::retiredFilesToDelete(is_array($retiredFiles) ? $retiredFiles : array(), $pluginState);
+        $pkgRetiredFile = $tmpdir . 'core/config/upgrade_deleted.php';
+        $liveRetiredFile = APP_PATH . 'core/config/upgrade_deleted.php';
+        if (is_file($pkgRetiredFile)) {
+            $retiredRaw = self::loadLiteralStringListPhp($pkgRetiredFile);
+            if ($retiredRaw === null) {
+                @unlink($save_path);
+                rmdir_recusive($tmpdir, 0);
+                self::upgradeLogError('update_down rejected: invalid or non-literal upgrade_deleted.php in package');
+                return false;
+            }
+            $retiredFiles = $retiredRaw;
+        } elseif (is_file($liveRetiredFile)) {
+            $retiredFiles = self::loadLiteralStringListPhp($liveRetiredFile) ?? array();
+        } else {
+            $retiredFiles = array();
+        }
+        $retiredFiles = self::retiredFilesToDelete($retiredFiles, $pluginState);
         // 预清理磁盘上可能残留的历史 runtime/upgrade_sql.php，仅在本次验签升级包确实携带该迁移脚本时才执行
         $upgradefile = APP_PATH . 'runtime/upgrade_sql.php';
         if (is_file($upgradefile)) {
@@ -874,6 +1037,7 @@ class CloudOpsService
      */
     public static function validateUpgradeZip(\ZipArchive $zip)
     {
+        $seen = array();
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $entry = (string)$zip->getNameIndex($i);
             if ($entry === '' || str_contains($entry, "\0")) {
@@ -881,24 +1045,42 @@ class CloudOpsService
                 return false;
             }
             $norm = str_replace('\\', '/', $entry);
-            // 拒绝绝对路径（前导 / 或 Windows 盘符）与空名——Zip 条目必须为相对路径
-            if ($norm === '' || $norm[0] === '/' || str_contains($norm, ':')) {
+            while (str_starts_with($norm, './')) {
+                $norm = substr($norm, 2);
+            }
+            // 拒绝绝对路径（前导 / 或 Windows 盘符）、空名及含空段 `//` 的路径
+            if ($norm === '' || $norm[0] === '/' || str_contains($norm, ':') || str_contains(rtrim($norm, '/'), '//')) {
                 self::upgradeLogError('ZipArchive error: illegal path in entry ' . $entry);
                 return false;
             }
-            // 禁止升级包覆盖运行时配置数据目录 data/、遗留 core/config/ 及安装锁文件
-            $lowerNorm = strtolower($norm);
-            if (preg_match('#^(?:data|core/config)/(?:config|database|domain|throttle)\.php$#', $lowerNorm)
-                || preg_match('#^(?:data/|core/)?install\.lock$#', $lowerNorm)) {
-                self::upgradeLogError('ZipArchive error: runtime config overwrite blocked: ' . $entry);
+            // 拒绝符号链接条目（Unix S_IFLNK）
+            $opsys = 0;
+            $attr = 0;
+            if ($zip->getExternalAttributesIndex($i, $opsys, $attr)
+                && (($opsys & 0xFF) === \ZipArchive::OPSYS_UNIX)
+                && ((($attr >> 16) & 0170000) === 0120000)) {
+                self::upgradeLogError('ZipArchive error: symlink entry rejected: ' . $entry);
                 return false;
             }
-            foreach (explode('/', $norm) as $seg) {
-                if ($seg === '..' || $seg === '.') {
+            foreach (explode('/', rtrim($norm, '/')) as $seg) {
+                if ($seg === '' || $seg === '..' || $seg === '.' || rtrim($seg, '. ') !== $seg) {
                     self::upgradeLogError('ZipArchive error: illegal path in entry ' . $entry);
                     return false;
                 }
             }
+            // 禁止升级包覆盖运行时配置数据目录 data/、遗留 core/config/ 及安装锁文件
+            $lowerNorm = strtolower($norm);
+            if (preg_match('#^(?:data|core/config)/(?:config|database|domain|throttle|site)\.php$#', $lowerNorm)
+                || preg_match('#^(?:data/|core/)?install\.lock$#', $lowerNorm)) {
+                self::upgradeLogError('ZipArchive error: runtime config overwrite blocked: ' . $entry);
+                return false;
+            }
+            $dedupKey = rtrim($lowerNorm, '/');
+            if ($dedupKey === '' || isset($seen[$dedupKey])) {
+                self::upgradeLogError('ZipArchive error: duplicate entry rejected: ' . $entry);
+                return false;
+            }
+            $seen[$dedupKey] = true;
         }
         return true;
     }
@@ -1010,7 +1192,12 @@ class CloudOpsService
         if (!class_exists('ZipArchive')) return '';
         $zip = new \ZipArchive();
         if ($zip->open($zipPath) !== TRUE) return '';
-        $def = $zip->getFromName('core/config/config.default.php');
+        $st = $zip->statName('core/config/config.default.php');
+        if (!is_array($st) || intval($st['size'] ?? -1) < 0 || intval($st['size'] ?? 0) > 65536) {
+            $zip->close();
+            return '';
+        }
+        $def = $zip->getFromName('core/config/config.default.php', 65536);
         $zip->close();
         if (!is_string($def) || '' === $def) return '';
         return preg_match("#^[ \t]*'version'[ \t]*=>[ \t]*'([0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?)'#m", $def, $m) ? $m[1] : '';
@@ -1092,19 +1279,44 @@ class CloudOpsService
     }
 
     /**
-     * 按真实落盘字节限流流式解压 ZipArchive（防中央目录伪造 size=0 的压缩炸弹绕过 statIndex 预检）。
+     * 按真实落盘字节限流流式解压 ZipArchive（防中央目录伪造 size=0 的压缩炸弹绕过 statIndex 预检、
+     * 限制最大条目数并逐级校验祖先软链不得逃出目标根目录）。
      */
-    public static function extractZipBounded(\ZipArchive $zip, string $destDir, int $maxBytes): bool
+    public static function extractZipBounded(\ZipArchive $zip, string $destDir, int $maxBytes, int $maxEntries = 5000): bool
     {
-        if ($maxBytes <= 0 || !self::validateUpgradeZip($zip)) {
+        $numFiles = (int)$zip->numFiles;
+        if ($maxBytes <= 0 || $maxEntries <= 0 || $numFiles > $maxEntries || !self::validateUpgradeZip($zip)) {
             return false;
         }
         $destRoot = rtrim($destDir, '/\\') . DIRECTORY_SEPARATOR;
         if (!is_dir($destRoot) && !@mkdir($destRoot, 0755, true)) {
             return false;
         }
+        $realRoot = realpath($destRoot);
+        if ($realRoot === false) {
+            return false;
+        }
+        $realRoot = rtrim($realRoot, '/\\');
+        $realRootPrefix = $realRoot . DIRECTORY_SEPARATOR;
+        $ensureSafeDir = static function (string $relDir) use ($destRoot, $realRoot, $realRootPrefix): bool {
+            if ($relDir === '' || $relDir === '.') return true;
+            $cur = rtrim($destRoot, '/\\');
+            foreach (explode('/', trim($relDir, '/')) as $part) {
+                if ($part === '' || $part === '.' || $part === '..' || rtrim($part, '. ') !== $part) return false;
+                $cur .= DIRECTORY_SEPARATOR . $part;
+                if (is_link($cur)) return false;
+                if (!is_dir($cur)) {
+                    if (file_exists($cur) || !@mkdir($cur, 0755)) return false;
+                }
+                $rp = realpath($cur);
+                if ($rp === false) return false;
+                $rp = rtrim($rp, '/\\');
+                if ($rp !== $realRoot && !str_starts_with($rp, $realRootPrefix)) return false;
+            }
+            return true;
+        };
         $written = 0;
-        $numFiles = (int)$zip->numFiles;
+        $seen = array();
         for ($i = 0; $i < $numFiles; $i++) {
             $name = (string)$zip->getNameIndex($i);
             $st = $zip->statIndex($i);
@@ -1119,21 +1331,30 @@ class CloudOpsService
             while (str_starts_with($rel, './')) {
                 $rel = substr($rel, 2);
             }
-            if ($rel === '' || str_starts_with($rel, '/') || str_contains($rel, '..')) {
+            if ($rel === '' || str_starts_with($rel, '/') || str_contains($rel, '..') || str_contains(rtrim($rel, '/'), '//')) {
+                return false;
+            }
+            $dedupKey = rtrim(strtolower($rel), '/');
+            if ($dedupKey === '' || isset($seen[$dedupKey])) {
+                return false;
+            }
+            $seen[$dedupKey] = true;
+            if (str_ends_with($rel, '/')) {
+                if (!$ensureSafeDir($rel)) return false;
+                continue;
+            }
+            $parentRel = dirname($rel);
+            if ($parentRel !== '.' && $parentRel !== '' && !$ensureSafeDir($parentRel)) {
                 return false;
             }
             $targetPath = $destRoot . str_replace('/', DIRECTORY_SEPARATOR, $rel);
-            if (str_ends_with($rel, '/')) {
-                if (!is_dir($targetPath) && !@mkdir($targetPath, 0755, true)) {
-                    return false;
-                }
-                continue;
-            }
-            $parentDir = dirname($targetPath);
-            if (!is_dir($parentDir) && !@mkdir($parentDir, 0755, true)) {
+            $parentReal = realpath(dirname($targetPath));
+            if ($parentReal === false) return false;
+            $parentReal = rtrim($parentReal, '/\\');
+            if ($parentReal !== $realRoot && !str_starts_with($parentReal, $realRootPrefix)) {
                 return false;
             }
-            if (is_link($parentDir) || is_link($targetPath)) {
+            if (is_link($targetPath)) {
                 return false;
             }
             $in = method_exists($zip, 'getStreamIndex') ? @$zip->getStreamIndex($i) : @$zip->getStream($name);

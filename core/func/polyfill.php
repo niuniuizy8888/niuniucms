@@ -38,3 +38,16 @@ if (!function_exists('str_ends_with')) {
         return substr($haystack, -$len) === $needle;
     }
 }
+
+if (!function_exists('array_is_list')) {
+    function array_is_list(array $array): bool
+    {
+        if ($array === array()) return true;
+        $expectedKey = 0;
+        foreach ($array as $k => $_) {
+            if ($k !== $expectedKey) return false;
+            $expectedKey++;
+        }
+        return true;
+    }
+}

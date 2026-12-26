@@ -32,67 +32,9 @@ include _include(ADMIN_PATH.'html/head.html'); ?>
 <div class="modal fade" id="asyncModal" tabindex="-1" aria-labelledby="asyncTitle"><div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h5 class="modal-title" id="asyncTitle">云端异步采集</h5><button type="button" class="cw-close" data-bs-dismiss="modal" aria-label="关闭云端采集" title="关闭"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div><div class="modal-body"><div class="cw-notice warn mb-3"><strong>站点需支持海外访问</strong><div>云端需要访问本站并回调入库，本机地址无法使用。请先确认已完成云端登记。</div></div><p class="text-muted">按已保存的分类绑定采集全部内容，未选中的分类不会入库。启动后无需一直打开页面。</p><div id="asyncActions" class="d-flex flex-wrap gap-2"></div><p class="small text-muted mt-3">暂停和停止均保留云端断点，点击启动可继续采集。</p><div id="asyncResult" class="cw-notice mt-3" role="status" hidden></div><div id="asyncProgress" class="cw-notice mt-3" hidden></div></div><div class="modal-footer"><button class="btn btn-outline-secondary" data-bs-dismiss="modal">关闭</button></div></div></div></div>
 <?php include _include(ADMIN_PATH.'html/foot.html'); ?>
 <?php include _include(ADMIN_PATH.'html/collection_setup.html'); ?>
-<script>
-(function(){
-var asyncUrl=<?php echo json_encode(url('api-async_action',[],true), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE); ?>;
-var asyncToken=<?php echo json_encode(bull_token_get($uid,'admin_api_rsync'), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE); ?>;
-var asyncSource='',asyncBusy=false;
-document.getElementById('asyncModal').addEventListener('show.bs.modal',function(e){asyncSource=e.relatedTarget.dataset.source;document.getElementById('asyncTitle').textContent=e.relatedTarget.dataset.name+' · 云端异步采集';document.getElementById('asyncResult').hidden=true;document.getElementById('asyncProgress').hidden=true;var box=document.getElementById('asyncActions');box.textContent='';[['register','注册'],['start','启动'],['pause','暂停'],['stop','停止'],['status','查看进度']].forEach(function(x){var b=document.createElement('button');b.type='button';b.className='btn '+(x[0]==='start'?'btn-primary':'btn-outline-secondary');b.textContent=x[1];b.dataset.cloudAction=x[0];box.appendChild(b);});});
-function requestCloudAction(action) {
-    return fetch(asyncUrl, {
-        method:'POST',
-        headers:{'Content-Type':'application/x-www-form-urlencoded','X-Requested-With':'XMLHttpRequest'},
-        body:new URLSearchParams({operation:action,code:asyncSource,safe_token:asyncToken})
-    }).then(function(response) {
-        var nextToken=response.headers.get('X-NNCMS-CSRF-Token');
-        if (nextToken) asyncToken=nextToken;
-        if (!response.ok) throw Error('请求失败（'+response.status+'）');
-        return response.json();
-    });
-}
-var cloudStatuses={pending:'等待执行',running:'采集中',done:'已完成',stopped:'已停止（断点保留）',error:'采集异常',timeout:'超时'};
-function showCloudProgress(result) {
-    var progress=document.getElementById('asyncProgress');
-    var task=result.task;
-    progress.hidden=false;
-    progress.classList.toggle('warn',!task);
-    if (!task) {
-        progress.textContent='暂未取得任务进度。'+(result.message||'请稍后点击查看进度。');
-        return;
-    }
-    progress.textContent='状态：'+(cloudStatuses[task.status]||task.status)+' · 已完成 '+task.progress+' / '+task.count+' 页 · 失败 '+task.fail+' 页'+(task.last_error?' · '+task.last_error:'');
-}
-document.getElementById('asyncActions').addEventListener('click',async function(event) {
-    var button=event.target.closest('[data-cloud-action]');
-    if (!button||asyncBusy) return;
-    var action=button.dataset.cloudAction;
-    var resultBox=document.getElementById('asyncResult');
-    var buttons=document.querySelectorAll('#asyncActions button');
-    asyncBusy=true;
-    buttons.forEach(function(item){item.disabled=true;});
-    resultBox.hidden=false;
-    resultBox.classList.remove('warn');
-    resultBox.textContent='正在'+button.textContent+'…';
-    document.getElementById('asyncProgress').hidden=true;
-    try {
-        var result=await requestCloudAction(action);
-        resultBox.textContent=result.message||'操作完成';
-        resultBox.classList.toggle('warn',result.code!==0);
-        if (result.task) showCloudProgress(result);
-        if (action==='start'&&result.code===0) {
-            try { showCloudProgress(await requestCloudAction('status')); }
-            catch (error) { showCloudProgress({message:error.message}); }
-        }
-    } catch (error) {
-        resultBox.textContent=error.message;
-        resultBox.classList.add('warn');
-    } finally {
-        asyncBusy=false;
-        buttons.forEach(function(item){item.disabled=false;});
-    }
-});
-document.getElementById('asyncModal').addEventListener('hide.bs.modal',function(e){if(asyncBusy)e.preventDefault();});
-var startup=new URL(location.href),startSource=<?php echo json_encode($cloud_start,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT); ?>;if(startup.searchParams.has('cloud_start')){startup.searchParams.delete('cloud_start');history.replaceState(null,'',startup);}if(startSource){var trigger=Array.from(document.querySelectorAll('[data-bs-target="#asyncModal"]')).find(function(b){return b.dataset.source===startSource;});if(trigger){bootstrap.Modal.getOrCreateInstance(document.getElementById('asyncModal')).show(trigger);document.querySelector('#asyncActions [data-cloud-action="start"]').click();}}
-document.getElementById('sourceSearch').addEventListener('input',function(e){document.querySelectorAll('[data-source-name]').forEach(function(r){r.hidden=!r.dataset.sourceName.toLowerCase().includes(e.target.value.toLowerCase());});});
-})();
-</script>
+<script id="nnPageBoot" type="application/json"><?php echo json_encode([
+    'async_url' => url('api-async_action', [], true),
+    'async_token' => bull_token_get($uid, 'admin_api_rsync'),
+    'cloud_start' => $cloud_start,
+], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/collection-list.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/collection-list.js');?>"></script>

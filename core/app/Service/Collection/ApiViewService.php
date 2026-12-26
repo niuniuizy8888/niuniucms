@@ -125,7 +125,7 @@ class ApiViewService
      * @return array preview/prepare 返回可直接 extract 的模板变量；
      *               import 返回 array('error','msg','done','view')，view 为模板变量
      */
-    public static function fastDbStage($stage, $code, $update_scope = 'all', $uid = 0, $limit = 5000, $update_mode = 'skip', $page = 1, $batch_id = 0, bool $canCreateCategories = false)
+    public static function fastDbStage($stage, $code, $update_scope = 'all', $uid = 0, $limit = 5000, $update_mode = 'skip', $page = 1, $batch_id = 0, bool $canCreateCategories = false, ?bool $canManageSet = null)
     {
         $post_params = array(
             'safe_token' => bull_token_set($uid, 'admin_api_fastdb'),
@@ -150,7 +150,7 @@ class ApiViewService
             );
         }
         if ('prepare' === $stage) {
-            $prepareData = \App\Service\Collection\ApiImportService::prepare($code, $limit, $update_mode, $update_scope, intval($uid), $canCreateCategories);
+            $prepareData = \App\Service\Collection\ApiImportService::prepare($code, $limit, $update_mode, $update_scope, intval($uid), $canCreateCategories, $canManageSet);
             $post_params['batch_id'] = $prepareData['batch_id'];
             $batch_link = url('api-batch', array('batch_id' => $prepareData['batch_id']), TRUE);
             return array(

@@ -96,7 +96,8 @@ class HotManageService
     {
         $db = self::db();
         if ($keyword !== '') {
-            $kwEscaped = like_escape($keyword);
+            // search_hot.keyword 入库时已由 SearchService::resolveKeyword 单次转义，此处按同一口径转义后再做 LIKE 转义
+            $kwEscaped = like_escape(htmlspecialchars($keyword, ENT_QUOTES, 'UTF-8'));
             $kwLike = '%' . $kwEscaped . '%';
             $stmtCount = $db->prepare_execute(
                 'SELECT COUNT(*) AS n FROM `' . self::tableName() . '` WHERE `keyword` LIKE ?',

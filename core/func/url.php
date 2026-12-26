@@ -159,7 +159,9 @@ function http_host_match($host = null, $domain = null, $conf = null): string
  * 判断当前请求是否为 HTTPS：
  * - $honorForceHttps=true（URL/重定向生成侧）认 conf['force_https']；Cookie Secure 位传 false 仅认真实传输层，防纯 HTTP 误开 force_https 锁死后台；
  * - 认 SERVER_PORT=443、HTTPS!=off/0；
- * - 当直连 REMOTE_ADDR 为本机回环（127.0.0.1/::1，常见本机 Nginx/Caddy 反代）或开启 cdn_on 且命中 cdn_trusted_ips 时，采信 X-Forwarded-Proto。
+ * - 直连方是 Cloudflare 边缘 IP 时，采信 X-Forwarded-Proto 与 CF-Visitor；
+ * - 开启 cdn_on 后，本机回环反代与命中 cdn_trusted_ips 的代理也采信。没开时不信回环：反代没清掉客户端自带的同名头时，
+ *   任何人都能把请求伪装成 HTTPS。由本机 Nginx/Caddy 终结 TLS 的站点需要开 cdn_on（只开 force_https 时 Cookie 不带 Secure）。
  *
  * @param array|null $conf 站点配置；NULL 时取 _SERVER('conf') / $GLOBALS['conf']
  * @param bool $honorForceHttps 是否把 conf['force_https'] 视为 HTTPS
@@ -184,16 +186,20 @@ function http_is_https($conf = null, bool $honorForceHttps = true): bool
         return true;
     }
     $remote = trim((string)_SERVER('REMOTE_ADDR'));
-    $trustedProxy = ($remote === '127.0.0.1' || $remote === '::1');
+    $cdnOn = !empty($conf['cdn_on']);
+    $hasExplicitTrusted = !empty($conf['cdn_trusted_ips']);
+    $trustedProxy = $cdnOn && !$hasExplicitTrusted && ($remote === '127.0.0.1' || $remote === '::1');
     $autoCf = !array_key_exists('cdn_auto_cloudflare', $conf) || !empty($conf['cdn_auto_cloudflare']);
-    $isCloudflare = $autoCf && function_exists('request_from_verified_cloudflare') && request_from_verified_cloudflare($remote);
+    // request_from_verified_cloudflare 遇到回环会去看 X-Real-IP / X-Forwarded-For，没开 cdn_on 时这些头同样可伪造，所以只认直连的边缘 IP
+    $isCloudflare = $autoCf && function_exists('ip_is_cloudflare_edge')
+        && ($cdnOn ? request_from_verified_cloudflare($remote) : ip_is_cloudflare_edge($remote));
     if (!$trustedProxy && $isCloudflare) {
         $trustedProxy = true;
     }
-    if (!$trustedProxy && !empty($conf['cdn_on'])) {
+    if (!$trustedProxy && $cdnOn) {
         if (function_exists('cdn_trusted_proxy_rules') && function_exists('ip_in_cidr_list')) {
             $trustedProxy = ($remote !== '' && ip_in_cidr_list($remote, cdn_trusted_proxy_rules($conf)));
-        } elseif (!empty($conf['cdn_trusted_ips'])) {
+        } elseif ($hasExplicitTrusted) {
             $raw = $conf['cdn_trusted_ips'];
             $trusted = array_filter(array_map('trim', is_array($raw) ? $raw : explode(',', (string)$raw)));
             $trustedProxy = ($remote !== '' && in_array($remote, $trusted, TRUE));
@@ -209,8 +215,8 @@ function http_is_https($conf = null, bool $honorForceHttps = true): bool
         if ('https' === $proto) {
             return true;
         }
-        // 仅真实 Cloudflare 回源或显式启用 CDN 时才采信 CF-Visitor，防本机反代透传伪造头
-        if ($isCloudflare || !empty($conf['cdn_on'])) {
+        // 仅当未显式收到上游 X-Forwarded-Proto（如反代明确传 http）且来自 Cloudflare 或开启 CDN 时才回落 CF-Visitor
+        if ('' === $proto && ($isCloudflare || $cdnOn)) {
             $cfVisitor = (string)_SERVER('HTTP_CF_VISITOR');
             if ($cfVisitor !== '' && preg_match('/"scheme"\s*:\s*"https"/i', $cfVisitor)) {
                 return true;
@@ -432,6 +438,8 @@ function xn_request_merge(array ...$sources): array
  * operate/attach/read/category/list/my/forum/thread 白名单内，或 $url_access 显式为 3 时，
  * 一律改写成 `/后台入口文件?参数`——入口名取 conf['admin_entry']（安装时可随机改名，缺省 admin.php），
  * 且带前导 `/` 走绝对路径（这两点都是历史 404 修复，别改回相对或硬编码）。
+ * 只有后台页面（IN_ADMIN）和有 intoadmin 权限的用户能拿到这种链接；其他人得到的是同一路由的普通前台地址，
+ * 因为主题模板可以直接调用本函数，而改名后的入口不能让访客看到。
  *
  * ⚠ 返回值不做转义：结果直接进模板 {$var}（裸 echo）。参数段应来自受控来源；
  * 含用户可控内容时由调用方按上下文自行 xn_h() / htmlspecialchars()。
@@ -471,7 +479,8 @@ function url($url, $extra = array(), $url_access = NULL)
     // 此前硬编码 index.php 导致改名后后台导航/表单全部落到前台入口（上线前审计修复）
     // 修复：补前导 / 改为绝对路径，避免从 /<入口改名后的文件名>/index/xxx 页面渲染时
     // 被浏览器解析为相对路径 /<入口改名后的文件名>/index/<入口改名后的文件名>?... 而导致表单/API 全部 404
-    if ((TRUE === $url_access && !in_array($arr[0], $filter, TRUE)) || 3 === $url_access) {
+    $wantAdmin = (TRUE === $url_access && !in_array($arr[0], $filter, TRUE)) || 3 === $url_access;
+    if ($wantAdmin && ((defined('IN_ADMIN') && IN_ADMIN) || (function_exists('group_access') && group_access(intval($GLOBALS['gid'] ?? 0), 'intoadmin')))) {
         $adminBase = !empty($conf['admin_entry']) ? $conf['admin_entry'] : 'admin.php';
         $r = '/' . $adminBase . '?' . http_build_query($arr);
     }
@@ -562,18 +571,40 @@ function player_parse_kind($url)
     }
     $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
     // 审计修复（XSS-02）：remote 前缀会原样拼进 <iframe src="{$player}">，
-    // 仅校验 scheme 会放行 http://x/"><script>…（属性闭合注入）。补字符闸。
-    if (('http' === $scheme || 'https' === $scheme) && !preg_match('#[\s<>"\'`\\\\\x00-\x1F\x7F]#', $url)) {
+    // 仅校验 scheme 会放行 http:path 或 http://x/"><script>…（属性闭合注入）。补完整 authority 与字符闸。
+    if (('http' === $scheme || 'https' === $scheme)
+        && preg_match('~^https?://[^/?#\s]+~i', $url)
+        && !preg_match('#[\s<>"\'`\\\\\x00-\x1F\x7F]#', $url)) {
         return 'remote';
     }
     return 'bad';
+}
+
+/**
+ * 把地址还原成浏览器最终看到的样子，供 `//`、反斜杠、协议判断使用：数字实体（可省略分号）与命名实体最多解三轮，
+ * 再去掉浏览器解析地址时会忽略的空白和控制符。解码规则与 xn_url_scheme_ok() 相同，两处要一起改。
+ * 返回值只用来判断，不要拿去入库或输出。
+ */
+function xn_url_probe(string $url): string
+{
+    for ($i = 0; $i < 3; $i++) {
+        // 只还原 ASCII 码位；按单字节还原汉字实体会凭空造出反斜杠
+        $next = preg_replace_callback('/&#(?:x0*([0-9a-f]{1,6})|0*([0-9]{1,7}));?/i', static function (array $m): string {
+            $cp = $m[1] !== '' ? hexdec($m[1]) : intval($m[2]);
+            return $cp <= 127 ? chr($cp) : $m[0];
+        }, $url);
+        $next = html_entity_decode((string)$next, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        if ($next === $url) break;
+        $url = $next;
+    }
+    return (string)preg_replace('/[\x00-\x20\x7F]/', '', $url);
 }
 
 // 播放器解析地址里的占位符展开：{vid}/{sid}/{nid} 取本站整数，{url} 取播放直链。
 // 没有任何占位符时保持老契约「前缀 + 播放直链」直接拼接（第三方解析站走这条，语义不变）。
 function player_parse_build($parse, $vid, $sid, $nid, $play_url)
 {
-    $parse = (string) $parse;
+    $parse = trim((string) $parse);
     $isSameOrigin = ('' !== $parse && '/' === $parse[0] && 0 !== strpos($parse, '//'));
     $r = str_replace(
         array('{vid}', '{sid}', '{nid}'),
@@ -585,7 +616,8 @@ function player_parse_build($parse, $vid, $sid, $nid, $play_url)
     } else {
         $r = $r . $play_url;
     }
-    if ($isSameOrigin && preg_match('#^[/\\\\]{2}#', $r)) {
+    // 站内播放页拼上播放直链后不能变成外站地址；直链里的 &#47; 之类会在 iframe 属性里被浏览器还原
+    if ($isSameOrigin && preg_match('#^(?:[/\\\\]{2}|[a-z][a-z0-9+.\-]*:)|\\\\#i', xn_url_probe($r))) {
         return '';
     }
     return $r;

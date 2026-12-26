@@ -170,7 +170,10 @@ class RedisDriver implements CacheInterface
     }
 
     /**
-     * 清空本前缀下全部键：SCAN（count=100）+ DEL 游标遍历，不用 KEYS/FLUSHDB。
+     * 清空本前缀下全部缓存键：SCAN（count=100）+ DEL 游标遍历，不用 KEYS/FLUSHDB。
+     * 前缀按字面匹配：其中的 glob 元字符先转义，取回的键再逐个核对，多站共用一个库时不会删到别站的缓存和会话。
+     * 会话键（前缀 + sess_，见 SessionService::redisKeyPrefix()）不是缓存，保留：显式配置 db 时
+     * 会话与缓存同库，清缓存不能把访客会话一起清掉。
      * @return bool 前缀为空时拒绝执行（防误清整库）并写 cache_error 日志返回 false；连接不可用 false；扫描完成返回 true
      */
     public function clear(): bool
@@ -185,8 +188,15 @@ class RedisDriver implements CacheInterface
             }
             // 使用 SCAN+DEL 仅清除本前缀的 key（无 SCAN_RETRY 时 [] 也是有效中间结果）
             $it = null;
-            $match = $this->prefix . '*';
+            $prefix = $this->prefix;
+            $match = addcslashes($prefix, '*?[\\') . '*';
+            $sessionPrefix = $prefix . 'sess_';
             while (($keys = $redis->scan($it, $match, 100)) !== false) {
+                // 过滤会留下不连续的下标，重排成从 0 开始的列表再交给 del()
+                $keys = array_values(array_filter($keys, static function ($key) use ($prefix, $sessionPrefix) {
+                    $k = (string)$key;
+                    return strpos($k, $prefix) === 0 && strpos($k, $sessionPrefix) !== 0;
+                }));
                 if (!empty($keys)) {
                     $redis->del($keys);
                 }

@@ -40,19 +40,4 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var jform = $('#form');
-jform.on('submit', function() {
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    var postdata = jform.serialize();
-    $.xpost(jform.attr('action'), postdata, function(code, message) {
-        jsubmit.button('reset');
-        if(code == 0) { $.alert(message); }
-        else { $.alert(message || '保存失败'); }
-    });
-    return false;
-});
-</script>
+<script src="/static/js/admin/set-route.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/set-route.js');?>"></script>

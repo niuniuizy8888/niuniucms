@@ -8,7 +8,7 @@ namespace App\Service\Admin;
  * - items() 构建结构化菜单（含 active/visible 解析），经 App::fire('admin.menu.items', $items)
  *   暴露给插件/代码追加与修改（0 监听 = 与原硬编码模板逐字节一致）；
  * - render() 机械拼接为与原模板逐字节等价的 HTML（改动拼接规则时必须保持这一等价性，
- *   否则后台菜单会出现样式/结构回归）。
+ *   否则后台菜单会出现样式/结构回归）。唯一差异：折叠项的 href 是 #（点击由 app.js 拦下），不用 javascript: 地址。
  *
  * 监听器约定（信任边界 = 受信代码，与 AddonService 编译钩子一致）：
  *   App::listen('admin.menu.items', function (array $items) {
@@ -68,7 +68,7 @@ class AdminMenuService
             'blank' => true,
             'comment' => '<!-- 视频管理 -->',
             'li_class' => 'slide ' . ($route == 'vod' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'vod' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('vod') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'vod' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('vod') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>',
             'label' => lang('vod'),
             'angle' => true,
@@ -85,7 +85,7 @@ class AdminMenuService
             'blank' => true,
             'comment' => '<!-- 文章管理 -->',
             'li_class' => 'slide ' . ($route == 'art' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'art' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('art') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'art' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('art') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>',
             'label' => lang('art'),
             'angle' => true,
@@ -109,7 +109,7 @@ class AdminMenuService
             'blank' => true,
             'comment' => '<!-- 采集管理 -->',
             'li_class' => 'slide ' . ($route == 'api' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'api' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('api') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'api' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('api') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>',
             'label' => lang('api'),
             'angle' => true,
@@ -132,7 +132,7 @@ class AdminMenuService
         $items[] = array(
             'comment' => '<!-- 用户管理 -->',
             'li_class' => 'slide ' . ($route == 'user' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'user' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('user') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'user' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('user') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
             'label' => lang('user'),
             'angle' => true,
@@ -178,7 +178,7 @@ class AdminMenuService
             'blank' => true,
             'comment' => '<!-- 模板管理 -->',
             'li_class' => 'slide ' . ($route == 'tmpl' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'tmpl' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('tmpl') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'tmpl' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('tmpl') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
             'label' => lang('tmpl'),
             'angle' => true,
@@ -195,7 +195,7 @@ class AdminMenuService
         $items[] = array(
             'comment' => '<!-- 系统设置 -->',
             'li_class' => 'slide ' . ($route == 'set' ? 'is-expanded' : ''),
-            'anchor_open' => '<a class="side-menu__item ' . ($route == 'set' ? 'active' : '') . '" data-bs-toggle="slide" href="javascript:void(0)" data-label="' . lang('setting') . '">',
+            'anchor_open' => '<a class="side-menu__item ' . ($route == 'set' ? 'active' : '') . '" data-bs-toggle="slide" href="#" data-label="' . lang('setting') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
             'label' => lang('setting'),
             'angle' => true,
@@ -249,7 +249,6 @@ class AdminMenuService
         $items[] = array(
             'blank' => true,
             'comment' => '<!-- 快速采集（条件显示）-->',
-            'blank' => true,
             'li_class' => 'slide',
             'anchor_open' => '<a class="side-menu__item has-link" href="' . url('api-fastapi', '', TRUE) . '" data-label="快速采集">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
@@ -263,7 +262,6 @@ class AdminMenuService
         $items[] = array(
             'blank' => true,
             'comment' => '<!-- 在线升级（条件显示）-->',
-            'blank' => true,
             'li_class' => 'slide',
             'anchor_open' => '<a class="side-menu__item has-link" href="' . url('set-upgrade', '', TRUE) . '" data-label="' . lang('online_upgrade') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
@@ -278,7 +276,6 @@ class AdminMenuService
         $items[] = array(
             'blank' => true,
             'comment' => '<!-- 替换信息（条件显示）-->',
-            'blank' => true,
             'li_class' => 'slide',
             'anchor_open' => '<a class="side-menu__item has-link" href="' . url('set-rep', '', TRUE) . '" data-label="' . lang('rep') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>',

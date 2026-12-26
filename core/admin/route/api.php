@@ -5,6 +5,8 @@
 FALSE === group_access($gid, 'manageapi') and message(1, lang('user_group_insufficient_privilege'));
 $action = param(1, 'list');
 $canManageCategories = (bool)group_access($gid, 'managecate');
+// 采集权限不等于播放器权限：已有播放器与全站默认播放器仍归「设置」权限管
+$canManageSet = FALSE !== group_access($gid, 'manageset');
 if (!$canManageCategories && in_array($action, array('newcreate', 'create', 'art_create', 'intov', 'intox', 'into_av', 'into_art', 'del'), TRUE)) {
     message(1, lang('user_group_insufficient_privilege'));
 }
@@ -13,6 +15,8 @@ switch ($action) {
     case 'async_action':
         if ('POST' !== $method) message(1, lang('method_error'));
         $operation = (string)param('operation');
+        // 注册会把本站地址和令牌登记到云端，只给超级管理员；放在令牌校验前，拒绝时不消耗页面令牌
+        if ('register' === $operation && 1 !== intval($gid)) message(1, '仅超级管理员可执行云端站点注册');
         $next_token = admin_bull_token_guard($uid, 'admin_api_rsync', param('safe_token'), $operation === 'status');
         header('X-NNCMS-CSRF-Token: ' . $next_token);
         header('Cache-Control: no-store');
@@ -33,7 +37,7 @@ switch ($action) {
                 if (!is_array($choices)) throw new \RuntimeException('请选择分类');
                 $playerName = _POST('player_name', null);
                 if ($playerName !== null && !is_string($playerName)) throw new \RuntimeException('播放器名称格式无效');
-                $data = \App\Service\Collection\CollectionSetupService::apply((string)param('plan'), $choices, (string)param('player','keep'), (string)param('run','save'), (bool)group_access($gid,'managecate'), 'source', $playerName);
+                $data = \App\Service\Collection\CollectionSetupService::apply((string)param('plan'), $choices, (string)param('player','keep'), (string)param('run','save'), (bool)group_access($gid,'managecate'), 'source', $playerName, $canManageSet);
             }
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['code'=>0,'data'=>$data], JSON_UNESCAPED_UNICODE);
@@ -54,6 +58,8 @@ switch ($action) {
             $n = 0;
             $existingApi = kv_get('api');
             if (!is_array($existingApi)) $existingApi = (array)($conf['api'] ?? array());
+            $existingPlayers = kv_get('vodplayer');
+            if (!is_array($existingPlayers)) $existingPlayers = (array)($conf['vodplayer'] ?? array());
             foreach ($list as $s) {
                 $code = preg_replace('#[^A-Za-z0-9_-]#', '', (string)($s['code'] ?? ''));
                 // ：apiinfo 全字段契约——api=采集地址（旧数据回退 url）、player=播放器解析地址
@@ -63,7 +69,9 @@ switch ($action) {
                 $play = trim((string)($s['player'] ?? ''));
                 if ('' === $code || '' === $api || isset($existingApi[$code])) continue;
                 $model = in_array($s['model'] ?? null, [0, 1, '0', '1'], true) ? (int)$s['model'] : null;
-                $r = \App\Service\Collection\ApiSourceService::set($code, $api, $name, $play, $model);
+                // 无「设置」权限时禁止导入外链播放器（既有播放器沿用原配置，新线路默认使用站内内置播放器）
+                if (!$canManageSet) $play = '';
+                $r = \App\Service\Collection\ApiSourceService::set($code, $api, $name, $play, $model, $canManageSet);
                 if (!empty($r['success'])) {
                     $existingApi[$code] = true;
                     $n++;
@@ -270,7 +278,7 @@ switch ($action) {
                 include _include(ADMIN_PATH . 'html/api_fast_preview.html');
             } elseif ('prepare' === $stage) {
                 try {
-                    extract(\App\Service\Collection\ApiViewService::fastDbStage('prepare', $code, $update_scope, intval($uid), $limit, $update_mode, $page, $batch_id, $canManageCategories), EXTR_SKIP);
+                    extract(\App\Service\Collection\ApiViewService::fastDbStage('prepare', $code, $update_scope, intval($uid), $limit, $update_mode, $page, $batch_id, $canManageCategories, $canManageSet), EXTR_SKIP);
                 } catch (\InvalidArgumentException | \JsonException | \RuntimeException $e) {
                     message(1, $e instanceof \PDOException ? '准备采集失败，请重试' : $e->getMessage());
                 }
@@ -407,9 +415,10 @@ switch ($action) {
             admin_require_bull_token($uid, 'admin_api_set');
             $api = admin_param_text('api', '', 1024);
             $code = param('code');
-            $name = param('name');
+            // 存原文，由前台与后台模板各自转义
+            $name = admin_param_text('name', '', 100);
             $play = admin_param_text('play', '', 1024);
-            $result = \App\Service\Collection\ApiSourceService::set($code, $api, $name, $play, 0);
+            $result = \App\Service\Collection\ApiSourceService::set($code, $api, $name, $play, 0, $canManageSet);
             if (!$result['success']) {
                 message(1, $result['msg']);
             }
@@ -422,6 +431,8 @@ switch ($action) {
             $api = admin_param_text('api', '', 1024);
             $code = param('code');
             $name = param('name');
+            // 新提交的地址必须是明文，不接受旧密文（否则可借采集报错反推解密结果）
+            if ('' === \App\Service\Collection\ApiSourceService::resolveUrl($api, false)) message(1, '采集源地址必须为 http/https 协议');
             $result = \App\Service\Collection\ApiArtService::set($code, $api, $name);
             empty($result['success']) and message(1, $result['msg']);
             message(0, jump($result['msg'], url('api-art_list', array(), TRUE), 3));

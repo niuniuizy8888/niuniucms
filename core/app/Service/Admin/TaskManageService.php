@@ -16,9 +16,10 @@ class TaskManageService
      * safe_token：先 bull_token_set($uid,'admin_task') 把场景指纹写进会话，再 bull_token_get 取回
      *（同请求 static 缓存保证 set/get 同值，供本页两个手动触发按钮的 POST 表单）。
      * @param int $uid 当前管理员 uid
+     * @param int $gid 当前管理员的用户组；非超级管理员看不到 FTP 同步任务，计数和等待提示也不含它们
      * @return array input(空)/cronLinks/rsyncList/queueStats/queueList/queueTotal/safe_token/header
      */
-    public static function listPage(int $uid): array
+    public static function listPage(int $uid, int $gid = 1): array
     {
         $conf = _SERVER('conf');
         // 定时采集入口（按源生成宝塔 curl 命令）
@@ -49,9 +50,11 @@ class TaskManageService
         // 采集任务队列概览（队列化）；访问任务页时顺带清理历史完成项
         try {
             \App\Service\System\TaskQueueService::cleanFinished(200);
-            $queueStats = \App\Service\System\TaskQueueService::stats();
-            $queueList = \App\Service\System\TaskQueueService::listPage(1, 10);
-            $oldest = \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id')->findOne(array('status' => 0), array('create_date' => 1), array('id', 'create_date'));
+            $hidden = self::hiddenTaskIds($gid);
+            $queueStats = \App\Service\System\TaskQueueService::stats($hidden);
+            $queueList = \App\Service\System\TaskQueueService::listPage(1, 10, $hidden);
+            $oldest = \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id')->builder()->select(array('id', 'create_date'))
+                ->where('status', '=', 0)->where('id', 'NOT IN', $hidden)->orderBy('create_date')->first();
             $ids = array_keys($queueList['list']);
             if ($oldest) $ids[] = (int)$oldest['id'];
             $progress = \App\Service\System\TaskQueueService::progressList(array_unique($ids));
@@ -94,13 +97,67 @@ class TaskManageService
     }
 
     /**
-     * 手动执行采集队列：各任务轮流推进，合计最多 20 批、约 20 秒；有任务失败就停下，不在同一次点击里耗尽重试次数
+     * 当前用户组能执行哪些任务，null 表示全部。FTP 同步只归超级管理员（与附件页同一规则），采集任务要有采集权限。
+     * 跳过的任务仍留在队列里，由命令行 worker 或有权限的管理员执行。
      */
-    public static function queueRunOnce(int $uid): array
+    private static function runFilter(int $gid): ?callable
+    {
+        if (1 === $gid) return null;
+        $canCollect = \App\Service\Account\GroupService::access($gid, 'manageapi');
+        $checked = array();
+        return static function (array $row) use ($canCollect, &$checked): bool {
+            if ('cron_source' === $row['type']) return $canCollect;
+            if ('attachment_sync' !== $row['type']) return true;
+            // 一次点击最多推进 20 批，同一任务不重复查库
+            return $checked[(int)$row['id']] ??= !self::ftpTaskIds(array($row));
+        };
+    }
+
+    /** 当前用户组不该看到的任务编号；列表、计数和等待提示共用，避免只藏列表却从计数看出来。 */
+    private static function hiddenTaskIds(int $gid): array
+    {
+        if (1 === $gid) return array();
+        $rows = \App\Repository\RepositoryFactory::table('scheduler_tasks', 'id')->builder()
+            ->select(array('id', 'param'))->where('type', '=', 'attachment_sync')->get();
+        if ($rows === false) throw new \RuntimeException('附件同步任务读取失败');
+        return self::ftpTaskIds($rows);
+    }
+
+    /** 从附件同步任务里挑出同步到 FTP 的任务编号；读不出同步目标的一律算在内，宁可少给也不误放。 */
+    private static function ftpTaskIds(array $tasks): array
+    {
+        $jobs = array();
+        foreach ($tasks as $task) {
+            $param = json_decode((string)($task['param'] ?? ''), true);
+            $jobs[(int)$task['id']] = is_array($param) ? (int)($param['job'] ?? 0) : 0;
+        }
+        $local = array();
+        foreach (array_chunk(array_unique(array_filter($jobs)), 200) as $ids) {
+            try {
+                $marks = implode(',', array_fill(0, count($ids), '?'));
+                $rows = \App\Service\System\AttachmentSchema::sql('SELECT id,options FROM ' . \App\Service\System\AttachmentSchema::table('attachment_jobs') . " WHERE id IN ($marks)", $ids)->fetchAll(\PDO::FETCH_ASSOC);
+            } catch (\Throwable $e) {
+                xn_log('attachment job options unreadable: ' . $e->getMessage(), 'task_error');
+                continue;
+            }
+            foreach ($rows as $row) {
+                $options = json_decode((string)$row['options'], true);
+                if (is_array($options) && in_array($options['target'] ?? '', array('index', 'local'), true)) $local[(int)$row['id']] = true;
+            }
+        }
+        return array_keys(array_filter($jobs, static fn(int $job): bool => !isset($local[$job])));
+    }
+
+    /**
+     * 手动执行采集队列：各任务轮流推进，合计最多 20 批、约 20 秒；有任务失败就停下，不在同一次点击里耗尽重试次数
+     * @param int $gid 操作者的用户组，只执行该组有权执行的任务，见 runFilter()
+     */
+    public static function queueRunOnce(int $uid, int $gid = 1): array
     {
         // 发布前检查修复（E-4）：admin_param_text 第二参为默认值——原误传 64（被当默认串 "64"，maxlen 落回 255）
         $safe_token = admin_param_text('safe_token', '');
         admin_bull_token_guard($uid, 'admin_task', $safe_token);
+        $filter = self::runFilter($gid);
         $results = array();
         $steps = 0;
         $started = microtime(true);
@@ -108,7 +165,7 @@ class TaskManageService
         function_exists('set_time_limit') and @set_time_limit(90);
         do {
             // 每次只推进一批，才能在每批之后检查时间和失败
-            $round = \App\Service\System\TaskQueueService::processDetailed(1);
+            $round = \App\Service\System\TaskQueueService::processDetailed(1, $filter);
             $steps += count($round);
             foreach ($round as $row) $results[(int)$row['id']] = $row;
             $hasError = (bool)array_filter($round, static fn($row) => $row['error'] !== '');

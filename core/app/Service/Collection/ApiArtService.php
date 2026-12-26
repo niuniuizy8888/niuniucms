@@ -13,10 +13,10 @@ class ApiArtService
      */
     public static function set(string $code, string $api, string $name): array
     {
-        if ('' === $code || !preg_match('#^[A-Za-z0-9_.-]{1,32}$#', $code)) {
+        if ('' === $code || !preg_match('#^[A-Za-z0-9_.-]{1,32}$#D', $code)) {
             return ['success' => false, 'msg' => '采集源编码仅允许字母/数字/下划线/点/短横线（1-32 位）'];
         }
-        if ('' === ApiSourceService::resolveUrl($api)) {
+        if ('' === ApiSourceService::resolveUrl($api, false)) {
             return ['success' => false, 'msg' => '采集源地址必须为 http/https 协议'];
         }
 
@@ -71,9 +71,14 @@ class ApiArtService
     public static function autoBindAll(string $code, string $api): array
     {
         $conf = _SERVER('conf');
+        $hasStored = isset($conf['api'][$code]['api']) && '' !== (string)$conf['api'][$code]['api'];
+        $api = $hasStored ? (string)$conf['api'][$code]['api'] : $api;
         
         if (empty($code) || empty($api)) {
             return ['success' => false, 'msg' => '参数不完整'];
+        }
+        if (!$hasStored && '' === ApiSourceService::resolveUrl($api, false)) {
+            return ['success' => false, 'msg' => '采集源地址必须为 http/https 协议'];
         }
         $model = CollectionCategoryService::sourceModel($code, $conf);
         if ($model !== null && $model !== 1) return ['success' => false, 'msg' => '采集源类型不符，请在视频采集中绑定分类'];

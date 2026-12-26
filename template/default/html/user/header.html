@@ -14,7 +14,7 @@
                             {else}
                             <form method="get" action="{$search_url}" class="input-group m-0" style="max-width:320px;">
                             {/if}
-                                <input type="text" class="form-control" name="keyword" placeholder="搜索内容..." value="{if:!empty($keyword)}{$keyword}{/if}" style="border-radius:9999px 0 0 9999px;">
+                                <input type="text" class="form-control" name="keyword" placeholder="搜索内容..." value="{if:!empty($keyword)}{h:$keyword}{/if}" style="border-radius:9999px 0 0 9999px;">
                                 <button type="submit" class="btn btn-primary" style="border-radius:0 9999px 9999px 0;"><i class="fe fe-search"></i></button>
                             </form>
                         </div>

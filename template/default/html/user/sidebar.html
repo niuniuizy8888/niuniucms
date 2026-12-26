@@ -4,7 +4,7 @@
      <div class="app-sidebar">
          <div class="side-header">
              <a class="header-brand1" href="/">
-                 <img src="/template/default/images/logo.png" class="header-brand-img" alt="{$nncms.site_name}" style="height:28px;">
+                 <img src="/template/default/images/logo.png" class="header-brand-img" alt="{h:$nncms.site_name}" style="height:28px;">
              </a>
          </div>
          <div class="main-sidemenu">
@@ -49,7 +49,7 @@
 
                  {if:(group_access($gid, 'intoadmin'))}
                  <li>
-                     <a class="side-menu__item has-link" target="_blank" href="/{$admin_entry}">
+                     <a class="side-menu__item has-link" target="_blank" rel="noopener noreferrer" href="/{$admin_entry}">
                          <i class="side-menu__icon fe fe-settings"></i>
                          <span class="side-menu__label">{$lang.admin_page}</span>
                      </a>

@@ -28,7 +28,7 @@
                         </div>
                         <div class="col-12">
                             <button type="submit" class="btn btn-primary" id="submit" data-loading-text="<?php echo lang('submiting');?>..."><?php echo lang('confirm');?></button>
-                            <a role="button" class="btn btn-secondary ms-2" href="javascript:history.back();"><?php echo lang('back');?></a>
+                            <a role="button" class="btn btn-secondary ms-2" href="#" data-action="history-back"><?php echo lang('back');?></a>
                         </div>
                     </div>
                 </form>
@@ -37,18 +37,4 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var jform = $("#form");
-jform.on('submit', function(){
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    var postdata = jform.serialize();
-    $.xpost(jform.attr('action'), postdata, function(code, message) {
-        if(code == 0) { $.alert(message); setTimeout(function(){ window.location.reload(); }, 1000); }
-        else { $.alert(message); jsubmit.button('reset'); }
-    });
-    return false;
-});
-</script>
+<script src="/static/js/admin/user-group-update.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/user-group-update.js');?>"></script>

@@ -858,13 +858,14 @@ class SessionService
         return count($sidarr);
     }
 
-/**
-     * 获取 Redis 配置（从多层缓存配置中提取 redis 层）
+    /**
+     * 获取 Redis 配置：启用多层缓存时取其中的 redis 层，否则取单层配置 cache.redis，都没有时为空数组。
+     * 与 cache_multi_init() 一样先看 multi.enable：关闭后留在配置里的 layers 主缓存不用，会话也不能用。
      */
     public static function redisConfig(): array
     {
         $conf = _SERVER('conf');
-        if (!empty($conf['cache']['multi']['layers'])) {
+        if (!empty($conf['cache']['multi']['enable']) && !empty($conf['cache']['multi']['layers'])) {
             foreach ($conf['cache']['multi']['layers'] as $layer) {
                 if (($layer['driver'] ?? '') === 'redis') {
                     return $layer['config'] ?? [];
@@ -872,6 +873,43 @@ class SessionService
             }
         }
         return $conf['cache']['redis'] ?? [];
+    }
+
+    /**
+     * Redis 会话键前缀：站点前缀 + 'sess_'。多站共用一个 Redis 库时，各站只读写、扫描、删除自己的会话。
+     * 站点前缀依次取实际生效的 redis 层的 cachepre（安装器按站随机生成）、旧配置项 cache.redis.cachepre、cookie_pre
+     * （默认各站相同，只作兜底）；都为空时仍是 'sess_'。与缓存驱动一样原样拼接，不裁剪。
+     * 先后要与 redisConfig()、MultiLayerCache 一致：RedisDriver::clear() 按生效层的前缀认会话键，
+     * 这里若先取旧配置项，清缓存时就认不出会话键，会把在线会话一起删掉。
+     */
+    public static function redisKeyPrefix(): string
+    {
+        $conf = _SERVER('conf');
+        $candidates = array(
+            self::redisConfig()['cachepre'] ?? '',
+            $conf['cache']['redis']['cachepre'] ?? '',
+            $conf['cookie_pre'] ?? '',
+        );
+        foreach ($candidates as $pre) {
+            if (is_scalar($pre) && '' !== (string)$pre) return $pre . 'sess_';
+        }
+        return 'sess_';
+    }
+
+    /** 本站会话键的 SCAN 模式；前缀里的 glob 元字符按字面匹配，不会扫到别站的键 */
+    private static function redisScanPattern(): string
+    {
+        return addcslashes(self::redisKeyPrefix(), '*?[\\') . '*';
+    }
+
+    /**
+     * 会话长连接的 persistent_id。未显式配置时按「键前缀 + 库号」区分：同一 FPM 池里的多个站点各用各的长连接，
+     * 不会在同一条连接上来回 select() 切到对方的库。
+     */
+    private static function redisPersistentId(array $cfg): string
+    {
+        if (!empty($cfg['persistent_id'])) return $cfg['persistent_id'] . '_sess';
+        return 'nncms_sess_' . substr(md5(self::redisKeyPrefix() . '|' . (int)($cfg['db'] ?? 2)), 0, 12);
     }
 
     /**
@@ -949,7 +987,7 @@ class SessionService
         if (empty($cfg)) { self::$redisFailedAt = time(); return null; }
         try {
             $r = new \Redis();
-            $pid = !empty($cfg['persistent_id']) ? $cfg['persistent_id'] . '_sess' : 'nncms_sess';
+            $pid = self::redisPersistentId($cfg);
             if (true !== $r->pconnect($cfg['host'] ?? '127.0.0.1', (int)($cfg['port'] ?? 6379), 1, $pid)) {
                 throw new \RuntimeException('Redis pconnect failed');
             }
@@ -968,7 +1006,7 @@ class SessionService
     }
 
     /**
-     * 扫描 Redis 中全部 session（sess_* 键 -> unserialize 数组，含匿名 uid=0）
+     * 扫描 Redis 中本站全部 session（redisKeyPrefix() 开头的键 -> unserialize 数组，含匿名 uid=0）
      * 三个在线统计入口共用该骨架（SCAN + mget + 反序列化）
      */
     private static function scanRedisSessions(): array
@@ -977,8 +1015,9 @@ class SessionService
         $redis = self::redis();
         if (!$redis) return $sessions;
         $it = null;
+        $pattern = self::redisScanPattern();
         do {
-            $keys = $redis->scan($it, 'sess_*', 1000);
+            $keys = $redis->scan($it, $pattern, 1000);
             if (!is_array($keys)) break;
             if (empty($keys)) continue;
             $vals = $redis->mget($keys);
@@ -996,7 +1035,7 @@ class SessionService
     /**
      * 在线用户数
      * ⚠ 名实更正：原注释写「优先 Redis / 降级 MySQL」，实现其实是**两路相加**——
-     *   Redis SCAN 出的 sess_* 数 + MySQL 里 uid>0 的会话行数。
+     *   Redis SCAN 出的本站会话键数 + MySQL 里 uid>0 的会话行数。
      *   口径依据：DualSessionHandler 按登录态分流（登录写 MySQL 并清 Redis、匿名只留 Redis），
      *   所以常态下两个集合不重叠；但 Redis 侧 SCAN 不按 uid 过滤，若残留登录态键（降级/过渡期双写）
      *   会**双计**同一访客，这不是主备切换、不存在"Redis 挂了才查 MySQL"的语义。
@@ -1013,7 +1052,7 @@ class SessionService
 /**
      * 在线用户 UID 集合（用于判断用户是否在线）
      * ⚠ 名实更正：原注释写「优先 Redis / 降级 MySQL」，实现是**两路合并 + 按 uid 去重**——
-     *   先取 Redis sess_* 中带 uid 的会话，再用 MySQL 里 uid>0 的行补齐未见过的 uid。
+     *   先取 Redis 本站会话键中带 uid 的会话，再用 MySQL 里 uid>0 的行补齐未见过的 uid。
      *   Redis 不可用时第一路为空集，结果仍由 MySQL 撑起（这才是"降级"的实际形态）；
      *   同一 uid 两侧都有时保留 Redis 侧的行，不做字段合并。
      * @return array 以 uid 为键的集合，值统一为 ['uid'=>uid]（Redis 路手拼、MySQL 路靠显式列 array('uid')
@@ -1052,7 +1091,8 @@ class SessionService
     }
 
     /**
-     * 上线前审计 AUTH-02：按 uid 销毁该用户全部会话（MySQL 主行+data 行，以及 Redis sess_*）。
+     * 上线前审计 AUTH-02：按 uid 销毁该用户全部会话（MySQL 主行+data 行，以及 Redis 里本站的会话键；
+     * 别站的 uid 与本站无关，不能一起删）。
      * 改密后调用，使其它设备/浏览器上的登录态立即失效（不仅轮换当前 sid）。
      * @param int $uid 用户 ID
      * @param string $exceptSid 保留的会话 ID（通常传当前 session_id()，避免本请求立刻失会话）
@@ -1083,11 +1123,13 @@ class SessionService
         if ($redis) {
             try {
                 $it = null;
+                $prefix = self::redisKeyPrefix();
+                $pattern = self::redisScanPattern();
                 do {
-                    $keys = $redis->scan($it, 'sess_*', 100);
+                    $keys = $redis->scan($it, $pattern, 100);
                     if (!is_array($keys)) break;
                     foreach ($keys as $key) {
-                        $sid = (strpos((string)$key, 'sess_') === 0) ? substr((string)$key, 5) : '';
+                        $sid = (strpos((string)$key, $prefix) === 0) ? substr((string)$key, strlen($prefix)) : '';
                         if ($exceptSid !== '' && $sid !== '' && hash_equals($exceptSid, $sid)) continue;
                         $val = $redis->get($key);
                         if ($val === false) continue;

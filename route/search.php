@@ -55,19 +55,19 @@ exit;
  
 $keyword = \App\Service\Front\SearchService::resolveKeyword();
 if ($keyword) {
-    \App\Service\Front\SearchService::recordKeyword($keyword);
     // 安全审查 U-3：搜索页缓存键只由「解析后的关键词 + 页码 + 用户组 + 伪静态档位」构成（与 build() 实际输入一致），
     // 不再取原始 URI——随机追加参数/编码变体不再各占一键；长关键词（>30 字）与深分页（>10）不缓存，键空间有界。
     $searchPage = \App\Service\Front\SearchService::resolvePage();
     $kwLen = function_exists('mb_strlen') ? mb_strlen((string)$keyword, 'UTF-8') : strlen((string)$keyword);
+    $searchCacheHit = false;
     if (!$json && DEBUG == 0 && $kwLen <= 30 && $searchPage <= 10) {
         $searchCacheKey = 'page_search_' . md5('kw:' . $keyword . '_p' . $searchPage . '_u' . intval($uid) . '_g' . $gid . '_v' . \App\Service\Content\ContentVisibilityService::fingerprint() . '_r' . ($conf['url_rewrite_on'] ?? 0));
-        if (page_cache_start($searchCacheKey)) exit;
-        $search_cache_started = true;
+        $searchCacheHit = page_cache_start($searchCacheKey);
+        $search_cache_started = !$searchCacheHit;
     }
     // 未命中整页缓存的实时搜索施加单 IP（IPv6 按 /64）温和频控（30次/60s），防随机词全表 LIKE 扫库 DoS
     $searchThrottleIp = function_exists('ip_rate_bucket') ? ip_rate_bucket() : ip();
-    if (class_exists('\App\Service\System\ThrottleService')
+    if (!$searchCacheHit && class_exists('\App\Service\System\ThrottleService')
         && !\App\Service\System\ThrottleService::check('front_search', $searchThrottleIp, 30, 60)) {
         if (!empty($search_cache_started) && ob_get_level() > 0) {
             ob_end_clean();
@@ -86,6 +86,10 @@ if ($keyword) {
         include _file(view_load('message'));
         exit;
     }
+    // 热词入库放在频控之后：被 429 拦下的请求不写库。命中整页缓存的搜索不占频控额度，
+    // 但热词照常计入（同 vod/art 命中缓存也补记浏览量），record() 自带单 IP 限速
+    \App\Service\Front\SearchService::recordKeyword($keyword);
+    if ($searchCacheHit) exit;
 }
 $data = \App\Service\Front\SearchService::build($keyword, $conf, \App\Service\Front\SearchService::resolvePage());
 // 关键词本身以「-数字」结尾（如 26-27）：末段按页码解析后越界时，回退为整串关键词第 1 页

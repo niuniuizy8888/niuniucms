@@ -238,7 +238,12 @@ function admin_param_ids(string $key = 'ids'): array
  */
 function admin_link_url($url): string
 {
-    return xn_url_scheme_ok($url) ? xn_h($url) : '';
+    $url = (string)$url;
+    if (!xn_url_scheme_ok($url)) return '';
+    if (function_exists('xn_url_probe') && str_contains(xn_url_probe($url), '\\')) {
+        return '';
+    }
+    return xn_h($url);
 }
 
 /**
@@ -309,7 +314,9 @@ function admin_same_origin_ok(): bool
     $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
     if ('' !== $fwd && '' !== $remote && is_array($conf) && !empty($conf['cdn_on'])
         && function_exists('cdn_trusted_proxy_rules') && ip_in_cidr_list($remote, cdn_trusted_proxy_rules($conf))) {
-        $allowed[] = $hostName(explode(',', $fwd)[0]);
+        // 只认最右一段：离本站最近的反代写的；更靠左的可能是请求自己带来的
+        $hops = array_filter(array_map('trim', explode(',', $fwd)), 'strlen');
+        $allowed[] = $hostName($hops ? end($hops) : '');
     }
     if (is_array($conf)) {
         $cfg = array((string)($conf['site_host'] ?? ''));

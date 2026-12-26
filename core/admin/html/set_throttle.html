@@ -146,21 +146,4 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var jform = $('#form');
-jform.on('submit', function() {
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    $.xpost(jthis.attr('action'), jthis.serialize(), function(code, message) {
-        jsubmit.button('reset');
-        if (code == 0) {
-            showToast('保存成功', 'success');
-        } else {
-            showToast(message || '保存失败', 'error');
-        }
-    });
-    return false;
-});
-</script>
+<script src="/static/js/admin/set-throttle.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/set-throttle.js');?>"></script>

@@ -49,7 +49,7 @@ class DanmuService
             return array('code' => -2, 'token_error' => true, 'msg' => '非法操作');
         }
         $tok = is_string($nextToken) ? $nextToken : '';
-        $throttle_key = (string)(_SERVER('ip') ?: ip());
+        $throttle_key = function_exists('ip_rate_bucket') ? ip_rate_bucket((string)(_SERVER('ip') ?: ip())) : (string)(_SERVER('ip') ?: ip()); // IPv6 按 /64 归并
         if (!\App\Service\System\ThrottleService::check('danmu_send', $throttle_key, 30, 60)) {
             return array('code' => 0, 'msg' => '操作过于频繁，请稍后再试', 'safe_token' => $tok);
         }

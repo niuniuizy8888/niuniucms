@@ -57,12 +57,14 @@ class ConfigRuntimeService
         );
         if (array_key_exists('logo', $payload)) {
             $replace['logo'] = trim((string)xn_url_strip($payload['logo']));
-            if (!xn_url_scheme_ok($replace['logo'])) {
+            $logoProbe = function_exists('xn_url_probe') ? xn_url_probe($replace['logo']) : $replace['logo'];
+            if (!xn_url_scheme_ok($replace['logo']) || preg_match('#^[/\\\\]{2}#', $logoProbe) || str_contains($logoProbe, '\\')) {
                 return array('success' => false, 'msg' => 'Logo 地址只能是 http(s) 链接或站内路径');
             }
         }
-        // tg 可以只填账号名，也可以填链接
-        if (!xn_url_scheme_ok($replace['tg'], array('http', 'https', 'tg'))) {
+        // tg 可以只填账号名，也可以填链接（禁止协议相对 // 与反斜杠伪装）
+        $tgProbe = function_exists('xn_url_probe') ? xn_url_probe($replace['tg']) : $replace['tg'];
+        if (!xn_url_scheme_ok($replace['tg'], array('http', 'https', 'tg')) || preg_match('#^[/\\\\]{2}#', $tgProbe) || str_contains($tgProbe, '\\')) {
             return array('success' => false, 'msg' => 'Telegram 请填写账号名或 http(s)、tg 链接');
         }
         if ('' !== $replace['email'] && !filter_var($replace['email'], FILTER_VALIDATE_EMAIL)) {

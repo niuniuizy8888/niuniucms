@@ -12,7 +12,7 @@
                     <div class="col-sm-6 col-md-4 col-xl-3">
                         <div class="card text-center h-100">
                             <div class="p-4">
-                                <img class="img-fluid rounded" style="height:200px;width:100%;object-fit:cover;" src="<?php echo xn_url_h($value['pic']); ?>" alt="<?php echo xn_h($value['name']);?>">
+                                <img class="img-fluid rounded" style="height:200px;width:100%;object-fit:cover;" src="<?php echo xn_url_h($value['pic'], ''); ?>" alt="<?php echo xn_h($value['name']);?>">
                             </div>
                             <div class="card-body pt-0">
                                 <small class="text-muted"><?php echo xn_h($value['type']); ?></small>
@@ -29,13 +29,13 @@
                                 <?php } elseif (1 !== intval($gid)) { ?>
                                 <span class="badge <?php echo 1 == $_tplInstalled ? 'bg-success' : 'bg-secondary'; ?>"><?php echo 1 == $_tplInstalled ? '已启用' : (is_dir(APP_PATH.'template/'.$_tplPath) ? '已下载（仅超管可切换）' : '仅超级管理员可下载'); ?></span>
                                 <?php } elseif (!is_dir(APP_PATH.'template/'.$_tplPath)) { ?>
-                                <a data-href="<?php echo xn_h(url('tmpl-down', array('dir'=>$_tplPath,'downurl'=>$value['downurl'] ?? ''), TRUE));?>" href="javascript:void(0);" class="btn btn-primary w-100 down"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="me-1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>立即下载</a>
+                                <a data-href="<?php echo xn_h(url('tmpl-down', array('dir'=>$_tplPath,'downurl'=>$value['downurl'] ?? ''), TRUE));?>" href="#" class="btn btn-primary w-100 down"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="me-1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>立即下载</a>
                                 <?php } else { ?>
                                     <?php if(0==$_tplInstalled) { ?>
-                                    <a data-href="<?php echo xn_h(url('tmpl-post', array('dir'=>$_tplPath,'type'=>1), TRUE));?>" href="javascript:void(0);" class="btn btn-info w-100 install">安装</a>
+                                    <a data-href="<?php echo xn_h(url('tmpl-post', array('dir'=>$_tplPath,'type'=>1), TRUE));?>" href="#" class="btn btn-info w-100 install">安装</a>
                                     <?php } ?>
                                     <?php if(1==$_tplInstalled) { ?>
-                                    <a data-href="<?php echo xn_h(url('tmpl-post', array('dir'=>$_tplPath,'type'=>2), TRUE));?>" href="javascript:void(0);" class="btn btn-danger w-100 uninstall">卸载</a>
+                                    <a data-href="<?php echo xn_h(url('tmpl-post', array('dir'=>$_tplPath,'type'=>2), TRUE));?>" href="#" class="btn btn-danger w-100 uninstall">卸载</a>
                                     <?php } ?>
                                 <?php } ?>
                             </div>
@@ -48,38 +48,8 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var body = $('body');
-body.on('click', '.install, .uninstall, .down', function () {
-    var jthis = $(this);
-    if (jthis.data('busy')) return false;
-    var href = jthis.data('href') || jthis.attr('href');
-    var isDown = jthis.hasClass('down');
-    var isUninstall = jthis.hasClass('uninstall');
-    var token = isDown ? '<?php echo $safe_token_down??''; ?>' : '<?php echo $safe_token??''; ?>';
-    var runAction = function () {
-        var origHtml = jthis.html();
-        jthis.data('busy', 1).addClass('disabled').text(isDown ? '下载校验中...' : (isUninstall ? '卸载中...' : '安装中...'));
-        $.xpost(href, {safe_token: token}, function (code, message) {
-            if (code == 0) {
-                if (window.showToast) window.showToast(message || '操作成功', 'success');
-                setTimeout(function(){ window.location.reload(); }, 650);
-            } else {
-                jthis.removeData('busy').removeClass('disabled').html(origHtml);
-                $.alert(message);
-            }
-        });
-    };
-    if (isUninstall) {
-        window.nnConfirm({
-            title: '确认卸载该模板？',
-            message: '卸载将移除该模板的安装启用状态（已下载目录保留）。',
-            tone: 'warning',
-            confirmText: '确认卸载'
-        }, runAction);
-    } else {
-        runAction();
-    }
-    return false;
-});
-</script>
+<script id="nnPageBoot" type="application/json"><?php echo json_encode([
+    'safe_token_down' => (string)($safe_token_down ?? ''),
+    'safe_token' => (string)($safe_token ?? ''),
+], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/tmpl-cloud.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/tmpl-cloud.js');?>"></script>

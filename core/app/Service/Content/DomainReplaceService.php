@@ -66,7 +66,8 @@ class DomainReplaceService
     public static function replaceUrlAuthority(string $url, string $old, string $new): string
     {
         $trimmed = trim($url);
-        if ($trimmed === '' || !preg_match('#^((?:https?:)?//)([^/?\#]+)(.*)$#is', $trimmed, $m)) {
+        // 浏览器把 \ 当成 /，真正的主机在它前面：https://other.com\.old.com/ 访问的是 other.com
+        if ($trimmed === '' || !preg_match('#^((?:https?:)?//)([^/?\#\\\\]+)(.*)$#is', $trimmed, $m)) {
             return $url;
         }
         $prefix = $m[1];
@@ -88,6 +89,7 @@ class DomainReplaceService
                 $newHostPort = $new;
             } elseif (!$isIpOld && str_ends_with($hpLower, '.' . $oldLower)) {
                 $subPrefix = substr($hostPort, 0, strlen($hostPort) - strlen($oldLower));
+                if (!self::validSubPrefix($subPrefix)) return $url;
                 $newHostPort = $subPrefix . $new;
             } else {
                 return $url;
@@ -105,6 +107,7 @@ class DomainReplaceService
                 $mappedHost = $new;
             } elseif (!$isIpOld && str_ends_with($uHostLower, '.' . $oldLower)) {
                 $subPrefix = substr($uHost, 0, strlen($uHost) - strlen($oldLower));
+                if (!self::validSubPrefix($subPrefix)) return $url;
                 $mappedHost = $subPrefix . $new;
             } else {
                 return $url;
@@ -113,6 +116,13 @@ class DomainReplaceService
         }
         $rebuilt = $prefix . $userInfo . $newHostPort . $rest;
         return $trimmed === $url ? $rebuilt : str_replace($trimmed, $rebuilt, $url);
+    }
+
+    /** 子域名前缀（形如 `v2.`、`a.b.`）的每一段都要是合法 DNS 标签；`.old.com`、`a..old.com`、`-a.old.com` 不是子域名 */
+    private static function validSubPrefix(string $subPrefix): bool
+    {
+        // 只去掉与主域之间的那一个点：用 rtrim 会把 `a..` 也当成合法的 `a`
+        return 1 === preg_match('/^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/D', substr($subPrefix, 0, -1));
     }
 
     public static function replaceFieldValue(string $val, string $type, string $old, string $new): string
@@ -133,14 +143,18 @@ class DomainReplaceService
                 if (stripos($ep, $old) === false) continue;
                 $parts = explode('$', $ep);
                 $pChanged = false;
+                $inUrl = false;
                 foreach ($parts as $pi => $part) {
                     if (preg_match('#^(?:https?:)?//#i', ltrim($part))) {
+                        $inUrl = true;
                         $replaced = self::replaceUrlAuthority($part, $old, $new);
                         if ($replaced !== $part) {
                             $parts[$pi] = $replaced;
                             $pChanged = true;
                         }
                     }
+                    // 进了地址的查询串，后面的 $https://… 都是参数值，不是另一个地址
+                    if ($inUrl && str_contains($part, '?')) break;
                 }
                 if ($pChanged) {
                     $eps[$ei] = implode('$', $parts);
@@ -210,14 +224,31 @@ class DomainReplaceService
             }
         }
 
+        // 有真实连接时，读、写、事务都直接用上面持锁的这一条主库连接：驱动的 prepare_execute 在读写分离下会读到
+        // 落后的从库，断线后还会换一条没有锁的连接继续。约定与它相同：失败记日志并返回 false。
+        $execute = static function (string $sql, array $args) use ($pdo, $db) {
+            if (!$pdo instanceof \PDO) return $db->prepare_execute($sql, $args);
+            try {
+                $stmt = $pdo->prepare($sql);
+                return $stmt && $stmt->execute($args) ? $stmt : false;
+            } catch (\PDOException $e) {
+                $db->error($e->getCode(), $e->getMessage());
+                return false;
+            }
+        };
+        $tx = $pdo instanceof \PDO ? $pdo : (method_exists($db, 'beginTransaction') ? $db : null);
+        $qVid = self::quoteIdent($db, 'vid');
+        $qCol = self::quoteIdent($db, $col);
+        $qVod = self::quoteIdent($db, $vod);
+
         $likeEscaped = '%' . strtr($old, array('!' => '!!', '%' => '!%', '_' => '!_')) . '%';
         $lastVid = 0;
         $updated = 0;
         $samples = array();
         try {
             while (true) {
-                $selStmt = $db->prepare_execute(
-                    "SELECT `vid`, `{$col}` FROM `{$vod}` WHERE `vid` > ? AND `{$col}` LIKE ? ESCAPE '!' ORDER BY `vid` ASC LIMIT 500",
+                $selStmt = $execute(
+                    "SELECT {$qVid}, {$qCol} FROM {$qVod} WHERE {$qVid} > ? AND {$qCol} LIKE ? ESCAPE '!' ORDER BY {$qVid} ASC LIMIT 500",
                     array($lastVid, $likeEscaped)
                 );
                 if (!$selStmt) {
@@ -227,6 +258,7 @@ class DomainReplaceService
                 $rows = $selStmt->fetchAll(\PDO::FETCH_ASSOC);
                 if (empty($rows)) break;
                 $batchUpdates = array();
+                $batchOrig = array();
                 foreach ($rows as $row) {
                     $vid = (int)$row['vid'];
                     $lastVid = $vid;
@@ -249,28 +281,43 @@ class DomainReplaceService
                         }
                     } else {
                         $batchUpdates[$vid] = $nextVal;
+                        $batchOrig[$vid] = $origVal;
                     }
                 }
                 if (!$dryRun && !empty($batchUpdates)) {
                     $inTx = false;
-                    if (method_exists($db, 'beginTransaction') && !$db->inTransaction()) {
-                        $inTx = (bool)$db->beginTransaction();
-                    }
+                    $batchUpdated = 0;
                     try {
+                        // 调用方已经开着事务时不另开，由它提交
+                        $inTx = $tx && !$tx->inTransaction() && $tx->beginTransaction();
                         foreach ($batchUpdates as $uVid => $uVal) {
-                            $upStmt = $db->prepare_execute(
-                                "UPDATE `{$vod}` SET `{$col}` = ? WHERE `vid` = ?",
-                                array($uVal, $uVid)
+                            // 带上读到的原值：读出之后被编辑或采集改过的行不覆盖，留给下一次替换
+                            $upStmt = $execute(
+                                "UPDATE {$qVod} SET {$qCol} = ? WHERE {$qVid} = ? AND {$qCol} = ?",
+                                array($uVal, $uVid, $batchOrig[$uVid])
                             );
                             if (!$upStmt) throw new \RuntimeException('vod update failed vid=' . $uVid);
-                            $updated += max(0, intval($upStmt->rowCount()));
+                            $batchUpdated += max(0, intval($upStmt->rowCount()));
                         }
-                        if ($inTx) $db->commit();
+                        if ($inTx && !$tx->commit()) throw new \RuntimeException('事务提交失败');
                     } catch (\Throwable $e) {
-                        if ($inTx) $db->rollBack();
-                        return array('code' => -1, 'failed' => true, 'msg' => '批量写回失败：' . $e->getMessage(),
+                        if ($inTx) {
+                            try { if ($tx->inTransaction()) $tx->rollBack(); } catch (\Throwable $ignored) {}
+                        } else {
+                            $updated += $batchUpdated; // 没有自己的事务可回滚，失败前改过的行仍然算数
+                        }
+                        $reason = $e->getMessage();
+                        if ($e instanceof \PDOException) {
+                            // 驱动原文可能带表名和 SQL 片段，只进日志
+                            $db->error($e->getCode(), $reason);
+                            $reason = '数据库事务失败（详见 runtime/log 的 sql 错误通道）';
+                        }
+                        return array('code' => -1, 'failed' => true, 'msg' => '批量写回失败：' . $reason,
                             'updated' => $updated, 'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
                     }
+                    $updated += $batchUpdated;
+                    // 绕过了驱动的写入口，写后读主库的窗口要自己打开
+                    if ($pdo instanceof \PDO && method_exists($db, 'notifyWrite')) $db->notifyWrite();
                 }
                 if (count($rows) < 500) break;
             }
@@ -297,6 +344,16 @@ class DomainReplaceService
         }
         return array('code' => 0, 'msg' => '替换完成', 'updated' => $updated,
             'col' => $col, 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+    }
+
+    /**
+     * 标识符按驱动方言加引号。SQLite 例外：qi() 给的是双引号，列名不存在时 SQLite 会把它当字符串继续执行而不报错，
+     * 所以用它同样支持的反引号；驱动没有 qi() 时也用反引号。
+     */
+    private static function quoteIdent($db, string $ident): string
+    {
+        if ('sqlite' !== ($db->type ?? '') && method_exists($db, 'qi')) return $db->qi($ident);
+        return '`' . str_replace('`', '``', $ident) . '`';
     }
 
     /**

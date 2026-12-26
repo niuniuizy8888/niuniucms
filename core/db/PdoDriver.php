@@ -574,7 +574,9 @@ class PdoDriver
     }
 
     /**
-     * 执行写操作 SQL，返回影响行数或 lastInsertId
+     * 执行写操作 SQL，返回影响行数或 lastInsertId。
+     * 断线后只重试只读语句：写语句可能已经在库里执行完、只是结果没回来，重放会写两次。
+     * 写语句断线即返回失败并丢掉坏连接，下一条语句重新连接。
      */
     public function exec($sql)
     {
@@ -595,7 +597,7 @@ class PdoDriver
             } catch (PDOException $e) {
                 if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
                     $this->dropDeadLink($link);
-                    $link = $this->routeLink($sql);
+                    $link = $isReadOnly ? $this->routeLink($sql) : null;
                     if ($link) continue;
                 }
                 $this->error($e->getCode(), $e->getMessage());
@@ -606,7 +608,10 @@ class PdoDriver
         return false;
     }
 
-    /** @return PDOStatement|false */
+    /**
+     * 预编译执行；断线后的处理同 exec()，只重试只读语句
+     * @return PDOStatement|false
+     */
     public function prepare_execute(string $sql, array $params = [])
     {
         foreach ($params as $pk => $pv) {
@@ -628,7 +633,7 @@ class PdoDriver
             } catch (PDOException $e) {
                 if ($attempt === 0 && !$this->inTransaction() && $this->isDisconnectException($e)) {
                     $this->dropDeadLink($link);
-                    $link = $this->routeLink($sql);
+                    $link = $isReadOnly ? $this->routeLink($sql) : null;
                     if ($link) continue;
                 }
                 $this->error($e->getCode(), $e->getMessage());
@@ -674,6 +679,7 @@ class PdoDriver
      * @param array $col 列清单（白名单过滤）；留空 = 星号全列
      * @return array|false 行数组（$key 非空且有数据时为「列值 => 行」映射；无数据是空数组）；
      *                     无连接或 SQL 异常为 FALSE（异常被吞，细节进 error()/日志）
+     * @throws \InvalidArgumentException 表名不是纯标识符
      */
     public function find($table, $cond = [], $orderby = [], $page = 1, $pagesize = 10, $key = '', $col = [])
     {
@@ -682,7 +688,7 @@ class PdoDriver
         $orderadd = db_orderby_to_sqladd($orderby);
         $offset = ($page - 1) * $pagesize;
         $cols = $this->selectColsSql($col);
-        $sql = "SELECT $cols FROM {$this->tablepre}$table $condadd $orderadd " . $this->limitPageSql($offset, $pagesize);
+        $sql = "SELECT $cols FROM " . $this->quoteTable($table, $this->tablepre) . " $condadd $orderadd " . $this->limitPageSql($offset, $pagesize);
         return $this->sql_find($sql, $key);
     }
 
@@ -694,14 +700,24 @@ class PdoDriver
      * @param array $orderby db_orderby_to_sqladd 排序数组
      * @param array $col 列清单（纯列名/`tbl.col`/表达式三形态；非法元素跳过，全非法回退 '*'）
      * @return array|null|false 行关联数组；无数据 null；连接失败或 SQL 异常 false
+     * @throws \InvalidArgumentException 表名不是纯标识符
      */
     public function find_one($table, $cond = [], $orderby = [], $col = [])
     {
         $condadd = db_cond_to_sqladd($cond, $this);
         $orderadd = db_orderby_to_sqladd($orderby);
         $cols = $this->selectColsSql($col);
-        $sql = "SELECT $cols FROM {$this->tablepre}$table $condadd $orderadd LIMIT 1";
+        $sql = "SELECT $cols FROM " . $this->quoteTable($table, $this->tablepre) . " $condadd $orderadd LIMIT 1";
         return $this->sql_find_one($sql);
+    }
+
+    /** 表名只收纯标识符，校验后补前缀、加方言引号 */
+    private function quoteTable($table, string $prefix = ''): string
+    {
+        if (!is_string($table) || !preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*$#D', $table)) {
+            throw new \InvalidArgumentException('Invalid table: ' . (is_string($table) ? $table : gettype($table)));
+        }
+        return $this->qi($prefix . $table);
     }
 
     /**
@@ -710,8 +726,8 @@ class PdoDriver
      *   （实测 8.0.45）；`nncms_cate.rank` / `nncms_link.rank` 都在本库。
      * 三种形态（与 QueryBuilder::qiColumn() 同口径）：
      *   · 纯列名、`tbl.col` → 各自加引号；
-     *   · 表达式（`COUNT(*) AS n` / `GROUP_CONCAT(vid) as vids`）→ **原样直出**（受 safeColumns 的
-     *     宽松白名单约束：仅字母数字下划线星号括号逗号点空格，且禁引号/反引号/分号/注释）；
+     *   · 表达式（`COUNT(*) AS n` / `GROUP_CONCAT(vid) as vids`）→ **原样直出**（只收 isSafeColumnExpr()
+     *     列出的几种聚合与别名写法）；
      *   · 空清单 → `*`。
      * 项目审查修复：原实现只认纯列名、**静默丢弃**表达式与 `tbl.col` ——
      *   `['COUNT(*) AS n']` 会退化成 `SELECT *`（调用方读 $r['n'] 恒 null），
@@ -732,25 +748,28 @@ class PdoDriver
             } elseif ('*' === $c) {
                 $parts[] = '*';
             } elseif ($this->isSafeColumnExpr($c)) {
-                $parts[] = $c;   // 表达式原样直出，安全边界＝下面的宽松白名单
+                $parts[] = $c;   // 表达式原样直出，安全边界＝下面的白名单
             }
         }
         return $parts ? implode(',', $parts) : '*';
     }
 
     /**
-     * 表达式列白名单（M3 加固的补面）：允许函数/别名形态，拒绝引号与注入字符。
-     * 口径与 QueryBuilder::select() 一致——只允许字母数字下划线星号括号逗号点空格，
-     * 且再拒 `--` / `/*` / `#` / `;`。
+     * 列表达式白名单，QueryBuilder::select() 与本类的列清单共用。只收这几种写法，其余一律拒绝：
+     *  · `*`、`tbl.*`；
+     *  · `col`、`tbl.col`；
+     *  · COUNT / SUM / MAX / MIN / AVG / GROUP_CONCAT，参数限 `*`、`1`、列名或 `DISTINCT 列名`；
+     *  · 后两种可带 `AS 别名`。
+     * 按「允许哪些写法」而不是「禁掉哪些关键字」来判断：VERSION()、LOAD_FILE() 这类函数列不完。
      * @param string $c 列表达式
      * @return bool 合法为 TRUE
      */
-    protected function isSafeColumnExpr(string $c): bool
+    public static function isSafeColumnExpr(string $c): bool
     {
-        return (bool)preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $c)
-            && !preg_match('~(--|/\*|#|;)~', $c)
-            && substr_count($c, '(') === substr_count($c, ')')
-            && !preg_match('/\b(?:SELECT|FROM|WHERE|UNION|JOIN|INTO|SLEEP|BENCHMARK|INFORMATION_SCHEMA|PG_SLEEP)\b/i', $c);
+        $name = '[a-z_][a-z0-9_]*';
+        $col = "$name(?:\\.$name)?";
+        $agg = "(?:COUNT|SUM|MAX|MIN|AVG|GROUP_CONCAT)\\( *(?:\\*|1|(?:DISTINCT +)?$col) *\\)";
+        return 1 === preg_match("#^(?:\\*|$name\\.\\*|(?:$col|$agg)(?: +AS +$name)?)$#iD", $c);
     }
 
     /**
@@ -759,11 +778,12 @@ class PdoDriver
      * @param string $table 完整表名（含前缀）
      * @param array $cond db_cond_to_sqladd 条件数组
      * @return int 计数；查询失败/无结果为 0（不区分失败与空表）
+     * @throws \InvalidArgumentException 表名不是纯标识符
      */
     public function count($table, $cond = [])
     {
         $condadd = db_cond_to_sqladd($cond, $this);
-        $r = $this->sql_find_one("SELECT COUNT(*) AS n FROM {$table} $condadd");
+        $r = $this->sql_find_one('SELECT COUNT(*) AS n FROM ' . $this->quoteTable($table) . " $condadd");
         return $r ? (int)$r['n'] : 0;
     }
 

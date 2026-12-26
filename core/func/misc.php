@@ -177,6 +177,7 @@ function jump($message, $url = '', $delay = 3)
                 'url' => $url,
                 'delay' => max(1, min(30, intval($delay))),
                 'external' => true,
+                'back' => false,
             );
             return \App\Service\System\UrlSafetyService::renderJumpConfirm($message, $url, max(1, intval($delay)));
         }
@@ -189,16 +190,19 @@ function jump($message, $url = '', $delay = 3)
         'url' => $url,
         'delay' => max(0, intval($delay)),
         'external' => false,
+        'back' => $isBack,
     );
     if ($json) {
         $GLOBALS['_nncms_jump_url'] = $url;
         return $message;
     }
-    $js_url = json_encode($url, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-    $html_url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+    // 只返回链接，不带脚本和 javascript: 地址：定时跳转由 message() 把上面的元数据交给提示页的 static/js/message.js
     $safe_msg = htmlspecialchars((string)$message, ENT_QUOTES, 'UTF-8');
-    $htmladd = '<script>setTimeout(function() {window.location=' . $js_url . '}, ' . (max(0, intval($delay)) * 1000) . ');</script>';
-    return '<a href="' . $html_url . '">' . $safe_msg . '</a>' . $htmladd;
+    if ($isBack) {
+        return '<a href="#" data-action="history-back">' . $safe_msg . '</a>';
+    }
+    $html_url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+    return '<a href="' . $html_url . '">' . $safe_msg . '</a>';
 }
 /**
  * UTF-8 字符数（mb_strlen 封装，编码固定 'UTF-8'）
@@ -681,9 +685,11 @@ function message($code, $message, $extra = array())
     $arr['code'] = $code;
     $arr['message'] = $message;
     $arr['type'] = is_int($code) ? ($code == 0 ? 'success' : ($code < 0 ? 'error' : 'warning')) : 'info';
-    // jump() 自动跳转脚本：白名单提取 jump() 生成的 setTimeout(window.location) 与外链确认块
+    // jump() 的跳转信息：jump_url 给 AJAX 调用方，jump_data 给提示页的 static/js/message.js，外链只给确认块。
+    // 页面不再输出内联脚本；jump_script 恒为空串，只为仍读取这个字段的旧模板保留
     $arr['jump_script'] = '';
     $arr['jump_url'] = '';
+    $arr['jump_data'] = array();
     $arr['jump_confirm_html'] = '';
     if (!empty($GLOBALS['_nncms_jump_url']) && is_string($GLOBALS['_nncms_jump_url'])) {
         if ($code === 0 || $code === '0') {
@@ -700,14 +706,12 @@ function message($code, $message, $extra = array())
         if (!empty($_jm['external']) && preg_match('#^https?://#i', $_jurl) && \App\Service\System\UrlSafetyService::isExternal($_jurl)) {
             $arr['message'] = (string)($_jm['message'] ?? '');
             $_safeExtUrl = htmlspecialchars($_jurl, ENT_QUOTES, 'UTF-8');
-            $_delaySec = max(1, $_delaySec);
             $arr['jump_confirm_html'] = '<div class="jump-external" style="padding:12px 0;word-break:break-all;">'
                 . '<p style="margin:0 0 8px;color:#856404;">即将离开本站，前往外部链接：</p>'
                 . '<p style="margin:0 0 12px;font-size:13px;color:#666;">' . $_safeExtUrl . '</p>'
                 . '<p style="margin:0;"><a href="' . $_safeExtUrl . '" rel="nofollow noopener noreferrer" target="_blank" style="margin-right:12px;">继续前往</a>'
-                . '<a href="javascript:history.back();">返回上一页</a>（' . $_delaySec . ' 秒后自动跳转）</p></div>';
-            $_safeJsUrl = json_encode($_jurl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-            $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . ($_delaySec * 1000) . ');</script>';
+                . '<a href="#" data-action="history-back">返回上一页</a></p></div>';
+            // 外链中转页仅允许用户手动点击前往，不下发 jump_data 自动跳转，防止开放重定向钓鱼
         } else {
             $_jurl_ok = false;
             if ('javascript:history.back()' === $_jurl) {
@@ -720,9 +724,9 @@ function message($code, $message, $extra = array())
                 }
             }
             if ($_jurl_ok) {
+                $_isBack = !empty($_jm['back']) || 'javascript:history.back()' === $_jurl;
                 $arr['jump_url'] = $_jurl;
-                $_safeJsUrl = json_encode($_jurl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-                $arr['jump_script'] = '<script>setTimeout(function() {window.location=' . $_safeJsUrl . ';}, ' . ($_delaySec * 1000) . ');</script>';
+                $arr['jump_data'] = array('url' => $_isBack ? '' : $_jurl, 'back' => $_isBack, 'delay' => $_delaySec);
                 $arr['message'] = (string)($_jm['message'] ?? '');
             }
         }

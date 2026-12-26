@@ -178,30 +178,4 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var jform = $('#form');
-(function(){
-    var mode=document.getElementById('collectionMatchMode'),box=document.getElementById('collectionMatchCustom');
-    function refreshRule(){
-        var custom=mode.value==='custom';box.hidden=!custom;
-        document.getElementById('collectionMatchDefault').hidden=custom;
-        var labels=['片名'];box.querySelectorAll('input[name="collection_match_fields[]"]:checked').forEach(function(input){labels.push(input.parentElement.textContent.trim());});
-        document.getElementById('collectionMatchSummary').textContent='当前匹配条件：'+labels.join(' ＋ ');
-    }
-    mode.addEventListener('change',refreshRule);box.addEventListener('change',refreshRule);refreshRule();
-})();
-jform.on('submit', function() {
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    var postdata = jform.serialize();
-    $.xpost(jform.attr('action'), postdata, function(code, message) {
-        jsubmit.button('reset');
-        if(code == 0) { $.alert(message); }
-        else if(xn.is_number(code)) { $.alert(message || '保存失败'); }
-        else { $.alert(message); jform.find('[name="'+code+'"]').focus(); }
-    });
-    return false;
-});
-</script>
+<script src="/static/js/admin/set.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/set.js');?>"></script>

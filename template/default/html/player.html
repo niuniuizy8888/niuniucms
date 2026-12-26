@@ -83,7 +83,7 @@
                                                 <div class="flex flex-row gap-1 items-center">
                                                     <div class="w-6 h-6 flex justify-center items-center">
                                                         <img alt=""  width="21" height="20" loading="lazy" src="{$path_tpl}images/playsource.svg" style="padding-right: 2px;"></div>
-                                                        <span class="whitespace-nowrap text-sm">{$p.name}</span>
+                                                        <span class="whitespace-nowrap text-sm">{h:$p.name}</span>
                                                 </div>
                                             </a>{/if}
 
@@ -168,7 +168,7 @@
                                             <div class="flex flex-row gap-1 items-center">
                                                 <div class="w-6 h-6 flex justify-center items-center">
                                                 <img alt=""  width="21" height="20" loading="lazy" src="{$path_tpl}images/playsource.svg" style="padding-right: 2px;"></div><span
-                                                    class="whitespace-nowrap text-sm">{$v.name}</span>
+                                                    class="whitespace-nowrap text-sm">{h:$v.name}</span>
                                             </div>
                                         </a>{/if}
                                        {/loop}	

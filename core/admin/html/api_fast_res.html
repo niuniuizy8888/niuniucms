@@ -31,11 +31,5 @@
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 <?php if (!empty($post_params)) { ?>
-<script>
-setTimeout(function () {
-    var form = document.getElementById('fastdb-next-form');
-    /* 表单内有 id="submit" 的按钮，会遮蔽 form.submit 方法，必须走原型调用 */
-    form && HTMLFormElement.prototype.submit.call(form);
-}, 1000);
-</script>
+<script src="/static/js/admin/api-fast-res.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/api-fast-res.js');?>"></script>
 <?php } ?>

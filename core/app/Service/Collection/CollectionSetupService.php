@@ -155,7 +155,32 @@ class CollectionSetupService
         return $out;
     }
 
-    public static function apply(string $id, array $choices, string $player, string $run, bool $canCreate, string $kind, ?string $playerName = null): array
+    /**
+     * 合并本次确认的播放器设置，返回新的播放器表。
+     * 没有「设置」权限（$canManageSet=false）时，已有播放器一个字段都不改：向导会把当前名称原样带回，
+     * 名称没变就放行，改名或换成官方播放器则抛错，由调用方回滚整次保存。
+     */
+    private static function mergePlayer(array $players, string $key, array $source, string $player, ?string $playerName, bool $canManageSet): array
+    {
+        $currentName = self::playerDisplayName($players, $key);
+        $displayName = $playerName ?? $currentName;
+        $exists = !empty($players[$key]);
+        if (!$canManageSet) {
+            if ($player === 'official' || ($exists && $displayName !== $currentName)) throw new \RuntimeException('修改已有播放器需要「设置」权限，请保留原播放器和名称，或联系管理员');
+            if ($exists) return $players;
+        }
+        if ($player === 'official' || !$exists) {
+            $players[$key]=['status'=>'1','from'=>$key,'show'=>$displayName,'des'=>$displayName,'target'=>'_self','ps'=>'1','parse'=>$player === 'official' ? $source['player'] : '', 'prefer_external'=>$player === 'official' ? 1 : 0, 'sort'=>'1000','tip'=>'无需安装任何插件'];
+        } elseif ($playerName !== null) {
+            // 仅改显示名称时保留解析地址、标识、排序及其他自定义属性。
+            $players[$key]['show'] = $displayName;
+            $players[$key]['des'] = $displayName;
+        }
+        return $players;
+    }
+
+    /** @param bool|null $canManageSet 能否改动已有播放器和启用官方播放器；null 时按当前管理员判断，见 ApiSourceService::canManagePlayers() */
+    public static function apply(string $id, array $choices, string $player, string $run, bool $canCreate, string $kind, ?string $playerName = null, ?bool $canManageSet = null): array
     {
         $plan = $_SESSION['collection_plans'][$id] ?? null;
         if (!$plan || $plan['expires'] < time() || $plan['kind'] !== $kind || ($kind === 'source' && !isset($plan['source_state'])) || ($plan['model'] === 0 && empty($plan['video']))) throw new \RuntimeException('预览已过期，请重新打开向导');
@@ -168,6 +193,12 @@ class CollectionSetupService
         }
         if (!$selected) throw new \RuntimeException('请至少选择一个分类');
         $source = $plan['source']; $key = $plan['key'];
+        $canManageSet = ApiSourceService::canManagePlayers($canManageSet);
+        if ($kind === 'source' && $plan['model'] === 0 && !$canManageSet) {
+            // 官方播放器会优先于全站弹幕播放器，default 是全站兜底播放器，两者都归「设置」权限
+            if ($player === 'official') throw new \RuntimeException('启用官方播放器需要「设置」权限，请选择保留现有播放器或联系管理员');
+            if ('default' === strtolower((string)$key)) throw new \RuntimeException('编码 default 是全站默认播放器，需要「设置」权限才能配置');
+        }
         if ($kind === 'source' && !empty($plan['video'])) {
             $currentPaths = VideoCategoryCatalog::paths(VideoCategoryCatalog::categories((string)$source['api'], true));
             foreach ($selected as $sid => $_) {
@@ -268,14 +299,7 @@ class CollectionSetupService
                     $bound++;
                 }
                 if ($plan['model'] === 0) {
-                    $displayName = $playerName ?? self::playerDisplayName($values['vodplayer'], $key);
-                    if ($player === 'official' || empty($values['vodplayer'][$key])) {
-                        $values['vodplayer'][$key]=['status'=>'1','from'=>$key,'show'=>$displayName,'des'=>$displayName,'target'=>'_self','ps'=>'1','parse'=>$player === 'official' ? $source['player'] : '', 'prefer_external'=>$player === 'official' ? 1 : 0, 'sort'=>'1000','tip'=>'无需安装任何插件'];
-                    } elseif ($playerName !== null) {
-                        // 仅改显示名称时保留解析地址、标识、排序及其他自定义属性。
-                        $values['vodplayer'][$key]['show'] = $displayName;
-                        $values['vodplayer'][$key]['des'] = $displayName;
-                    }
+                    $values['vodplayer'] = self::mergePlayer($values['vodplayer'], (string)$key, (array)$source, $player, $playerName, $canManageSet);
                 }
                 foreach ($values as $k=>$value) {
                     $s=$pdo->prepare("REPLACE INTO `{$prefix}kv` (k,v) VALUES (?,?)");

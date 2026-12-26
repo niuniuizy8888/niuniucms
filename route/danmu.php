@@ -37,7 +37,8 @@ switch($action){
             echo json_html_safe(array('code' => 0, 'msg' => '弹幕功能已关闭'));
             exit;
         }
-        if (!\App\Service\System\ThrottleService::check('danmu_token', (string)(_SERVER('ip') ?: ip()), 30, 60)) {
+        $throttleIp = function_exists('ip_rate_bucket') ? ip_rate_bucket((string)(_SERVER('ip') ?: ip())) : (string)(_SERVER('ip') ?: ip()); // IPv6 按 /64 归并
+        if (!\App\Service\System\ThrottleService::check('danmu_token', $throttleIp, 30, 60)) {
             header('Content-Type: application/json; charset=utf-8');
             echo json_html_safe(array('code' => 0, 'msg' => '操作过于频繁，请稍后再试'));
             exit;

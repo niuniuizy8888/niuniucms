@@ -83,7 +83,7 @@ if ($json) {
     $conf['api_on'] ? message(0, $api_json) : (http_response_code(403) and message(-1, lang('closed')));
 } else {
     // player_urls JSON（PlayService 已由 json_html_safe 开启 JSON_HEX_TAG|AMP|APOS|QUOT，此处兜底防空并兼容旧钩子覆写）
-    $play_json_safe = str_replace(array('</', '<!--'), array('<\/', '<\!--'), (string)($play_json ?: '[]'));
+    $play_json_safe = str_replace(array('</', '<!--'), array('<\/', '\u003C!--'), (string)($play_json ?: '[]'));
     // 弹幕发送 CSRF token（游客 UA 绑定；danmu.html 的 beforeEmit 携带校验，审计修复）
     // ⚠ 审查修复轮 D（整页缓存配套）：匿名流量（uid=0）恒下发空串——游客 token 是按 UA 派生的
     // （bull_token_set(0,·) 内 md5(User-Agent)），共享缓存页里烧进去的 token 只对「生成该页的 UA」

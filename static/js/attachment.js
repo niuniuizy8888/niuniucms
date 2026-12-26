@@ -1,7 +1,14 @@
 /* Attachment management: bounded work, durable progress, explicit retention. */
 document.addEventListener('DOMContentLoaded', function () {
  'use strict';
- const $ = id => document.getElementById(id), boot = JSON.parse($('attachmentBoot').textContent);
+ const $ = id => document.getElementById(id);
+ // 两个表单只由按钮驱动：按回车、Ctrl+Enter 或 Alt+S 都不能触发浏览器原生提交，否则整页刷新，未保存的输入全部丢失。
+ // 必须写 onsubmit 属性：app.js 的快捷键走 jQuery trigger('submit')，它只调用 jQuery 处理器和 onsubmit，
+ // 不会触发 addEventListener 的监听；没有被拦下就直接执行 form.submit()。
+ ['storageForm','syncForm'].forEach(id => {
+  $(id).onsubmit = event => { event.preventDefault(); return false; };
+ });
+ const boot = JSON.parse($('attachmentBoot').textContent);
  const modalElement = $('syncModal'), modal = new bootstrap.Modal(modalElement);
  const referenceElement=$('referenceModal'),referenceModal=new bootstrap.Modal(referenceElement);let referenceId=0;
  const form = $('syncForm'); let data = boot.data, page = 1, step = 1, current = null, visible = false, ticking = false, timer = null, selected = [], indexOnly = false, creating = false;

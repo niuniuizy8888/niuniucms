@@ -146,10 +146,14 @@ class ApiBindService
     public static function autoBindAll(string $code, string $api): array
     {
         $conf = _SERVER('conf');
-        $api = $conf['api'][$code]['api'] ?? $api;
+        $hasStored = isset($conf['api'][$code]['api']) && '' !== (string)$conf['api'][$code]['api'];
+        $api = $hasStored ? (string)$conf['api'][$code]['api'] : $api;
         
         if (empty($code) || empty($api)) {
             return ['success' => false, 'msg' => '参数不完整'];
+        }
+        if (!$hasStored && '' === ApiSourceService::resolveUrl($api, false)) {
+            return ['success' => false, 'msg' => '采集源地址必须为 http/https 协议'];
         }
         $model = CollectionCategoryService::sourceModel($code, $conf);
         if ($model !== null && $model !== 0) return ['success' => false, 'msg' => '采集源类型不符，请在文章采集中绑定分类'];

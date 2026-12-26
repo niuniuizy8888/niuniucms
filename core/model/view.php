@@ -373,11 +373,13 @@ function rep_vars($s)
  * 修复 {if:$conf.db} 之类「`.db` 被当成字符串拼接未定义常量」导致的 500 fatal——现编译为
  * `$conf['db']`（再经作用域改写/脱敏 + 保存/渲染内容闸的凭据键闸统一处置）。
  * 仅对非字符串分段匹配 `$变量(.标识符)+`：不触及字符串字面量、`$a.'str'`、`$a.$b` 等。
+ * 后面跟着 `(` 的整段不转：`$v.count('x')` 一旦变成 `$v['count']('x')`，词法闸按函数名 count 放行的写法就成了动态调用。
+ * 用占有量词，避免回溯后只转前半截（`$v['coun']t('x')`）。
  */
 function rep_dot($s)
 {
     return \App\Service\System\LexicalSafetyService::rewriteNonStringPhp((string)$s, function ($chunk) {
-        return preg_replace_callback('#\$[a-zA-Z_]\w*(?:\.[a-zA-Z0-9_]+)+#', function ($m) {
+        return preg_replace_callback('#\$[a-zA-Z_]\w*+(?:\.[a-zA-Z0-9_]++)++(?!\s*\()#', function ($m) {
             $parts = explode('.', $m[0]);
             $base = array_shift($parts);
             return $base . implode('', array_map(function ($v) {

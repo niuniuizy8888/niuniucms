@@ -1,7 +1,7 @@
 # 牛牛CMS 安全审查 M-4：插件目录禁止直接执行脚本（Apache 2.2 / 2.4 通用）
 # 插件 PHP（hook/*.php、setting.php、install.php、bootstrap.php、route/*.php）只经 plugin.php / 后台入口 include 执行，
 # 不需要也不允许 URL 直访；插件公开静态资源目录不受影响。
-# 插件的服务端模板源 plugins/<插件>/template/ 由本文件末尾规则统一禁止直访。
+# 插件的服务端模板源（plugins/<插件>/ 下的 template、hook、overwrite、view/html）由本文件末尾规则统一禁止直访。
 <FilesMatch "(?i)(^conf\.json$|\.(php\d*|phtml|phar|pht|phps|cgi|pl|py|sh|asp|aspx|jsp|shtml)(\.|$))">
     <IfModule mod_authz_core.c>
         Require all denied
@@ -18,15 +18,15 @@
     </IfModule>
 </FilesMatch>
 
-# 插件服务端模板源统一禁止直访（第三方插件不用各自放 .htaccess）
+# 插件服务端模板源统一禁止直访（第三方插件不用各自放 .htaccess）；公开的播放器页 plugins/<插件>/player/ 不受影响
 # Apache 2.4：<If> + Require（需 AllowOverride AuthConfig）；Apache 2.2 回退 mod_alias RedirectMatch 404（需 AllowOverride FileInfo）。
 <IfModule mod_authz_core.c>
-    <If "%{REQUEST_URI} =~ m#/plugins/[^/]+/template/#i">
+    <If "%{REQUEST_URI} =~ m#/plugins/[^/]+/(?:template|hook|overwrite|view/html)/#i">
         Require all denied
     </If>
 </IfModule>
 <IfModule !mod_authz_core.c>
     <IfModule mod_alias.c>
-        RedirectMatch 404 (?i)/plugins/[^/]+/template/
+        RedirectMatch 404 (?i)/plugins/[^/]+/(?:template|hook|overwrite|view/html)/
     </IfModule>
 </IfModule>

@@ -162,7 +162,7 @@
                 <p class="text-muted mt-3">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="me-1"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
                     云端替换通知由官方商店统一下发，点击对应行「一键替换」即可直接更新本站数据库。
-                    <a class="ms-2" href="<?php echo url('api-store_replacements', array(), TRUE);?>" target="_blank">查看完整历史记录</a>
+                    <a class="ms-2" href="<?php echo url('api-store_replacements', array(), TRUE);?>" target="_blank" rel="noopener noreferrer">查看完整历史记录</a>
                 </p>
                 <?php } else { ?>
                 <div class="empty-state">
@@ -175,18 +175,5 @@
         </div>
     </div>
 </div>
-<script>
-(function(){
-    var box = document.getElementById('repFilter');
-    if (!box) return;
-    box.addEventListener('input', function(){
-        var kw = this.value.trim().toLowerCase();
-        var rows = document.querySelectorAll('tr.rep-row');
-        for (var i = 0; i < rows.length; i++) {
-            var hit = kw === '' || (rows[i].getAttribute('data-rep') || '').indexOf(kw) !== -1;
-            rows[i].style.display = hit ? '' : 'none';
-        }
-    });
-})();
-</script>
+<script src="/static/js/admin/set-rep.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/set-rep.js');?>"></script>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>

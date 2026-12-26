@@ -50,7 +50,7 @@
                     </div>
                     <div class="toolbar-group">
                         <label>关键词</label>
-                        <input type="text" class="form-control" placeholder="搜索视频名称…" name="keyword" value="<?php if(!empty($keyword)) { ?><?php echo htmlspecialchars((string)$keyword, ENT_QUOTES, 'UTF-8', false);?><?php } ?>" style="min-width:160px;">
+                        <input type="text" class="form-control" placeholder="搜索视频名称…" name="keyword" value="<?php if(!empty($keyword)) { echo xn_h((string)$keyword); } ?>" style="min-width:160px;">
                     </div>
                     <div class="toolbar-group" style="align-self:flex-end;">
                         <div class="d-flex gap-2">
@@ -107,7 +107,7 @@
                                 <td>
                                     <?php if(($_video['sticky'] ?? 0) > 0) { ?><span class="badge bg-danger me-1">荐</span><?php } ?>
                                     <?php $_status = intval($_video['status'] ?? 0); if (0 === $_status) { ?>
-                                    <a class="fw-semibold" target="_blank" href="<?php echo ($conf['url_rewrite_on'] < 2 ? '../' : ''),htmlspecialchars($_video['url'], ENT_QUOTES, 'UTF-8'); ?>"><?php echo htmlspecialchars((string)$_video['name'], ENT_QUOTES, 'UTF-8', false);?></a>
+                                    <a class="fw-semibold" target="_blank" rel="noopener noreferrer" href="<?php echo ($conf['url_rewrite_on'] < 2 ? '../' : ''),htmlspecialchars($_video['url'], ENT_QUOTES, 'UTF-8'); ?>"><?php echo htmlspecialchars((string)$_video['name'], ENT_QUOTES, 'UTF-8', false);?></a>
                                     <?php } else { // 未发布的前台打不开，改为进编辑页 ?>
                                     <a class="fw-semibold" href="<?php echo url('vod-update', array('vid' => $_video['vid']), TRUE); ?>"><?php echo htmlspecialchars((string)$_video['name'], ENT_QUOTES, 'UTF-8', false);?></a>
                                     <?php } ?>
@@ -130,7 +130,7 @@
                                     <?php if($_video['tag']){?>
                                     <div class="tags">
                                         <?php foreach($_video['tag_fmt'] as $key => $_tag) { ?>
-                                        <span class="tag"><a target="_blank" href="<?php echo ($conf['url_rewrite_on'] < 2 ? '../' : ''),url($conf['route']['tag'].'-'.$key, '', 2);?>"><?php echo htmlspecialchars((string)$_tag, ENT_QUOTES, 'UTF-8', false);?></a></span>
+                                        <span class="tag"><a target="_blank" rel="noopener noreferrer" href="<?php echo ($conf['url_rewrite_on'] < 2 ? '../' : ''),url($conf['route']['tag'].'-'.$key, '', 2);?>"><?php echo htmlspecialchars((string)$_tag, ENT_QUOTES, 'UTF-8', false);?></a></span>
                                         <?php }?>
                                     </div>
                                     <?php }?>
@@ -140,7 +140,7 @@
                                 <td class="text-center">
                                     <div class="d-flex gap-1 justify-content-center">
                                         <a class="icon-btn" title="编辑" href="<?php echo url('vod-update',array('vid'=>$_video['vid']),true);?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></a>
-                                        <a class="icon-btn danger del-one" title="删除" href="javascript:void(0);" data-vid="<?php echo $_video['vid'];?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></a>
+                                        <a class="icon-btn danger del-one" title="删除" href="#" data-vid="<?php echo $_video['vid'];?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></a>
                                         <button class="btn btn-sm btn-secondary" data-bs-toggle="modal" data-bs-target="#input-modal<?php echo $_video['vid']; ?>" type="button">推荐</button>
                                     </div>
                                 </td>
@@ -215,98 +215,9 @@
 
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 
-<script>
-$('.mod-button button').each(function () {
-    var modal_url = $(this).attr('data-modal-url');
-    if (url_rewrite_on < 2) $(this).attr('data-modal-url', '../' + modal_url);
-});
-
-var jconfirm = $("#confirm");
-var jbatch = $("#batch_submit");
-var jbatchAction = $("#batch_action");
-var jvodlist = $('#vodlist');
-var jcheckall = $('.checkall');
-function vodRowCheckboxes() {
-    return jvodlist.find('input[name="delete"]');
-}
-function selectedVodIds() {
-    return vodRowCheckboxes().filter(function(){ return this.checked; }).map(function(){ return $(this).val(); }).get();
-}
-function sendVodBatchRequest(ids, action) {
-    $.xpost(xn.url('vod-batch', '', true), {ids: ids.join(','), batch_action: action, safe_token: '<?php echo $safe_token; ?>'}, function (code, message) {
-        if (code == 0) {
-            if (window.showToast) window.showToast(message || '批量操作成功', 'success');
-            window.setTimeout(function(){ window.location.reload(); }, 650);
-        } else {
-            $.alert(message);
-        }
-    });
-}
-function executeVodBatch(action) {
-    var ids = selectedVodIds();
-    if(ids.length < 1) { window.showToast("<?php echo lang('please_check_delete_vod');?>", 'warning'); return; }
-    if(action == 'delete') {
-        window.nnConfirm({
-            title: '确认批量删除视频？',
-            message: '已勾选 ' + ids.length + ' 部视频，' + <?php echo json_encode((string)lang('vod_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>,
-            tone: 'danger',
-            confirmText: '删除所选 (' + ids.length + ')'
-        }, function () {
-            sendVodBatchRequest(ids, action);
-        });
-        return;
-    }
-    sendVodBatchRequest(ids, action);
-}
-jconfirm.on('click', function(){ executeVodBatch('delete'); });
-jbatch.on('click', function () {
-    var action = jbatchAction.val();
-    if(!action) { window.showToast('请选择批量操作', 'warning'); return; }
-    executeVodBatch(action);
-});
-$('body').on('click', 'a.del-one', function(){
-    var vid = $(this).data('vid'), jtr = $(this).parents('tr');
-    window.nnConfirm({
-        title: '确认删除视频？',
-        message: <?php echo json_encode((string)lang('vod_delete_confirm'), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?>,
-        tone: 'danger',
-        confirmText: '确认删除'
-    }, function () {
-        $.xpost(xn.url('vod-del', '', true), {vid: vid, safe_token: '<?php echo $safe_token??''; ?>'}, function(code, message){
-            if(code == 0){
-                if (window.showToast) window.showToast('已移入回收站', 'success');
-                jtr.fadeOut(160, function(){
-                    jtr.remove();
-                    syncBatchBar();
-                    if (jvodlist.find('tr').length === 0) window.location.reload();
-                });
-            } else { $.alert(message); }
-        });
-    });
-    return false;
-});
-
-/* 批量浮条联动（v6.3） */
-function syncBatchBar() {
-    var ids = selectedVodIds();
-    var jrows = vodRowCheckboxes();
-    var total = jrows.length;
-    $('#batchCount').text(ids.length);
-    $('#batchBar').toggleClass('show', ids.length > 0);
-    jcheckall.prop('disabled', total === 0);
-    jcheckall.prop('checked', total > 0 && ids.length === total);
-    jcheckall.prop('indeterminate', ids.length > 0 && ids.length < total);
-}
-jvodlist.on('change', 'input[name="delete"]', syncBatchBar);
-jcheckall.on('change', function () {
-    if (this.disabled) return;
-    vodRowCheckboxes().prop('checked', this.checked);
-    syncBatchBar();
-});
-$('#batch_cancel').on('click', function () {
-    vodRowCheckboxes().prop('checked', false);
-    jcheckall.prop('checked', false).prop('indeterminate', false);
-    syncBatchBar();
-});
-syncBatchBar();
-</script>
+<script id="nnPageBoot" type="application/json"><?php echo json_encode([
+    'safe_token' => (string)($safe_token ?? ''),
+    'msg_none_selected' => (string)lang('please_check_delete_vod'),
+    'msg_delete_confirm' => (string)lang('vod_delete_confirm'),
+], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/vod-list.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/vod-list.js');?>"></script>

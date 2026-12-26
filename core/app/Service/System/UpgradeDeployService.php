@@ -293,6 +293,14 @@ class UpgradeDeployService
             if (!is_string($raw)) continue;
             $rel = ltrim(trim(str_replace('\\', '/', $raw)), '/');
             if ($rel === '') continue;
+            $badSeg = false;
+            foreach (explode('/', $rel) as $_seg) {
+                if ($_seg === '' || $_seg === '.' || $_seg === '..' || rtrim($_seg, '. ') !== $_seg) {
+                    $badSeg = true;
+                    break;
+                }
+            }
+            if ($badSeg) continue;
             $lower = strtolower($rel);
             if (isset($seen[$lower]) || isset($stageMap[$lower]) || isset($excludeFiles[$lower])) continue;
             $skip = false;
@@ -333,7 +341,7 @@ class UpgradeDeployService
             $cursor = $destReal;
             $segFailed = false;
             foreach ($segments as $i => $seg) {
-                if ($seg === '' || $seg === '.' || $seg === '..') {
+                if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) {
                     $blockedCount++;
                     if (count($blocked) < 20) $blocked[] = $rel . '（非法路径段）';
                     $segFailed = true;
@@ -387,7 +395,7 @@ class UpgradeDeployService
             $cursor = $destReal;
             $segFailed = false;
             foreach ($segments as $seg) {
-                if ($seg === '' || $seg === '.' || $seg === '..') {
+                if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) {
                     $blockedCount++;
                     if (count($blocked) < 20) $blocked[] = $delRel . '（非法路径段）';
                     $segFailed = true;

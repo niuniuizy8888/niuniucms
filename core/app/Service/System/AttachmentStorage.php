@@ -115,7 +115,7 @@ class AttachmentStorage
             if (strlen($c[$k]) > 400) throw new \InvalidArgumentException('图片访问地址过长');
             if ($c[$k] !== '' && !self::validPublicBase($c[$k])) throw new \InvalidArgumentException('图片访问地址应为完整 HTTP(S) 地址，不带参数或 HTML 特殊字符');
         }
-        if ($c['host'] !== '' && (!preg_match('/^[a-z0-9.-]+$/iD', $c['host']) || strlen($c['host']) > 253)) throw new \InvalidArgumentException('FTP 主机请填写域名或 IPv4 地址，不带协议和目录');
+        if ($c['host'] !== '' && (!preg_match('/^[a-z0-9.-]+$/iD', $c['host']) || !outbound_host_shape_ok($c['host']) || strlen($c['host']) > 253)) throw new \InvalidArgumentException('FTP 主机请填写域名或 IPv4 地址，不带协议和目录');
         if (preg_match('~[\x00-\x1f\\\\]|(?:^|/)\.\.(?:/|$)~', $c['directory'])) throw new \InvalidArgumentException('FTP 上传目录无效');
         if (strlen($c['directory']) > 300 || strlen($c['user']) > 255 || preg_match('/[\r\n\x00]/', $c['user'] . $c['password'])) throw new \InvalidArgumentException('FTP 参数无效');
         if ($c['backend'] === 'ftp') self::requireFtp($c);
@@ -260,9 +260,11 @@ class AttachmentStorage
 
     private static function ftpPinnedResolve(array $c): array
     {
-        $host = trim((string)($c['host'] ?? ''), '[]');
+        $rawHost = strtolower((string)($c['host'] ?? ''));
+        $host = trim($rawHost, '[]');
         $port = (int)($c['port'] ?? 21);
-        if ($host === '' || $port < 1 || $port > 65535) {
+        // 旧版本存下的设置没有经过现在的主机名检查，拼进 CURLOPT_RESOLVE 之前要再查一次
+        if ($host === '' || !outbound_host_shape_ok($rawHost) || $port < 1 || $port > 65535) {
             throw new \RuntimeException('FTP 主机或端口无效');
         }
         $ips = function_exists('outbound_host_ips') ? outbound_host_ips($host) : false;

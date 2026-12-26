@@ -50,7 +50,7 @@ class RouteMetaService
         // throttle：限流
         if (!empty($rules['throttle']) && 'POST' === $method) {
             $t = $rules['throttle'];
-            $key = (string)(_SERVER('ip') ?: (function_exists('ip') ? ip() : ''));
+            $key = function_exists('ip_rate_bucket') ? ip_rate_bucket((string)(_SERVER('ip') ?: ip())) : (string)(_SERVER('ip') ?: ip()); // IPv6 按 /64 归并
             if (!\App\Service\System\ThrottleService::check(
                 (string)($t['scene'] ?? 'route'),
                 $key,

@@ -21,23 +21,4 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var jform = $('#form');
-jform.on('submit', function() {
-    jform.reset();
-    var jthis = $(this);
-    var jsubmit = jthis.find('#submit');
-    jsubmit.button('loading');
-    var postdata = jform.serialize();
-    $.xpost(jform.attr('action'), postdata, function(code, message, res) {
-        jsubmit.button('reset');
-        if(code == 0) {
-            $.alert(message);
-            var navUrl = (res && res.jump_url && window.nnSafeNav) ? window.nnSafeNav(String(res.jump_url)) : '';
-            if (navUrl) { setTimeout(function() { window.location.href = navUrl; }, 2500); }
-        }
-        else { $.alert(message || '升级失败'); }
-    });
-    return false;
-});
-</script>
+<script src="/static/js/admin/set-upgrade.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/set-upgrade.js');?>"></script>

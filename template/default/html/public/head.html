@@ -3,7 +3,7 @@
         <div class="gap-y-2 flex-col w-full md:flex-row flex">
             <div class="flex-1 flex gap-x-2 md:justify-between">
                 <a href="{h:$nncms.path}" class="flex justify-between w-24 md:w-28 items-center" id="logo">
-                    <img decoding="async" alt="{$nncms.site_name}" width="141" height="39" src="{$path_tpl}images/logo.png" class="transition-transform duration-300 hover:scale-105">
+                    <img decoding="async" alt="{h:$nncms.site_name}" width="141" height="39" src="{$path_tpl}images/logo.png" class="transition-transform duration-300 hover:scale-105">
                 </a>
 
                 <div class="items-center flex flex-1 md:flex-none">
@@ -16,7 +16,7 @@
                                 <form class="search_form flex-1" onsubmit="return handleSearch(this)" role="search" data-rewrite="{$conf.url_rewrite_on}" data-search="{$search_url}">
                                     <label for="searchInput" class="sr-only">搜索影视内容</label>
                                     <div class="relative flex-1">
-                                        <input id="searchInput" placeholder="请输入要搜索的关键词" maxlength="20" class="search-expand border-0 text-white rounded-full pl-10 md:pl-4 md:pr-10 pr-4 py-2 focus:outline-none w-full md:w-60 header-search-input-desktop text-[14px] search-field bg-[var(--bg-overlay)]/70 backdrop-blur-sm transition-all duration-300 focus:ring-2 focus:ring-[var(--color-primary)] focus:bg-[var(--bg-overlay)]" name="keyword" autocomplete="off" type="text" value="{if:isset($keyword)}{$keyword}{/if}">
+                                        <input id="searchInput" placeholder="请输入要搜索的关键词" maxlength="20" class="search-expand border-0 text-white rounded-full pl-10 md:pl-4 md:pr-10 pr-4 py-2 focus:outline-none w-full md:w-60 header-search-input-desktop text-[14px] search-field bg-[var(--bg-overlay)]/70 backdrop-blur-sm transition-all duration-300 focus:ring-2 focus:ring-[var(--color-primary)] focus:bg-[var(--bg-overlay)]" name="keyword" autocomplete="off" type="text" value="{if:isset($keyword)}{h:$keyword}{/if}">
                                         <button type="submit" aria-label="搜索" class="absolute inset-y-0 left-3 flex items-center justify-center md:hidden">
                                             <img decoding="async" alt="search" loading="lazy" width="20" height="20" class="search-icon-img hover:text-[var(--color-primary)] transition-colors duration-200" src="{$path_tpl}images/search.png">
                                         </button>

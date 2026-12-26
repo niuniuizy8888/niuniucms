@@ -99,7 +99,7 @@ class QueryBuilder
      *    症状是栏目列表恒为空、前台导航空白）；`link.rank` 同雷，故 `tbl.col` 两段也各自引用。
      *  · `tbl.col` 点号形态 → 两段各自引用。
      *  · 其余表达式形态（`COUNT(*) AS n`、`GROUP_CONCAT(vid) as vids`、`*`）→ 原样直出，
-     *    安全边界是 select() 的字面量白名单（禁引号/反引号/分号/注释）。
+     *    安全边界是 select() 的写法白名单（PdoDriver::isSafeColumnExpr）。
      * @param string $col 已经过 select() 白名单校验的列/表达式
      * @return string 可直接拼入 SELECT 的片段
      */
@@ -114,8 +114,8 @@ class QueryBuilder
 
     /**
      * 设置 SELECT 列清单（覆盖默认的 ['*']；DbTableRepository 会记 sql_star_select 日志劝退 *）。
-     * 宽松标识符校验：仅允许字母数字下划线星号括号逗号点空格，且再拒 -- /\* # ; 注释与分号——
-     * 因此函数形态列（COUNT(*) AS total）合法、任何引号/反引号注入被拒（InvalidArgumentException）。
+     * 每个元素必须是 PdoDriver::isSafeColumnExpr() 列出的写法：`*`、`tbl.*`、列名、六种聚合（COUNT(*) AS total 等）
+     * 及其别名；其他函数、一个字符串里写多列、裸 DISTINCT 都抛异常。
      * 拼入 SQL 前由 qiColumn() 分流：纯列名/`tbl.col` 加方言引号（保留字列必需，见 qiColumn 注释），
      * 表达式形态原样直出——安全边界仍是本校验。
      * @param array $columns 列表达式字符串数组
@@ -124,12 +124,8 @@ class QueryBuilder
      */
     public function select(array $columns = ['*'])
     {
-        // 宽松安全校验：允许函数/别名（COUNT(*) AS total），拒绝反引号/分号/引号/注释及子查询危险关键字
         foreach ($columns as $col) {
-            if (!is_string($col) || !preg_match('#^[a-zA-Z0-9_*(),. ]+$#', $col)
-                || preg_match('~(--|/\*|#|;)~', $col)
-                || substr_count($col, '(') !== substr_count($col, ')')
-                || preg_match('/\b(?:SELECT|FROM|WHERE|UNION|JOIN|INTO|SLEEP|BENCHMARK|INFORMATION_SCHEMA|PG_SLEEP)\b/i', $col)) {
+            if (!is_string($col) || !PdoDriver::isSafeColumnExpr($col)) {
                 throw new \InvalidArgumentException("Invalid select column: " . (is_string($col) ? $col : gettype($col)));
             }
         }
@@ -142,8 +138,9 @@ class QueryBuilder
      * 双白名单口径（§二.3）：列名必须匹配 ^[a-zA-Z_][a-zA-Z0-9_]*$，违规**抛异常**（fail-fast）；
      * 操作符不在 OPERATORS 白名单时**静默降级为 '='**（fail-safe，不抛）。
      * @param string $column 列名（严格标识符，不接受 tbl.col）
-     * @param string $operator 三参形态为比较操作符；**两参形态 where(col, value) 时本参数即值**，操作符取 '='
-     * @param mixed $value 绑定值；传 null 走两参形态语义
+     * @param string $operator 三参形态为比较操作符（含 `IS NULL` / `IS NOT NULL`）；
+     *                         **两参形态 where(col, value) 时本参数即值**，操作符取 '='，值写成 'IS NOT NULL' 也只是普通字符串
+     * @param mixed $value 绑定值；null 表示判空（'!=' / '<>' 为非空），也可用 whereNull() / whereNotNull()
      * @return $this 链式
      * @throws \InvalidArgumentException 列名非法
      */
@@ -154,11 +151,6 @@ class QueryBuilder
             throw new \InvalidArgumentException("Invalid where column: " . $column);
         }
         if (func_num_args() === 2) {
-            $opCheck = is_string($operator) ? strtoupper(trim($operator)) : '';
-            if ($opCheck === 'IS NULL' || $opCheck === 'IS NOT NULL') {
-                $this->wheres[] = [$column, $opCheck, null, 'RAW' => $this->qi($column) . ' ' . $opCheck];
-                return $this;
-            }
             $value = $operator;
             $operator = '=';
         }
@@ -193,6 +185,26 @@ class QueryBuilder
         }
         $this->wheres[] = [$column, $opUpper, $value];
         return $this;
+    }
+
+    /**
+     * 追加 `col IS NULL` 条件
+     * @return $this 链式
+     * @throws \InvalidArgumentException 列名非法
+     */
+    public function whereNull(string $column)
+    {
+        return $this->where($column, 'IS NULL', null);
+    }
+
+    /**
+     * 追加 `col IS NOT NULL` 条件
+     * @return $this 链式
+     * @throws \InvalidArgumentException 列名非法
+     */
+    public function whereNotNull(string $column)
+    {
+        return $this->where($column, 'IS NOT NULL', null);
     }
 
     /**
@@ -472,7 +484,7 @@ class QueryBuilder
     public function groupBy(string ...$columns)
     {
         foreach ($columns as $col) {
-            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_.]*$#D', $col)) {
+            if (!preg_match('#^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?$#D', $col)) {
                 throw new \InvalidArgumentException("Invalid groupBy column: $col");
             }
         }
@@ -827,7 +839,13 @@ class QueryBuilder
         $forUpd = $this->forUpdate;
         $hasGroup = !empty($this->groupBy) || $this->having !== null;
         try {
-            $this->columns = $hasGroup ? ['1 AS _g'] : ['COUNT(*) AS n'];
+            if ($hasGroup) {
+                if ($this->having === null) {
+                    $this->columns = ['1 AS _g'];
+                }
+            } else {
+                $this->columns = ['COUNT(*) AS n'];
+            }
             $this->limit = null;
             $this->offset = null;
             $this->orderBy = [];

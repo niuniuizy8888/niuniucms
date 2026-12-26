@@ -84,7 +84,7 @@ class ThrottleMiddleware implements MiddlewareInterface
      * 判定顺序（enable=FALSE 总开关最先）：
      *  ① 实际执行后台入口且具备后台入口标记 ⇒ 放行；
      *  ② /api.php 机器通道：持**有效 wire 令牌**（hasValidWireToken，hash_equals 恒时）整体豁免限流，
-     *     匿名/错令牌走独立洪水窗口（api_limit/api_window，超限 reason=1）；
+     *     匿名/错令牌先查黑名单(0)，再走独立洪水窗口（api_limit/api_window，超限 reason=1）；
      *  ③ 通用面按序：空 UA(1) → 黑名单(0) → 阶梯惩罚期内直接拒(2，不累加违规) →
      *     爬虫验证失败(5，需 verify_robot) → Session 超限(3) → IP 超限(5)，任一命中进 restrictAccess/deny 落 429。
      * 放行则透传 $handler->handle()；拦截返回 FALSE（上层 run() 收 false ⇒ index.inc.php exit）。
@@ -114,7 +114,7 @@ class ThrottleMiddleware implements MiddlewareInterface
             }
             $adminIpLimit = max(30, (int)($this->config['ip_limit'] ?? 60));
             $adminIpWindow = max(10, (int)($this->config['ip_window'] ?? 60));
-            if ($this->isOverLimit('throttle:adminip:' . $adminIp, $adminIpLimit, $adminIpWindow)) {
+            if ($this->isOverLimit('throttle:adminip:' . $this->getRateBucket($adminIp), $adminIpLimit, $adminIpWindow)) {
                 return $this->restrictAccess(5, $adminIp, 'admin_anon', time());
             }
             return $handler->handle($request);
@@ -134,9 +134,12 @@ class ThrottleMiddleware implements MiddlewareInterface
                 return $handler->handle($request);
             }
             $apiIp = $this->getClientIp();
+            if ($this->config['verify_blacklist'] && $this->inBlacklist($apiIp)) {
+                return $this->restrictAccess(0, $apiIp, 'api', time());
+            }
             $apiLimit = isset($this->config['api_limit']) ? (int)$this->config['api_limit'] : 30;
             $apiWindow = isset($this->config['api_window']) ? (int)$this->config['api_window'] : 600;
-            if ($this->isOverLimit('throttle:apiip:' . $apiIp, $apiLimit, $apiWindow)) {
+            if ($this->isOverLimit('throttle:apiip:' . $this->getRateBucket($apiIp), $apiLimit, $apiWindow)) {
                 return $this->restrictAccess(1, $apiIp, 'api', time());
             }
             return $handler->handle($request);
@@ -174,7 +177,7 @@ class ThrottleMiddleware implements MiddlewareInterface
         }
         
         // IP 限流
-        if ($this->isOverLimit('throttle:ip:' . $ip, $this->config['ip_limit'], $this->config['ip_window'])) {
+        if ($this->isOverLimit('throttle:ip:' . $this->getRateBucket($ip), $this->config['ip_limit'], $this->config['ip_window'])) {
             return $this->restrictAccess(5, $ip, $sessionId, $now);
         }
         
@@ -231,6 +234,15 @@ class ThrottleMiddleware implements MiddlewareInterface
         }
         return $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
     }
+
+    /**
+     * 计数、违规与惩罚用的归并地址：IPv6 按 /64，否则同一访客换个后缀就能绕过。
+     * 黑名单、内网判断与 DNS 反查针对具体地址，仍用原始 IP。
+     */
+    private function getRateBucket(string $ip): string
+    {
+        return function_exists('ip_rate_bucket') ? ip_rate_bucket($ip) : $ip;
+    }
     
     /**
      * 检查是否超过限流阈值
@@ -286,13 +298,14 @@ class ThrottleMiddleware implements MiddlewareInterface
     {
         if (!function_exists('cache_get')) return 0;
         
-        $expire = (int)cache_get('penalty:' . $ip);
+        $penaltyKey = 'penalty:' . $this->getRateBucket($ip);
+        $expire = (int)cache_get($penaltyKey);
         if ($expire <= $now) return 0;
         
         $max = max(1, (int)$this->config['penalty_max']);
         $wait = $expire - $now;
         if ($wait > $max) {
-            if (function_exists('cache_delete')) cache_delete('penalty:' . $ip);
+            if (function_exists('cache_delete')) cache_delete($penaltyKey);
             return 0;
         }
         
@@ -392,17 +405,14 @@ class ThrottleMiddleware implements MiddlewareInterface
             return $this->deny($reason, $base);
         }
         
-        // 记录违规（24h 窗口，供阶梯惩罚升级）
-        $this->recordViolation($ip, $sessionId, $reason);
-        
         // 阶梯惩罚：base * 6^(违规次数-1)，封顶 penalty_max
-        $violationKey = 'violation:' . $ip;
-        $violations = (int)(function_exists('cache_get') ? cache_get($violationKey) : 0);
+        $bucket = $this->getRateBucket($ip);
+        $violations = $this->recordViolation($bucket);
         $max = max($base, (int)$this->config['penalty_max']);
-        $penaltyTime = (int)min($base * pow(6, max(0, min($violations, 8) - 1)), $max);
+        $penaltyTime = (int)min($base * pow(6, min($violations, 8) - 1), $max);
         
         if (function_exists('cache_set')) {
-            cache_set('penalty:' . $ip, $now + $penaltyTime, $penaltyTime);
+            cache_set('penalty:' . $bucket, $now + $penaltyTime, $penaltyTime);
         }
         
         return $this->deny($reason, $penaltyTime);
@@ -504,14 +514,13 @@ class ThrottleMiddleware implements MiddlewareInterface
     }
     
     /**
-     * 记录违规
+     * 记录一次违规并返回 24 小时内的累计次数（供阶梯惩罚升级）。
+     * 加一与读取是同一次原子操作：此前先读缓存再写回，并发违规互相覆盖，惩罚升不上去。
+     * @return int 累计次数，至少为 1（计数无处可存时按首次处理）
      */
-    private function recordViolation(string $ip, string $sessionId, int $reason): void
+    private function recordViolation(string $bucket): int
     {
-        if (!function_exists('cache_get') || !function_exists('cache_set')) return;
-        
-        $violationKey = 'violation:' . $ip;
-        $count = (int)cache_get($violationKey);
-        cache_set($violationKey, $count + 1, 86400); // 24小时有效
+        if (!class_exists('\\App\\Service\\System\\ThrottleService')) return 1;
+        return \App\Service\System\ThrottleService::hit('mw_viol', 'violation:' . $bucket, 86400) ?? 1;
     }
 }

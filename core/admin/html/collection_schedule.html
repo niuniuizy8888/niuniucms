@@ -11,23 +11,7 @@
   <p class="small text-muted mb-0">已有旧命令时，请替换为上面的新命令。网络中断后再次执行可继续采集，无需一直打开后台页面。</p>
  </div><div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">关闭</button></div>
 </div></div></div>
-<script>
-(function(){
-var code='',modal=document.getElementById('scheduleModal');
-// 从当前页面保留公网协议、端口和安装目录，避免反代传给 PHP 的 Host 丢失端口。
-var base=new URL('.',window.location.href).href.replace(/\/$/,'');
-var token=<?php echo json_encode(api_wire_token('collect'),JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT); ?>;
-// 部分宝塔版本的非 root 任务用 bash -c 单引号包住整条命令；参数用双引号并转义 shell 展开字符。
-function quote(s){return '"'+s.replace(/[\\"$`]/g,'\\$&')+'"';}
-function command(){
- var hours=document.getElementById('scheduleHours').value;
- var endpoint=(base+'/api.php?route=collect&code='+encodeURIComponent(code)+'&h='+hours).replace(/'/g,'%27');
- document.getElementById('scheduleCommand').value='curl -fsSL --connect-timeout 15 --max-time 3600 --max-redirs 10000 -H '+quote('X-NNCMS-Token: '+token)+' '+quote(endpoint);
- document.getElementById('copyScheduleResult').textContent='';
-}
-modal.addEventListener('show.bs.modal',function(e){if(!e.relatedTarget)return;code=e.relatedTarget.dataset.source;document.getElementById('scheduleTitle').textContent=e.relatedTarget.dataset.name+' · 定时采集';command();});
-document.getElementById('scheduleHours').addEventListener('change',command);
-document.getElementById('copySchedule').addEventListener('click',function(){command();var field=document.getElementById('scheduleCommand'),result=document.getElementById('copyScheduleResult');function fallback(){field.select();result.textContent='请按 Ctrl+C 复制';}if(!navigator.clipboard){fallback();return;}navigator.clipboard.writeText(field.value).then(function(){result.textContent='已复制，请替换宝塔中的旧命令';}).catch(fallback);});
-})();
-</script>
+<?php /* 采集列表页引入本文件后还有自己的 #nnPageBoot；这里用单独的 id，否则两个数据块同名，按 id 只能取到前一个 */ ?>
+<script id="nnScheduleBoot" type="application/json"><?php echo json_encode(['collect_token' => api_wire_token('collect')], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/collection-schedule.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/collection-schedule.js');?>"></script>
 <?php } ?>

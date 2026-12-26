@@ -21,7 +21,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
 
     /**
      * SessionHandlerInterface::read 实现 —— **双存储三级取数**（本处理器是会话读取的主入口）：
-     *  1) Redis 快路径：键 'sess_<id>' 命中即取（匿名会话留在 Redis，省一次 MySQL 查询）；
+     *  1) Redis 快路径：键 redisKey($id) 命中即取（匿名会话留在 Redis，省一次 MySQL 查询）；
      *     值经 @unserialize（allowed_classes 为 false，**禁对象还原**，防反序列化 gadget），
      *     不是数组就当未命中继续往下；整段包 try/catch，**Redis 挂了不影响走 MySQL**。
      *  2) MySQL 慢路径：session_read($id) 裸查主行、**不自动建行**（auto-create 会给扫描器留垃圾行）；
@@ -44,7 +44,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
         $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
             try {
-                $val = $redis->get('sess_' . $id);
+                $val = $redis->get($this->redisKey($id));
                 if ($val !== false) {
                     $arr = @unserialize($val, ['allowed_classes' => false]);
                     if (is_array($arr)) {
@@ -238,7 +238,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
             $parsedCur = array();
             if ($redis && \App\Service\Account\SessionService::$loadedFrom === 'redis') {
                 try {
-                    $curVal = $redis->get('sess_' . $id);
+                    $curVal = $redis->get($this->redisKey($id));
                     if ($curVal !== false) {
                         $curArr = @unserialize($curVal, ['allowed_classes' => false]);
                         if (is_array($curArr) && !empty($curArr['data'])) {
@@ -281,7 +281,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
                     'useragent' => _SERVER('HTTP_USER_AGENT') ?? '',
                 ];
                 try {
-                    if ($redis->setex('sess_' . $id, $this->ttl, serialize($all))) {
+                    if ($redis->setex($this->redisKey($id), $this->ttl, serialize($all))) {
                         $g_session = $all;
                         $redisSaved = true;
                     } else {
@@ -314,7 +314,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
         $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
             try {
-                if ($redis->exists('sess_' . $id)) return true;
+                if ($redis->exists($this->redisKey($id))) return true;
             } catch (\Throwable $e) {}
         }
         try {
@@ -349,8 +349,14 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
         return \App\Service\Account\SessionService::gc($maxlifetime);
     }
 
+    /** 会话 ID 对应的 Redis 键：带站点前缀，多站共用一个 Redis 库时互不读写 */
+    private function redisKey(string $id): string
+    {
+        return \App\Service\Account\SessionService::redisKeyPrefix() . $id;
+    }
+
     /**
-     * 删除 Redis 侧匿名会话键 sess_<id>；Redis 不可用或命令异常一律吞掉（销毁正确性由 MySQL 侧
+     * 删除 Redis 侧匿名会话键 redisKey($id)；Redis 不可用或命令异常一律吞掉（销毁正确性由 MySQL 侧
      * 与 Redis TTL 兜底，此处失败不阻断登出流程）。
      * @param string $id 会话 ID
      * @return void
@@ -359,7 +365,7 @@ class DualSessionHandler implements \SessionHandlerInterface, \SessionUpdateTime
     {
         $redis = \App\Service\Account\SessionService::redis();
         if ($redis) {
-            try { $redis->del('sess_' . $id); } catch (\Throwable $e) {}
+            try { $redis->del($this->redisKey($id)); } catch (\Throwable $e) {}
         }
     }
 

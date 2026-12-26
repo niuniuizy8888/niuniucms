@@ -1286,13 +1286,22 @@ class AddonService
         $norm = strtolower(str_replace('\\', '/', $raw));
         while (str_starts_with($norm, './')) $norm = substr($norm, 2);
         if ('' === $norm) return TRUE;
+        foreach (explode('/', rtrim($norm, '/')) as $seg) {
+            if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) return TRUE;
+        }
         // 拒绝任何点文件或点目录段（如 .git/config、.hidden/a.php、.htaccess）
         if (preg_match('#(^|/)\.#', $norm)) return TRUE;
         $base = basename($norm);
         if ('' === $base || '.' === $base[0]) return TRUE;
         $ext = pathinfo($norm, PATHINFO_EXTENSION);
-        if ('php' === $ext) return FALSE;
-        $dangerExt = array('phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx');
+        if ('php' === $ext) {
+            // 仅放行纯 .php 后缀，拒绝含内嵌危险扩展的双扩展名（如 a.phtml.php / a.htaccess.php）
+            return (bool)preg_match('/\.(?:php\d+|phtml|phar|pht|phps|shtml|xht|mhtml|mht|htaccess|user\.ini)\./i', $base);
+        }
+        if (preg_match('/\.(?:php\d*|phtml|phar|pht|phps|shtml|xht|mhtml|mht|htaccess|user\.ini)(?:\.|$)/i', $base)) {
+            return TRUE;
+        }
+        $dangerExt = array('phar', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phps', 'pht', 'shtml', 'xht', 'mhtml', 'mht', 'pl', 'py', 'cgi', 'sh', 'exe', 'jsp', 'asp', 'aspx');
         return in_array($ext, $dangerExt, TRUE);
     }
 
@@ -1401,15 +1410,21 @@ class AddonService
                 return self::fail('插件包 conf.json 声明的目录（' . $pkgConf['dir'] . '）与目标插件（' . $forceDir . '）不一致，已拒绝替换');
             }
         }
-        // 解压后符号链接复检 + 在暂存目录完成代码校验与标志归一，再原子落位（消除生产目录未校验竞态窗口）
+        // 解压后符号链接与落盘文件名复检 + 在暂存目录完成代码校验与标志归一，再原子落位（消除生产目录未校验竞态窗口）
         $stageIter = new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($sourceDir, \FilesystemIterator::SKIP_DOTS),
             \RecursiveIteratorIterator::SELF_FIRST
         );
+        $sourcePrefixLen = strlen(rtrim(str_replace('\\', '/', $sourceDir), '/') . '/');
         foreach ($stageIter as $sf) {
             if ($sf->isLink()) {
                 rmdir_recusive($tmpDir);
                 return self::fail('解压产物包含符号链接，已拒绝');
+            }
+            $relStage = substr(str_replace('\\', '/', $sf->getPathname()), $sourcePrefixLen);
+            if ($sf->isFile() && self::entryBlocked($relStage)) {
+                rmdir_recusive($tmpDir);
+                return self::fail('解压产物包含受限文件，已拒绝: ' . $relStage);
             }
         }
         if (TRUE !== self::verifyAddonDir($sourceDir)) {
@@ -1427,6 +1442,13 @@ class AddonService
             if (is_array($pj)) {
                 $wasEnabled = !empty($pj['enable']);
                 if ($keepFlags) {
+                    $oldVer = trim((string)($pj['version'] ?? ''));
+                    $stageMeta = xn_json_decode((string)file_get_contents($sourceDir . 'conf.json'));
+                    $newVer = is_array($stageMeta) ? trim((string)($stageMeta['version'] ?? '')) : '';
+                    if ('' !== $oldVer && '' !== $newVer && version_compare($newVer, $oldVer, '<')) {
+                        rmdir_recusive($tmpDir);
+                        return self::fail('插件包内版本（' . $newVer . '）低于本地已安装版本（' . $oldVer . '），已拒绝降级');
+                    }
                     $prevFlags = array(
                         'installed' => isset($pj['installed']) ? (int)$pj['installed'] : 0,
                         'enable' => isset($pj['enable']) ? (int)$pj['enable'] : 0,
@@ -2158,6 +2180,15 @@ class AddonService
             $curVer = defined('APP_VERSION') ? (string)APP_VERSION : (string)(_SERVER('conf')['version'] ?? '');
             if ('' !== $curVer && version_compare($curVer, $need, '<')) {
                 return self::fail('该插件要求 CMS 版本 ≥ ' . $need . '（当前 ' . $curVer . '）');
+            }
+        }
+        $localConfPath = \APP_PATH . 'plugins/' . $dir . '/conf.json';
+        if (is_file($localConfPath)) {
+            $localConf = json_decode((string)@file_get_contents($localConfPath), true);
+            $localVer = is_array($localConf) ? trim((string)($localConf['version'] ?? '')) : '';
+            $remoteVer = trim((string)($entry['version'] ?? ''));
+            if ('' !== $localVer && '' !== $remoteVer && version_compare($remoteVer, $localVer, '<')) {
+                return self::fail('商店插件版本（' . $remoteVer . '）低于本地已安装版本（' . $localVer . '），已拒绝降级');
             }
         }
 

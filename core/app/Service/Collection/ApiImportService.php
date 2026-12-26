@@ -48,12 +48,12 @@ class ApiImportService
      * @param bool $canCreateCategories 调用方按当前用户权限取得；未授权时只绑定已有分类
      * @return array 包含准备信息的数组
      */
-    public static function prepare(string $code, int $limit, string $updateMode, string $updateScope, int $uid, bool $canCreateCategories = false): array
+    public static function prepare(string $code, int $limit, string $updateMode, string $updateScope, int $uid, bool $canCreateCategories = false, ?bool $canManageSet = null): array
     {
         \App\Service\Collection\ApiBatchService::requireTables();
         if ($limit < 1 || $limit > 50000 || !in_array($updateMode, ['skip','update'], true)
             || !array_key_exists($updateScope, self::fastDbUpdateScopeOptions())) throw new \InvalidArgumentException('快速采集策略无效');
-        $categories = self::fastCat($code, $canCreateCategories);
+        $categories = self::fastCat($code, $canCreateCategories, $canManageSet);
         if (!$categories['bound']) throw new \RuntimeException('没有可采集的已绑定视频分类，请先在视频采集中配置分类');
         // 在创建批次事务前确保本地快照已就绪并锁定 sha256 摘要，保证后续 import 阶段快照一致性
         self::fastDbLoadList($code, true, false);
@@ -155,9 +155,13 @@ class ApiImportService
      * @param bool $canCreateCategories 调用方取得的创建分类权限，默认不授权
      * @return array{bound:int, skipped:int} 已绑定与未绑定的源分类数量
      */
-    public static function fastCat(string $code, bool $canCreateCategories = false): array
+    public static function fastCat(string $code, bool $canCreateCategories = false, ?bool $canManageSet = null): array
     {
         global $conf;
+        $canManageSet = ApiSourceService::canManagePlayers($canManageSet);
+        if (!$canManageSet && 'default' === strtolower($code)) {
+            throw new \RuntimeException('编码 default 是全站默认播放器，需要「设置」权限才能修改');
+        }
         $model = CollectionCategoryService::sourceModel($code, $conf);
         if ($model === 1) throw new \RuntimeException('所选资源站用于文章采集，请选择视频资源站');
         if (isset($conf['api'][$code]) && array_key_exists($code, $conf['bind'] ?? [])) {
@@ -175,7 +179,16 @@ class ApiImportService
         $api = (string)$arrlist[$code]['api'];
         $_code = isset($arrlist[$code]['code']) && '' !== (string)$arrlist[$code]['code'] ? (string)$arrlist[$code]['code'] : $code;
         $name = isset($arrlist[$code]['name']) && '' !== (string)$arrlist[$code]['name'] ? (string)$arrlist[$code]['name'] : $code;
-        $play = isset($arrlist[$code]['player']) ? (string)$arrlist[$code]['player'] : '';
+        $play = trim(isset($arrlist[$code]['player']) ? (string)$arrlist[$code]['player'] : '');
+        if (!$canManageSet) {
+            // 无「设置」权限时不得安装第三方外链播放器，新建线路一律使用站内内置播放器
+            $play = '';
+        } elseif ('' !== $play) {
+            $pKind = function_exists('player_parse_kind') ? player_parse_kind($play) : 'bad';
+            if ('bad' === $pKind || ('remote' === $pKind && function_exists('outbound_block_private') && outbound_block_private() && !outbound_url_safe($play, TRUE))) {
+                $play = '';
+            }
+        }
         // 先验证分类数据可获取，再写入 kv('api')/kv('vodplayer')，避免失败路径污染 KV
         $apiarr = array();
         foreach (array('fast_type', 'fast_down') as $_fk) {
@@ -194,7 +207,8 @@ class ApiImportService
         if (empty($apiarr)) {
             throw new \RuntimeException("未取到 {$code} 的分类数据（商店未配置 fast_type/fast_down，且源站 api 未返回 class）——请在商店侧补齐快速通道，或改用「采集」");
         }
-        $updatedKv = CollectionCategoryService::updateKvKeys(array('api', 'vodplayer'), static function (array $current) use ($code, $api, $_code, $play, $name): array {
+        $playerChanged = false;
+        $updatedKv = CollectionCategoryService::updateKvKeys(array('api', 'vodplayer'), static function (array $current) use ($code, $api, $_code, $play, $name, $canManageSet, &$playerChanged): array {
             $arr = is_array($current['api'] ?? null) ? $current['api'] : array();
             $arr[$code] = array(
                 'api' => $api,
@@ -202,8 +216,12 @@ class ApiImportService
                 'model' => 0,
             );
             $vodplayer = is_array($current['vodplayer'] ?? null) ? $current['vodplayer'] : array();
+            // 无「设置」权限时严禁改写已有播放器（即使采集源曾被删除重新快速导入）
+            if (!$canManageSet && isset($vodplayer[$code])) {
+                return array('api' => $arr);
+            }
             $parse = $play;
-            $tip = '无需安装任何插件';
+            $tip = '' === $parse ? '站内本地播放器，无需安装任何插件' : '无需安装任何插件';
             if (isset($vodplayer[$code]['parse'])) {
                 $kind = player_parse_kind($vodplayer[$code]['parse']);
                 if ('inline' === $kind || 'same' === $kind) {
@@ -223,10 +241,14 @@ class ApiImportService
                 'sort' => '1000',
                 'tip' => $tip,
             );
+            $playerChanged = true;
             return array('api' => $arr, 'vodplayer' => $vodplayer);
         });
         if (!$updatedKv) {
             throw new \RuntimeException('保存资源站配置失败，请稍后重试');
+        }
+        if ($playerChanged && function_exists('page_cache_bump')) {
+            page_cache_bump(true);
         }
         $latestConf = _SERVER('conf');
         if (is_array($latestConf)) {

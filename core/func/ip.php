@@ -163,7 +163,8 @@ function ip_strip_optional_port(string $raw): string
 
 /**
  * 判断当前请求是否经由可验证的 Cloudflare 边缘节点接入（直连 Cloudflare 边缘 IP，
- * 或本机回环 Nginx/Caddy 反代且最右侧外网跳为 Cloudflare 边缘 IP）
+ * 或本机回环 Nginx/Caddy 反代且最右侧外网跳为 Cloudflare 边缘 IP）。
+ * 回环反代的 X-Real-IP 与 X-Forwarded-For 都在时，两者必须同时指向 Cloudflare 边缘。
  */
 function request_from_verified_cloudflare(string $remote): bool
 {
@@ -171,12 +172,16 @@ function request_from_verified_cloudflare(string $remote): bool
     if ($remote === '') return false;
     if (ip_is_cloudflare_edge($remote)) return true;
     if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))) {
+        $realIsEdge = false;
         // 本机反代显式设置了 X-Real-IP 时优先校验该跳，防止反代未剥离客户端伪造的 X-Forwarded-For
         if (!empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
             $realNorm = ip_strip_optional_port($_SERVER['HTTP_X_REAL_IP']);
             if ($realNorm === '') return false;
             if (!ip_in_cidr_list($realNorm, array('127.0.0.0/8', '::1/128'))) {
-                return ip_is_cloudflare_edge($realNorm);
+                if (!ip_is_cloudflare_edge($realNorm)) return false;
+                // 也可能是反代（如 Caddy 默认配置）只写 X-Forwarded-For、原样放过了客户端伪造的 X-Real-IP，
+                // 所以还要看下面最右侧外网跳：对不上就不认
+                $realIsEdge = true;
             }
         }
         if (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
@@ -191,6 +196,7 @@ function request_from_verified_cloudflare(string $remote): bool
                 return ip_is_cloudflare_edge($cand);
             }
         }
+        return $realIsEdge;
     }
     return false;
 }
@@ -255,12 +261,14 @@ function ip()
     $confArr = is_array($conf) ? $conf : array();
     $remote = trim((string)_SERVER('REMOTE_ADDR'));
 
-    // 开箱即用保护：当直连对端（或本机回环反代上游）属于已验证的 Cloudflare 官方边缘网段，
-    // 且携带合法 CF-Connecting-IP 时，即使新装站点尚未进后台打开 cdn_on，也自动还原真实访客 IP
+    // 开箱即用保护：当直连对端属于 Cloudflare 官方边缘网段且携带合法 CF-Connecting-IP 时，
+    // 即使新装站点尚未进后台打开 cdn_on，也自动还原真实访客 IP
     // （可通过 conf['cdn_auto_cloudflare'] = 0 显式关闭）。非 Cloudflare 外网 IP 伪造头一律忽略。
+    // 没开 cdn_on 就没有声明过本机反代可信：回环反代转来的 X-Real-IP / X-Forwarded-For 可能是客户端自己写的，
+    // 只有开了 cdn_on 才据此判断上游是不是 Cloudflare。
     $autoCf = !array_key_exists('cdn_auto_cloudflare', $confArr) || !empty($confArr['cdn_auto_cloudflare']);
     if ($autoCf && !empty($_SERVER['HTTP_CF_CONNECTING_IP']) && is_string($_SERVER['HTTP_CF_CONNECTING_IP'])
-        && request_from_verified_cloudflare($remote)) {
+        && (empty($confArr['cdn_on']) ? ip_is_cloudflare_edge(ip_strip_optional_port($remote)) : request_from_verified_cloudflare($remote))) {
         $cfIp = ip_strip_optional_port($_SERVER['HTTP_CF_CONNECTING_IP']);
         if ($cfIp !== '') {
             return $cfIp;
@@ -296,20 +304,26 @@ function ip()
             return $cfIp;
         }
     }
-    // 本机回环反代若设置了 X-Real-IP 且该跳本身不是上游受信 CDN，优先取 X-Real-IP（防反代只设 X-Real-IP 未清客户端伪造 XFF）
+    // 本机回环反代若设置了 X-Real-IP 且该跳本身不是上游受信 CDN，优先取 X-Real-IP（防反代只设 X-Real-IP 未清客户端伪造 XFF）；
+    // 但当 X-Forwarded-For 同时存在且 X-Real-IP 格式非法或为内网私网地址时，绝不让客户端伪造的 X-Real-IP 覆盖公网 XFF（防 Caddy 等默认透传 X-Real-IP 的反代绕过限流与 verify_robot）
     $loopbackRealIp = '';
+    $hasXff = !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR']);
+    $privateRanges = array('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16', '::1/128', 'fc00::/7', 'fe80::/10');
     if (ip_in_cidr_list($remote, array('127.0.0.0/8', '::1/128'))
         && !empty($_SERVER['HTTP_X_REAL_IP']) && is_string($_SERVER['HTTP_X_REAL_IP'])) {
         $loopbackRealIp = ip_strip_optional_port($_SERVER['HTTP_X_REAL_IP']);
         if ($loopbackRealIp === '') {
-            return $remote;
-        }
-        if (!ip_in_cidr_list($loopbackRealIp, $trusted)) {
-            return $loopbackRealIp;
+            if (!$hasXff) {
+                return $remote;
+            }
+        } elseif (!ip_in_cidr_list($loopbackRealIp, $trusted)) {
+            if (!$hasXff || !ip_in_cidr_list($loopbackRealIp, $privateRanges)) {
+                return $loopbackRealIp;
+            }
         }
     }
     // 采信 X-Forwarded-For，从右向左跳过受信代理网段（兼容 IP:port）；遇非法跳立即 break fail-closed，绝不向左穿透
-    if (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) && is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+    if ($hasXff) {
         $parts = array_reverse(explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']));
         foreach ($parts as $rawPart) {
             $trimmed = trim($rawPart);

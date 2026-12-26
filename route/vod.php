@@ -82,7 +82,7 @@ $_ld = array('@context' => 'https://schema.org', '@type' => $_eps > 1 ? 'TVSerie
 !empty($seo['url']) && $_ld['url'] = $_dec($seo['url']);
 preg_match('#^\d{4}$#', (string)($video['year'] ?? '')) && $_ld['datePublished'] = (string)$video['year'];
 $_eps > 1 && $_ld['numberOfEpisodes'] = $_eps;
-$video_jsonld = json_encode($_ld, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
+$video_jsonld = json_encode($_ld, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?: '{}';
 $_SESSION['cid'] = $cid;
 if ($json) {
     $api_json['cid'] = $cid;

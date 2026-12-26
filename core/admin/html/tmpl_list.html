@@ -21,9 +21,9 @@
                                 <?php if (1 !== intval($gid)) { ?>
                                 <span class="badge <?php echo 1 == $t['installed'] ? 'bg-success' : 'bg-secondary'; ?>"><?php echo 1 == $t['installed'] ? '当前已启用' : '未启用（仅超管可切换）'; ?></span>
                                 <?php } elseif(0==$t['installed']) { ?>
-                                <a data-href="<?php echo url('tmpl-post', array('dir'=>$dir,'type'=>1), TRUE);?>" href="javascript:void(0);" class="btn btn-info w-100 install">安装</a>
+                                <a data-href="<?php echo url('tmpl-post', array('dir'=>$dir,'type'=>1), TRUE);?>" href="#" class="btn btn-info w-100 install">安装</a>
                                 <?php } elseif(1==$t['installed']) { ?>
-                                <a data-href="<?php echo url('tmpl-post', array('dir'=>$dir,'type'=>2), TRUE);?>" href="javascript:void(0);" class="btn btn-danger w-100 uninstall">卸载</a>
+                                <a data-href="<?php echo url('tmpl-post', array('dir'=>$dir,'type'=>2), TRUE);?>" href="#" class="btn btn-danger w-100 uninstall">卸载</a>
                                 <?php } ?>
                             </div>
                         </div>
@@ -35,36 +35,5 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
-<script>
-var body = $('body');
-body.on('click', '.install, .uninstall, .down', function () {
-    var jthis = $(this);
-    if (jthis.data('busy')) return false;
-    var href = jthis.data('href') || jthis.attr('href');
-    var isUninstall = jthis.hasClass('uninstall');
-    var runAction = function () {
-        var origHtml = jthis.html();
-        jthis.data('busy', 1).addClass('disabled').text(isUninstall ? '卸载中...' : '安装中...');
-        $.xpost(href, {safe_token:'<?php echo $safe_token??''; ?>'}, function (code, message) {
-            if (code == 0) {
-                if (window.showToast) window.showToast(message || '操作成功', 'success');
-                setTimeout(function(){ window.location.reload(); }, 650);
-            } else {
-                jthis.removeData('busy').removeClass('disabled').html(origHtml);
-                $.alert(message);
-            }
-        });
-    };
-    if (isUninstall) {
-        window.nnConfirm({
-            title: '确认卸载该模板？',
-            message: '卸载将移除该模板的安装启用状态（本地模板目录文件保留）。',
-            tone: 'warning',
-            confirmText: '确认卸载'
-        }, runAction);
-    } else {
-        runAction();
-    }
-    return false;
-});
-</script>
+<script id="nnPageBoot" type="application/json"><?php echo json_encode(['safe_token' => (string)($safe_token ?? '')], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/tmpl-list.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/tmpl-list.js');?>"></script>

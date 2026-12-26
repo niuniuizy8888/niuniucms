@@ -27,6 +27,11 @@
       </div>
     </div>
     <script src="./static/js/bootstrap.bundle.min.js"></script>
-    <?php echo $arr['jump_script'] ?? ''; ?>
+    <?php
+    $_nn_msg_boot = !empty($arr['jump_data']) && is_array($arr['jump_data']) ? $arr['jump_data'] : array();
+    $_nn_msg_boot['fallback'] = (string)($conf['path'] ?? '/');
+    ?>
+    <script id="nnMessageBoot" type="application/json"><?php echo json_encode($_nn_msg_boot, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+    <script src="./static/js/message.js?v=<?php echo filemtime(APP_PATH.'static/js/message.js');?>"></script>
   </body>
 </html>

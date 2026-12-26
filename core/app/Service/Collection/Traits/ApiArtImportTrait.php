@@ -282,9 +282,11 @@ trait ApiArtImportTrait
         );
         $allowedTagSet = array_fill_keys($allowedTagList, true);
         $voidTagSet = array('img' => true, 'br' => true, 'hr' => true);
+        // 不要把 head 加进来：缺 </head> 时 libxml2 只在遇到 HTML4 元素时补上闭合，后面的 <article>、<section> 等正文会留在 head 里。
+        // head 里的元数据标签都已逐个列出，head 本身只当外壳拆掉
         $dropSubtreeSet = array_fill_keys(array(
             'script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button',
-            'textarea', 'select', 'meta', 'link', 'base', 'svg', 'math', 'template', 'noscript',
+            'textarea', 'select', 'title', 'meta', 'link', 'base', 'svg', 'math', 'template', 'noscript',
         ), true);
         // 安全加固：不向采集文章开放 id 属性，彻底消除第三方 HTML 覆盖前台既有 DOM 节点 ID（DOM Clobbering）
         $allowedCommon = array('class', 'style', 'title');
@@ -305,7 +307,7 @@ trait ApiArtImportTrait
                 if ($loaded) {
                     $root = $dom->getElementById('__nn_art_root__');
                     if ($root) {
-                        $serialize = static function (\DOMNode $node, int $depth) use (&$serialize, $allowedTagSet, $voidTagSet, $dropSubtreeSet, $allowedCommon, $allowedMap): string {
+                        $serialize = static function (\DOMNode $node, int $depth) use (&$serialize, $root, $allowedTagSet, $voidTagSet, $dropSubtreeSet, $allowedCommon, $allowedMap): string {
                             if ($depth > 48) return '';
                             $out = '';
                             foreach ($node->childNodes as $child) {
@@ -317,6 +319,11 @@ trait ApiArtImportTrait
                                     continue;
                                 }
                                 $tag = strtolower((string)$child->nodeName);
+                                // html、body 和上面套的根节点只是外壳：取内容、不计深度。按节点本身认根节点，正文里同 id 的 div 照常处理
+                                if ($child === $root || 'html' === $tag || 'body' === $tag) {
+                                    $out .= $serialize($child, $depth);
+                                    continue;
+                                }
                                 if (isset($dropSubtreeSet[$tag])) {
                                     continue;
                                 }
@@ -349,7 +356,8 @@ trait ApiArtImportTrait
                             }
                             return $out;
                         };
-                        return trim($serialize($root, 0));
+                        // 从整个文档而不是根节点开始：正文里多余的 </div>、</body>、</html> 会提前闭合外壳，后面的段落就落在根节点之外
+                        return trim($serialize($dom, 0));
                     }
                 }
             } finally {

@@ -20,7 +20,7 @@
                                         <h5 class="text-warning mb-1"><?php echo xn_h($dir);?></h5>
                                         <small class="text-muted"><?php echo count($theme);?> 文件</small>
                                     </div>
-                                    <a href="<?php echo url('tmpl-file',array('path'=>$dir));?>" class="stretched-link"></a>
+                                    <a href="<?php echo xn_h(url('tmpl-file',array('path'=>$dir)));?>" class="stretched-link"></a>
                                 </div>
                             </div>
                         <?php }?>
@@ -41,10 +41,10 @@
                                         <div class="card-footer border-top-0">
                                             <h5 class="<?php echo is_array($theme)?'text-warning':'text-primary';?> mb-1"><?php echo xn_h($dir);?></h5>
                                             <?php if(!is_array($theme)) { ?>
-                                            <small class="text-muted"><a href="<?php echo url('tmpl-file-editor',array('path'=>$path,'filename'=>$theme));?>">编辑</a></small>
+                                            <small class="text-muted"><a href="<?php echo xn_h(url('tmpl-file-editor',array('path'=>$path,'filename'=>$theme)));?>">编辑</a></small>
                                             <?php } ?>
                                         </div>
-                                        <a href="<?php echo is_array($theme) ? url('tmpl-file',array('path'=>$path.'/'.$dir)) : url('tmpl-file-editor',array('path'=>$path,'filename'=>$theme));?>" class="stretched-link"></a>
+                                        <a href="<?php echo xn_h(is_array($theme) ? url('tmpl-file',array('path'=>$path.'/'.$dir)) : url('tmpl-file-editor',array('path'=>$path,'filename'=>$theme)));?>" class="stretched-link"></a>
                                     </div>
                                 </div>
                             <?php }?>
@@ -57,9 +57,9 @@
                                     </div>
                                     <div class="card-footer border-top-0">
                                         <h5 class="text-primary mb-1"><?php echo xn_h($v);?></h5>
-                                        <small class="text-muted"><a href="<?php echo url('tmpl-file-editor',array('path'=>$path,'filename'=>$v));?>">编辑</a></small>
+                                        <small class="text-muted"><a href="<?php echo xn_h(url('tmpl-file-editor',array('path'=>$path,'filename'=>$v)));?>">编辑</a></small>
                                     </div>
-                                    <a href="<?php echo url('tmpl-file-editor',array('path'=>$path,'filename'=>$v));?>" class="stretched-link"></a>
+                                    <a href="<?php echo xn_h(url('tmpl-file-editor',array('path'=>$path,'filename'=>$v)));?>" class="stretched-link"></a>
                                 </div>
                             </div>
                             <?php } ?>

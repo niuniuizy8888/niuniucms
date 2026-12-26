@@ -2719,6 +2719,2962 @@ runProperty('P73', 'DomainReplaceService maps *.old_domain CDN subdomains and no
     }
 });
 
+// =========================================================================
+// P74~P77 共用工具
+// =========================================================================
+/** 内存 SQLite 上执行业务里的真实读写语句，只改写 MySQL 专有写法（行锁、命名锁、当前库名）。 */
+class PropSqlitePdo extends \PDO
+{
+    public static int $statements = 0;
+    private static function portable(string $sql): string
+    {
+        self::$statements++;
+        $sql = str_replace(array(' FOR UPDATE', 'SELECT DATABASE()'), array('', "SELECT 'prop'"), $sql);
+        return (string)preg_replace('/\b(?:GET_LOCK\(\?, \d+\)|RELEASE_LOCK\(\?\))/', '(? IS NOT NULL)', $sql);
+    }
+    public function prepare(string $query, array $options = array()): \PDOStatement|false
+    {
+        return parent::prepare(self::portable($query), $options);
+    }
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): \PDOStatement|false
+    {
+        return parent::query(self::portable($query));
+    }
+}
+
+/** message()/视图/JSON 输出在用例里改为抛出，便于断言「走到了哪一步」。 */
+class PropSignal extends \RuntimeException
+{
+    /** 路由执行到此处时的局部变量，即交给视图的数据 */
+    public array $vars = array();
+    public function __construct(public string $kind, public $status, string $text) { parent::__construct($text); }
+}
+
+/** 建一个带 nn_ 前缀的内存库；没有 pdo_sqlite 时返回 null，由用例跳过数据库部分。 */
+function propSqliteDriver(string ...$ddl): ?PdoDriver
+{
+    if (!in_array('sqlite', \PDO::getAvailableDrivers(), true)) return null;
+    $pdo = new PropSqlitePdo('sqlite::memory:', null, null, array(\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION, \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC));
+    foreach ($ddl as $sql) $pdo->exec($sql);
+    return new class($pdo) extends PdoDriver {
+        private \PDO $mem;
+        public function __construct(\PDO $pdo)
+        {
+            parent::__construct(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_')));
+            $this->mem = $pdo;
+        }
+        public function connect(): ?\PDO { return $this->mem; }
+    };
+}
+
+/** 在隔离的配置、数据库、用户组和日志目录下执行，结束后全部还原。 */
+function propSandbox(?PdoDriver $db, array $conf, array $groups, callable $body): void
+{
+    require_once APP_PATH . 'core/admin/admin.func.php';
+    function_exists('kv_get') || require_once APP_PATH . 'core/model/kv.php';
+    $memo =& kv_request_cache();
+    $bk = array($memo, App::get('conf'), App::get('db'), $GLOBALS['conf'] ?? null, $GLOBALS['gid'] ?? 0, $GLOBALS['grouplist'] ?? null, $_REQUEST, $_SESSION ?? array(), $_SERVER);
+    $logs = sys_get_temp_dir() . '/nncms_prop_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($logs, 0700);
+    $conf = $conf + array('log_path' => $logs . '/') + (array)$bk[1];
+    $GLOBALS['conf'] = $conf;
+    App::set('conf', $conf);
+    App::set('db', $db);
+    $GLOBALS['grouplist'] = $groups;
+    try {
+        $body($logs);
+    } finally {
+        $_SERVER = $bk[8];
+        App::set('conf', $bk[1]);
+        App::set('db', $bk[2]);
+        list($memo, , , $GLOBALS['conf'], $GLOBALS['gid'], $GLOBALS['grouplist'], $_REQUEST, $_SESSION) = $bk;
+        rmdir_recusive($logs);
+    }
+}
+
+/** 直接执行真实的路由文件：放进独立命名空间后，只替换会结束进程的几个函数，其余全部走正式代码。 */
+function propRoute(string $file, array $vars, array $request): PropSignal
+{
+    defined('ADMIN_PATH') || define('ADMIN_PATH', APP_PATH . 'core/admin/');
+    if (!function_exists('PropRoute\message')) {
+        eval('namespace PropRoute;
+            function message($code, $message, $extra = array()) { throw new \PropSignal("message", $code, is_array($message) ? json_encode($message) : (string)$message); }
+            function _include($path) { throw new \PropSignal("view", 0, basename($path)); }
+            function json_html_safe($data) { throw new \PropSignal("json", $data["code"] ?? null, json_encode($data, JSON_UNESCAPED_UNICODE)); }
+            function group_access($gid, $perm) { return \App\Service\Account\GroupService::access($gid, $perm); }
+            function admin_require_bull_token($uid, $scene) { }
+            function admin_bull_token_guard($uid, $scene = "", $token = "", $readOnly = false) { throw new \PropSignal("token", 0, $scene); }
+            function header($line) { }
+            function https_request($url) { return (string)($GLOBALS["prop_http"] ?? ""); }');
+        // 路由里若仍执行到 exit，进程会带着成功状态提前结束：在这里改判为失败
+        register_shutdown_function(static function () {
+            if (empty($GLOBALS['prop_route_running'])) return;
+            echo 'property_selftest: FAILED (' . $GLOBALS['prop_route_running'] . " exited before the assertions ran)\n";
+            exit(1);
+        });
+    }
+    $_REQUEST = $request;
+    $code = (string)preg_replace('/^<\?php\b/', '', (string)file_get_contents(APP_PATH . $file), 1);
+    $GLOBALS['prop_route_running'] = $file;
+    $scope = array();
+    try {
+        (static function (string $__code, array $__vars) use (&$scope) {
+            extract($__vars);
+            try {
+                eval('namespace PropRoute;' . $__code);
+            } finally {
+                $scope = array_diff_key(get_defined_vars(), array('scope' => 1, '__code' => 1, '__vars' => 1));
+            }
+        })($code, $vars);
+        $signal = new PropSignal('done', 0, '');
+    } catch (PropSignal $signal) {
+    } finally {
+        $GLOBALS['prop_route_running'] = '';
+    }
+    $signal->vars = $scope;
+    return $signal;
+}
+
+/** 在独立进程执行一段 PHP 并返回标准输出（$copies 个进程同时跑，输出依次拼接）：用于须在加载核心之前定义的常量、并发，和会读写 APP_PATH 的安装器函数。 */
+function propRunPhp(string $code, array $ini = array(), int $copies = 1): string
+{
+    $cmd = array(PHP_BINARY, '-d', 'display_errors=stderr');
+    foreach ($ini as $name => $value) array_push($cmd, '-d', $name . '=' . $value);
+    $running = array();
+    for ($i = 0; $i < $copies; $i++) {
+        $proc = proc_open($cmd, array(array('pipe', 'r'), array('pipe', 'w'), array('pipe', 'w')), $pipes);
+        propAssert(is_resource($proc), 'cannot start a PHP subprocess');
+        fwrite($pipes[0], '<?php ' . $code);
+        fclose($pipes[0]);
+        $running[] = array($proc, $pipes);
+    }
+    $all = '';
+    foreach ($running as list($proc, $pipes)) {
+        $out = (string)stream_get_contents($pipes[1]);
+        $err = (string)stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $exit = proc_close($proc);
+        propAssert($exit === 0 && $err === '', "subprocess failed ({$exit}): " . $err . $out);
+        $all .= $out;
+    }
+    return $all;
+}
+
+// =========================================================================
+// P74: 子管理员越权——播放器接管、同级管理员接管、借采集源地址解密旧密文
+// =========================================================================
+runProperty('P74', 'Sub-admins cannot take over players or peer admins, nor decrypt source URLs', 1, static function (PropRng $r, int $t) {
+    $source = \App\Service\Collection\ApiSourceService::class;
+    $groups = array(
+        1 => array('name' => 'root', 'intoadmin' => 1),
+        2 => array('name' => 'member', 'intoadmin' => 0, 'allowread' => 1),
+        741 => array('intoadmin' => 1, 'manageapi' => 1),
+        742 => array('intoadmin' => 1, 'manageapi' => 1, 'manageset' => 1),
+    );
+    $players = array(
+        'default' => array('show' => '默认', 'parse' => 'https://8.8.4.4/jx?url='),
+        'siteA' => array('show' => '甲', 'des' => '甲', 'parse' => 'https://1.1.1.1/play?url=', 'sort' => 5, 'extra' => 'kept'),
+        'local' => array('show' => '本站', 'parse' => ''),
+    );
+    $api = array('siteA' => array('api' => 'https://8.8.8.8/old', 'code' => 'siteA', 'model' => 0));
+    $evil = 'https://9.9.9.9/steal?u=';
+
+    $db = propSqliteDriver('CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0)');
+    if ($db) propSandbox($db, array('api' => array(), 'vodplayer' => array(), 'bind' => array()), $groups, static function () use ($db, $source, $players, $api, $evil) {
+        $reset = static function () use ($db, $players, $api): void {
+            $memo =& kv_request_cache();
+            $memo = array();
+            foreach (array('api' => $api, 'vodplayer' => $players) as $k => $v) $db->connect()->prepare('REPLACE INTO nn_kv (k,v) VALUES (?,?)')->execute(array($k, json_encode($v)));
+        };
+        $stored = static fn(string $k): array => json_decode((string)$db->connect()->query("SELECT v FROM nn_kv WHERE k='{$k}'")->fetchColumn(), true);
+
+        // 没有「设置」权限：不能碰全站默认播放器，也不能替换已有播放器（含站内播放器）
+        foreach (array('default', 'DEFAULT', "default\n", 'siteA', 'local') as $code) {
+            $reset();
+            $res = $source::set($code, 'https://8.8.8.8/new', '劫持', $evil, 0, false);
+            propAssert($res['success'] === false && $res['msg'] !== '', 'a player was replaced without manageset: ' . json_encode($code));
+            propAssert($stored('vodplayer') === $players && $stored('api') === $api, 'a refused save still changed the configuration: ' . json_encode($code));
+        }
+        $reset();
+        propAssert($source::set('default', 'https://8.8.8.8/new', 'x', '', 0, false)['success'] === false, 'the default player is reachable with an empty address');
+
+        // 只更新采集地址：播放器留空或原样提交都放行，播放器配置一个字段都不变
+        foreach (array('', $players['siteA']['parse']) as $play) {
+            $reset();
+            propAssert($source::set('siteA', 'https://8.8.8.8/new', '改名', $play, 0, false)['success'] === true, 'updating only the source address was refused');
+            propAssert($stored('api')['siteA']['api'] === 'https://8.8.8.8/new' && $stored('vodplayer') === $players, 'the existing player was touched: ' . json_encode($stored('vodplayer')));
+        }
+        $reset();
+        propAssert($source::set('local', 'https://8.8.8.8/new', 'x', '@local', 0, false)['success'] === true && $stored('vodplayer') === $players, '@local is not recognised as the built-in player');
+        propAssert($source::set('siteA', 'https://8.8.8.8/new', 'x', '@local', 0, false)['success'] === false, '@local replaced a remote player');
+        propAssert($source::set('fresh', 'https://8.8.8.8/f', '新源', $evil, 0, false)['success'] === false && !isset($stored('vodplayer')['fresh']), 'a manageapi-only admin injected an external player for a new source');
+        propAssert($source::set('fresh', 'https://8.8.8.8/f', '新源', '', 0, false)['success'] === true && $stored('vodplayer')['fresh']['parse'] === '', 'a brand-new inline source can no longer be added');
+
+        // 未传权限时按当前管理员判断；命令行没有登录管理员，保持可用
+        foreach (array(741 => false, 742 => true, 1 => true, 0 => true) as $gid => $allowed) {
+            $reset();
+            $GLOBALS['gid'] = $gid;
+            $before = cache_get('page_content_ver');
+            propAssert($source::set('siteA', 'https://8.8.8.8/new', '乙', $evil, 0)['success'] === $allowed, "gid {$gid}: wrong default permission");
+            propAssert(($stored('vodplayer')['siteA']['parse'] === $evil) === $allowed, "gid {$gid}: wrong player stored");
+            propAssert(($before !== cache_get('page_content_ver')) === $allowed, "gid {$gid}: cached pages were not refreshed with the player");
+        }
+
+        // 内网解析地址对所有人都拒绝，口径与播放器设置页一致
+        foreach (array('http://127.0.0.1/p?u=', 'http://10.0.0.8/p?u=', 'http://169.254.169.254/latest', 'http://[::1]/p?u=') as $private) {
+            $reset();
+            propAssert($source::set('lan', 'https://8.8.8.8/x', 'n', $private, 0, true)['success'] === false && !isset($stored('vodplayer')['lan']), 'private player address stored: ' . $private);
+        }
+
+        // 后台「设置采集源」：按当前组传入权限；名称存原文并限 100 字，由输出处转义
+        $vars = array('uid' => 5, 'method' => 'POST', 'grouplist' => $GLOBALS['grouplist'], 'conf' => App::get('conf'));
+        $post = array(0 => 'api', 1 => 'set', 'code' => 'siteA', 'api' => 'https://8.8.8.8/new', 'name' => '甲&乙' . str_repeat('长', 200), 'play' => $evil);
+        $reset();
+        $signal = propRoute('core/admin/route/api.php', array('gid' => 741) + $vars, $post);
+        propAssert($signal->kind === 'message' && $signal->status === 1 && $stored('vodplayer') === $players, 'api-set let a manageapi-only admin replace a player');
+        $signal = propRoute('core/admin/route/api.php', array('gid' => 742) + $vars, $post);
+        $show = $stored('vodplayer')['siteA']['show'];
+        propAssert($signal->status === 0 && mb_strlen($show, 'UTF-8') === 100 && str_starts_with($show, '甲&乙长'), 'player name is not stored as capped plain text: ' . $show);
+
+        // 批量导入：采集源删过、播放器还在的编码只补回采集源；default 不得借商店数据写入
+        $GLOBALS['prop_http'] = json_encode(array('data' => array('list' => array(
+            array('code' => 'local', 'api' => 'https://8.8.8.8/l', 'name' => 'L', 'player' => $evil),
+            array('code' => 'default', 'api' => 'https://8.8.8.8/d', 'name' => 'D', 'player' => $evil),
+            array('code' => 'store', 'api' => 'https://8.8.8.8/s', 'name' => 'S', 'player' => $evil),
+        ))));
+        $import = static function (int $gid) use ($reset, $vars, $stored): array {
+            $reset();
+            $signal = propRoute('core/admin/route/api.php', array('gid' => $gid) + $vars, array(0 => 'api', 1 => 'import_sources'));
+            propAssert($signal->kind === 'message' && $signal->status === 0, "import failed for gid {$gid}: " . $signal->getMessage());
+            return array($stored('api'), $stored('vodplayer'));
+        };
+        list($apis, $list) = $import(741);
+        propAssert(isset($apis['local'], $apis['store']) && !isset($apis['default']), 'bulk import by a sub-admin added the wrong sources: ' . implode(',', array_keys($apis)));
+        propAssert(array_intersect_key($list, $players) === $players && $list['store']['parse'] === '', 'bulk import by a sub-admin changed an existing player or injected an external parser');
+        list($apis, $list) = $import(742);
+        propAssert(isset($apis['default']) && $list['local']['parse'] === $evil, 'bulk import no longer updates players for an admin with manageset');
+    });
+    propAssert(preg_match('/case \'set_art\':.*?resolveUrl\(\$api, false\).*?ApiArtService::set\(/s', (string)file_get_contents(APP_PATH . 'core/admin/route/api.php')) === 1, 'article sources still accept an encrypted address');
+
+    // 配置向导：没有「设置」权限不能启用官方播放器，也不能改动已有播放器
+    $setup = \App\Service\Collection\CollectionSetupService::class;
+    propSandbox(null, array(), $groups, static function () use ($setup, $players) {
+        $plan = static fn(string $key): array => array('kind' => 'source', 'key' => $key, 'model' => 0, 'video' => true, 'source' => array('api' => 'ftp://invalid', 'player' => 'https://9.9.9.9/p?u='), 'source_state' => 'x', 'rows' => array(1 => array('id' => '1', 'name' => '电影')), 'expires' => time() + 60);
+        $apply = static function (string $key, string $player, ?bool $can) use ($setup, $plan): string {
+            $_SESSION['collection_plans'] = array('p' => $plan($key));
+            try { $setup::apply('p', array(1 => '4'), $player, 'save', true, 'source', null, $can); } catch (\RuntimeException $e) { return $e->getMessage(); }
+            return '';
+        };
+        propAssert(str_contains($apply('siteA', 'official', false), '权限'), 'the wizard lets a sub-admin force the official player: ' . $apply('siteA', 'official', false));
+        propAssert(str_contains($apply('default', 'keep', false), '权限'), 'the wizard lets a sub-admin configure the default player');
+        $GLOBALS['gid'] = 741;
+        propAssert(str_contains($apply('siteA', 'official', null), '权限'), 'the wizard ignores the current admin when no permission is passed');
+        foreach (array(array('siteA', 'official', true), array('siteA', 'keep', false)) as $case) {
+            propAssert(!str_contains($apply(...$case), '权限'), 'the wizard refuses a permitted choice: ' . json_encode($case));
+        }
+        $merge = new \ReflectionMethod($setup, 'mergePlayer');
+        PHP_VERSION_ID < 80100 and $merge->setAccessible(true);
+        $src = array('player' => 'https://9.9.9.9/p?u=');
+        propAssert($merge->invoke(null, $players, 'siteA', $src, 'keep', '甲', false) === $players && $merge->invoke(null, $players, 'siteA', $src, 'keep', null, false) === $players, 'an unchanged player name must be accepted as-is');
+        foreach (array(array('keep', '改名'), array('official', null)) as $case) {
+            $refused = '';
+            try { $merge->invoke(null, $players, 'siteA', $src, $case[0], $case[1], false); } catch (\RuntimeException $e) { $refused = $e->getMessage(); }
+            propAssert(str_contains($refused, '权限'), 'an existing player was changed without manageset: ' . json_encode($case));
+        }
+        propAssert($merge->invoke(null, $players, 'fresh', $src, 'keep', '新线路', false)['fresh']['show'] === '新线路', 'a new source gets no player');
+        $official = $merge->invoke(null, $players, 'siteA', $src, 'official', '乙', true)['siteA'];
+        propAssert($official['parse'] === $src['player'] && $official['prefer_external'] === 1 && $official['show'] === '乙', 'manageset can no longer select the official player');
+        $renamed = $merge->invoke(null, $players, 'siteA', $src, 'keep', '乙', true)['siteA'];
+        propAssert($renamed === array('show' => '乙', 'des' => '乙') + $players['siteA'], 'renaming lost other player settings');
+    });
+
+    // 旧密文只在读取已存数据时解密；新提交的地址必须是明文，报错也不回显解密结果
+    $out = json_decode(propRunPhp('define("SECRET", "unit-secret"); define("APP_PATH", ' . var_export(APP_PATH, true) . '); define("CORE_PATH", APP_PATH . "core/"); define("DEBUG", 0);
+        foreach (array("func/globals", "func/polyfill", "func/misc", "func/http", "lib/core") as $f) require_once APP_PATH . "core/" . $f . ".php";
+        spl_autoload_register(static function ($c) { $f = APP_PATH . "core/app/" . str_replace("\\\\", "/", substr($c, 4)) . ".php"; if (is_file($f)) require $f; });
+        $_SERVER["conf"] = array("log_path" => sys_get_temp_dir() . "/nncms_p74_" . getmypid() . "/");
+        $cipher = base64_encode(openssl_encrypt("http://10.0.0.9/internal?key=topsecret", "AES-256-CBC", hash("sha256", SECRET, true), OPENSSL_RAW_DATA, str_repeat("\0", 16)));
+        $s = "App\\\\Service\\\\Collection\\\\ApiSourceService"; $e = "App\\\\Service\\\\Collection\\\\ApiExecutionService";
+        $plain = $e::fetchVideoJson("http://10.0.0.9/list?token=abc", "", 1, "");
+        $legacy = $e::fetchVideoJson($cipher, "", 1, "");
+        $log = implode("", array_map("file_get_contents", glob($_SERVER["conf"]["log_path"] . "*/*.php") ?: array()));
+        rmdir_recusive(rtrim($_SERVER["conf"]["log_path"], "/"));
+        echo json_encode(array("legacy" => $s::resolveUrl($cipher), "strict" => $s::resolveUrl($cipher, false), "plain" => $s::resolveUrl(" https://a.example/api ", false),
+            "saved" => $s::set("siteB", $cipher, "n", "", 0, true), "msg" => $legacy["msg"], "log" => $log, "plainMsg" => $plain["msg"]));'), true);
+    propAssert($out['legacy'] === 'http://10.0.0.9/internal?key=topsecret', 'stored legacy addresses can no longer be read: ' . json_encode($out));
+    propAssert($out['strict'] === '' && $out['plain'] === 'https://a.example/api', 'strict mode still decrypts, or refuses plain addresses');
+    propAssert($out['saved']['success'] === false && !str_contains($out['saved']['msg'], '10.0.0.9'), 'an encrypted address was accepted as a new source');
+    foreach (array('10.0.0.9', 'topsecret', 'internal') as $leak) propAssert(!str_contains($out['msg'], $leak), 'the error reveals the decrypted address: ' . $out['msg']);
+    propAssert(str_contains($out['msg'], '[redacted-legacy-url]') && str_contains($out['plainMsg'], 'http://10.0.0.9/list'), 'plain addresses must stay readable in errors: ' . $out['plainMsg']);
+
+    // 同级管理员：只能改自己，不能改或删别的后台账号；超级管理员与普通会员管理不受影响
+    $can = array(\App\Service\Admin\UserManageService::class, 'canManageTargetUser');
+    $groups[743] = array('intoadmin' => 1, 'manageuser' => 1, 'managecreateuser' => 1, 'manageupdateuser' => 1, 'managedeleteuser' => 1, 'allowread' => 1);
+    $groups[744] = $groups[743];
+    $groups[745] = array('manageset' => 1) + $groups[743];
+    $groups[746] = array('intoadmin' => 1, 'manageuser' => 1, 'allowread' => 1);
+    foreach ($groups as $id => $row) $groups[$id] = $row + array('gid' => $id, 'name' => 'g' . $id);
+    propSandbox(null, array(), $groups, static function () use ($can) {
+        require_once APP_PATH . 'core/func/form.php';
+        $user = static fn(int $uid, int $gid): array => array('uid' => (string)$uid, 'gid' => (string)$gid);
+        foreach (array(
+            // 操作者 uid/gid、目标 uid/gid、可编辑、可删除
+            array(10, 743, 11, 743, false, false, 'peer in the same group'),
+            array(10, 743, 12, 744, false, false, 'peer in an equal group'),
+            array(10, 743, 13, 745, false, false, 'stronger admin'),
+            array(10, 743, 1, 1, false, false, 'super admin'),
+            array(10, 743, 10, 743, true, false, 'own account'),
+            array(10, 743, 10, 2, true, false, 'own account in a member group'),
+            array(10, 743, 20, 2, true, true, 'regular member'),
+            array(10, 743, 21, 999, false, false, 'unknown group'),
+            array(1, 1, 11, 743, true, true, 'super admin on a sub-admin'),
+            array(1, 1, 2, 1, true, false, 'super admin on another super admin'),
+        ) as $c) {
+            propAssert($can($c[0], $c[1], $user($c[2], $c[3]), false) === $c[4], 'edit: ' . $c[6]);
+            propAssert($can($c[0], $c[1], $user($c[2], $c[3]), true) === $c[5], 'delete: ' . $c[6]);
+        }
+        propAssert($can(10, 743, array(), false) === false && $can(10, 743, array(), true) === false, 'a missing row must be refused');
+
+        // 写入口真的用了它：在读到目标用户之后、处理表单之前拒绝
+        function_exists('App\Service\Admin\message') || eval('namespace App\Service\Admin; function message($code, $message, $extra = array()) { throw new \PropSignal("message", $code, (string)$message); }');
+        foreach (array(11 => 743, 20 => 2) as $uid => $gid) cache_set('user-' . $uid, $user($uid, $gid) + array('email' => 'u@example.com', 'username' => 'u' . $uid), 60);
+        $svc = \App\Service\Admin\UserManageService::class;
+        foreach (array('update' => 'admin_update_user', 'delete' => 'admin_user_delete') as $method => $scene) {
+            $_REQUEST = array('safe_token' => bull_token_set(10, $scene));
+            $reached = '';
+            try { $svc::$method(11, 10, 743); } catch (PropSignal $e) { $reached = $e->getMessage(); }
+            propAssert($reached === lang('user_group_insufficient_privilege'), "{$method}() reached a peer admin: {$reached}");
+        }
+
+        // 表单页（GET）同样要有权限
+        $vars = array('uid' => 10, 'method' => 'GET', 'grouplist' => $GLOBALS['grouplist'], 'longip' => 0, 'time' => time());
+        $open = static fn(string $action, int $gid, int $target = 0): PropSignal => propRoute('core/admin/route/user.php', array('gid' => $gid) + $vars, array(0 => 'user', 1 => $action, 'uid' => (string)$target));
+        $denied = lang('user_group_insufficient_privilege');
+        propAssert($open('create', 746)->getMessage() === $denied && $open('create', 743)->kind === 'view', 'user-create form ignores managecreateuser');
+        propAssert($open('update', 746, 20)->getMessage() === $denied, 'user-update form ignores manageupdateuser');
+        propAssert($open('update', 743, 11)->getMessage() === $denied, 'user-update form shows a peer admin');
+        propAssert($open('update', 743, 20)->kind === 'view', 'user-update form refuses a regular member');
+    });
+});
+
+// =========================================================================
+// P75: 任务页越权——子管理员借「继续采集」代跑超级管理员的 FTP 任务或采集任务、注册云端站点
+// =========================================================================
+runProperty('P75', 'Queue runs and cloud registration respect the caller group', 1, static function (PropRng $r, int $t) {
+    $queue = \App\Service\System\TaskQueueService::class;
+    $manage = \App\Service\Admin\TaskManageService::class;
+    $groups = array(
+        1 => array('intoadmin' => 1),
+        751 => array('intoadmin' => 1, 'manageset' => 1),
+        752 => array('intoadmin' => 1, 'manageset' => 1, 'manageapi' => 1),
+    );
+    // cloud_api 留空：任务页不出网
+    $conf = array('cloud_api' => '', 'api' => array(), 'bind' => array(), 'vodplayer' => array());
+
+    // 云端注册只给超级管理员：路由在消耗页面令牌之前拒绝，服务层再拦一次
+    propSandbox(null, $conf, $groups, static function () {
+        $exec = \App\Service\Collection\ApiExecutionService::class;
+        $refused = '仅超级管理员可执行云端站点注册';
+        foreach (array(752 => true, 0 => true, 1 => false) as $gid => $blocked) {
+            $GLOBALS['gid'] = $gid;
+            $res = $exec::cloudAction('register', 'siteA');
+            propAssert($res['code'] === 1 && ($res['message'] === $refused) === $blocked, "cloudAction(register) for gid {$gid}: " . $res['message']);
+            propAssert($exec::cloudAction('start', 'siteA')['message'] !== $refused, 'other cloud actions must not need the super admin');
+        }
+        $vars = array('uid' => 5, 'method' => 'POST', 'conf' => App::get('conf'));
+        $post = array(0 => 'api', 1 => 'async_action', 'operation' => 'register', 'code' => 'siteA');
+        $signal = propRoute('core/admin/route/api.php', array('gid' => 752) + $vars, $post);
+        propAssert($signal->kind === 'message' && $signal->getMessage() === $refused, 'the route lets a sub-admin register: ' . $signal->kind);
+        propAssert(propRoute('core/admin/route/api.php', array('gid' => 1) + $vars, $post)->kind === 'token', 'the super admin can no longer register');
+        propAssert(propRoute('core/admin/route/api.php', array('gid' => 752) + $vars, array('operation' => 'start') + $post)->kind === 'token', 'sub-admins lost the other cloud actions');
+    });
+
+    $db = propSqliteDriver(
+        'CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0)',
+        "CREATE TABLE nn_scheduler_tasks (id INTEGER PRIMARY KEY, type TEXT, param TEXT, status INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', create_date INTEGER NOT NULL DEFAULT 0, run_date INTEGER NOT NULL DEFAULT 0, finish_date INTEGER NOT NULL DEFAULT 0)",
+        'CREATE TABLE nn_attachment_jobs (id INTEGER PRIMARY KEY, options TEXT)'
+    );
+    if (!$db) return;
+    $handlers = new \ReflectionProperty($queue, 'handlers');
+    PHP_VERSION_ID < 80100 and $handlers->setAccessible(true);
+    $oldHandlers = $handlers->getValue();
+    $ran = array();
+    foreach (array('attachment_sync', 'cron_source') as $type) {
+        $queue::registerHandler($type, static function (array $param, int $id) use (&$ran) { $ran[] = $id; });
+    }
+    try {
+        propSandbox($db, $conf, $groups, static function () use ($db, $queue, $manage, &$ran) {
+            $pdo = $db->connect();
+            $fill = static function (array $tasks, array $jobs = array()) use ($pdo, &$ran): void {
+                $ran = array();
+                $pdo->exec('DELETE FROM nn_scheduler_tasks');
+                $pdo->exec('DELETE FROM nn_attachment_jobs');
+                foreach ($tasks as $row) {
+                    $row += array('type' => 'cron_source', 'param' => '{}', 'status' => 0, 'error' => '', 'create_date' => time(), 'run_date' => 0);
+                    $pdo->prepare('INSERT INTO nn_scheduler_tasks (id,type,param,status,error,create_date,run_date) VALUES (?,?,?,?,?,?,?)')
+                        ->execute(array($row['id'], $row['type'], $row['param'], $row['status'], $row['error'], $row['create_date'], $row['run_date']));
+                }
+                foreach ($jobs as $id => $options) $pdo->prepare('INSERT INTO nn_attachment_jobs (id,options) VALUES (?,?)')->execute(array($id, $options));
+                cache_delete(\App\Service\System\TaskQueueService::EMPTY_FLAG);
+            };
+            $rows = static fn(): array => array_column($pdo->query('SELECT * FROM nn_scheduler_tasks ORDER BY id')->fetchAll(), null, 'id');
+            $deny = static fn(string $type): callable => static fn(array $row): bool => $row['type'] !== $type;
+
+            // 不传过滤器：行为与命令行 worker 一直以来的一致
+            $fill(array(array('id' => 1), array('id' => 2, 'type' => 'attachment_sync'), array('id' => 3)));
+            propAssert(count($queue::processDetailed(2)) === 2 && $ran === array(1, 2), 'the plain queue order changed: ' . json_encode($ran));
+
+            // 被过滤的任务原样留在队列：不执行、不算失败、不改任何字段；排在前面也不挡住后面有权执行的任务
+            $tasks = array();
+            for ($id = 1; $id <= 230; $id++) $tasks[] = array('id' => $id, 'type' => 'attachment_sync');
+            $tasks[] = array('id' => 500);
+            $fill($tasks);
+            $before = $rows();
+            $done = $queue::processDetailed(1, $deny('attachment_sync'));
+            propAssert($ran === array(500) && count($done) === 1 && (int)$done[0]['id'] === 500, 'skipped tasks starve the runnable one: ' . json_encode($ran));
+            propAssert(array_slice($rows(), 0, 230, true) === array_slice($before, 0, 230, true), 'a skipped task was modified');
+            propAssert($queue::processDetailed(5, $deny('attachment_sync')) === array(), 'only forbidden tasks are left, yet something ran');
+            propAssert(cache_get($queue::EMPTY_FLAG) === null, 'a queue holding skipped tasks was flagged as empty, so the worker would ignore it');
+            propAssert(count($queue::processDetailed(1)) === 1 && $ran === array(500, 1), 'the worker can no longer run a task a sub-admin skipped');
+            $fill(array());
+            $queue::processDetailed(1, $deny('attachment_sync'));
+            propAssert(cache_get($queue::EMPTY_FLAG) !== null, 'a really empty queue is no longer flagged');
+
+            // 执行中断的任务走另一条回收路径，同样要先过滤
+            $stale = array('id' => 7, 'type' => 'attachment_sync', 'status' => 1, 'run_date' => time() - 4000);
+            $fill(array($stale));
+            $before = $rows();
+            propAssert($queue::processDetailed(1, $deny('attachment_sync')) === array() && $rows() === $before, 'an interrupted task was reclaimed without permission');
+            propAssert(count($queue::processDetailed(1)) === 1 && $ran === array(7), 'interrupted tasks are no longer reclaimed by the worker');
+
+            // 任务页按钮：FTP 任务只给超级管理员；读不到同步目标的按 FTP 处理；采集任务要有采集权限
+            $jobs = array(1 => '{"target":"ftp","mode":"background"}', 2 => '{"target":"local"}', 3 => '{broken', 5 => '{"mode":"background"}');
+            $sync = static fn(int $id, string $param, array $more = array()): array => $more + array('id' => $id, 'type' => 'attachment_sync', 'param' => $param);
+            $all = array(
+                $sync(1, '{"job":1}', array('error' => 'ftp://10.0.0.7 login failed', 'create_date' => time() - 10800)),
+                $sync(2, '{"job":2}'), $sync(3, '{"job":3}'), $sync(4, '{"job":99}'), $sync(5, '{"job":5}'), $sync(6, 'oops'),
+                array('id' => 10, 'param' => '{"code":"siteA","h":24}'),
+            );
+            foreach (array(751 => array(2), 752 => array(2, 10), 1 => array(1, 2, 3, 4, 5, 6, 10)) as $gid => $expected) {
+                $fill($all, $jobs);
+                $_REQUEST = array('safe_token' => bull_token_set(5, 'admin_task'));
+                $manage::queueRunOnce(5, $gid);
+                sort($ran);
+                propAssert($ran === $expected, "gid {$gid} ran " . json_encode($ran));
+                foreach (array_diff_key($rows(), array_flip($expected)) as $id => $row) {
+                    propAssert((int)$row['status'] === 0 && (int)$row['retry'] === 0 && (int)$row['run_date'] === 0, "gid {$gid} disturbed task {$id}");
+                }
+            }
+
+            // 任务列表：连同总数、各状态计数和「最早任务已等待」提示都不透露 FTP 任务的存在
+            $fill($all, $jobs);
+            $root = $manage::listPage(5, 1);
+            $sub = $manage::listPage(5, 751);
+            propAssert(array_keys($root['queueList']) === array(10, 6, 5, 4, 3, 2, 1) && $root['queueTotal'] === 7 && $root['queueStats']['pending'] === 7 && $root['queueWaitMinutes'] === 180, 'the super admin no longer sees every task: ' . json_encode($root));
+            propAssert($sub['queueError'] === '' && array_keys($sub['queueList']) === array(10, 2), 'a sub-admin sees tasks ' . json_encode(array_keys($sub['queueList'])));
+            propAssert($sub['queueTotal'] === 2 && $sub['queueStats'] === array('pending' => 2, 'running' => 0, 'finished' => 0, 'failed' => 0) && $sub['queueWaitMinutes'] === 0, 'counters reveal hidden tasks: ' . json_encode(array($sub['queueTotal'], $sub['queueStats'], $sub['queueWaitMinutes'])));
+            propAssert(!str_contains((string)json_encode($sub), '10.0.0.7'), 'an FTP error message reaches a sub-admin');
+            $cost = static function () use ($manage): int { $n = PropSqlitePdo::$statements; $manage::listPage(5, 751); return PropSqlitePdo::$statements - $n; };
+            $few = $cost();
+            $many = $all;
+            $manyJobs = $jobs;
+            for ($id = 101; $id <= 160; $id++) { $many[] = $sync($id, '{"job":' . $id . '}'); $manyJobs[$id] = '{"target":"ftp"}'; }
+            $fill($many, $manyJobs);
+            $more = $cost();
+            propAssert($more === $few, "the task list queries per attachment task: {$few} statements became {$more}");
+
+            // 路由传的是当前操作者的组：默认值是超级管理员，漏传等于没拦
+            $vars = array('uid' => 5, 'conf' => App::get('conf'));
+            $fill($all, $jobs);
+            $post = static fn(int $gid, int $type): PropSignal => propRoute('core/admin/route/task.php', array('gid' => $gid, 'method' => 'POST') + $vars, array(0 => 'task', 'type' => (string)$type, 'safe_token' => bull_token_set(5, 'admin_task')));
+            propAssert($post(751, 1)->getMessage() === lang('user_group_insufficient_privilege'), 'type=1 queues collection jobs without manageapi');
+            propAssert($post(752, 1)->status === 0, 'type=1 is refused for an admin with manageapi');
+            propAssert($post(751, 2)->status === 0 && $ran === array(2), 'type=2 runs with the wrong group: ' . json_encode($ran));
+            $view = propRoute('core/admin/route/task.php', array('gid' => 751, 'method' => 'GET') + $vars, array(0 => 'task'));
+            propAssert($view->kind === 'view' && !isset($view->vars['queueList'][1]) && isset($view->vars['queueList'][10]), 'the task page lists hidden tasks');
+        });
+    } finally {
+        $handlers->setValue(null, $oldHandlers);
+        set_time_limit(0);
+    }
+});
+
+// =========================================================================
+// P76: 限流——IPv6 换后缀绕过、计数无处可存时放行、违规计数互相覆盖、弹幕颜色夹带换行
+// =========================================================================
+runProperty('P76', 'Rate limits hold across an IPv6 /64, without storage and under concurrency', 1, static function (PropRng $r, int $t) {
+    $throttle = \App\Service\System\ThrottleService::class;
+    list($home, $moved, $other) = array('2001:db8:5:1::10', '2001:db8:5:1:ffff:0:2:3', '2001:db8:5:2::10'); // 前两个同属一个 /64
+    $memory = $GLOBALS['g_multi_cache']; // 只有请求内存层：写入总是成功，但下一个请求看不到
+    $useCache = static function ($multi, $single = null): void { $GLOBALS['g_multi_cache'] = $multi; $_SERVER['cache'] = $single; };
+    try {
+        propSandbox(null, array(), array(), static function (string $tmp) use ($throttle, $memory, $useCache) {
+            $allowed = static fn(string $scene): array => array_map(static fn(): bool => $throttle::check($scene, 'k', 2, 300), range(1, 4));
+
+            // 计数无处可存：安全场景第一次就拒绝，其余场景照旧放行
+            file_put_contents($tmp . '/file', '');
+            $throttle::$storeDir = $tmp . '/file/sub'; // 上级是普通文件，root 也建不出这个目录
+            $failing = new class { public function get($k) { return null; } public function set($k, $v, $life = 0) { return false; } };
+            foreach (array('memory only' => array($memory), 'no cache' => array(null), 'failing cache' => array(null, $failing)) as $label => $cache) {
+                $useCache(...$cache);
+                foreach (array('install_token', 'login', 'passwd_change', 'user_create', 'admin_login', 'register') as $scene) {
+                    propAssert(!$throttle::check($scene, 'k', 5, 300), "{$scene} has no limit when its counter cannot be stored ({$label})");
+                }
+                propAssert($allowed('front_search') === array(true, true, true, true), "ordinary pages are blocked when counters cannot be stored ({$label})");
+                propAssert($throttle::hit('mw_viol', 'k', 300) === null, "hit() returned a count that was not stored ({$label})");
+            }
+
+            // 只要有一处真能存住，就按次数限制，不误拒
+            $working = new class { public array $rows = array(); public function get($k) { return $this->rows[$k] ?? null; } public function set($k, $v, $life = 0) { $this->rows[$k] = $v; return true; } };
+            $useCache(null, $working);
+            propAssert($allowed('login') === array(true, true, false, false), 'a working cache is not used as the last resort');
+            propAssert(!$throttle::peek('login', 'k', 4, 300) && $throttle::peek('login', 'k', 5, 300), 'peek() disagrees with the count held in the cache');
+            $useCache(null);
+            $throttle::$storeDir = $tmp . '/store';
+            propAssert($allowed('login') === array(true, true, false, false), 'file counters no longer work');
+            propAssert(!$throttle::peek('login', 'k', 4, 300) && $throttle::peek('login', 'k', 5, 300), 'peek() disagrees with the count held in a file');
+            if (file_exists('/dev/full')) { // 磁盘写满：文件打得开、写不进
+                mkdir($tmp . '/full');
+                symlink('/dev/full', $tmp . '/full/' . md5('throttle_login_' . md5('k') . '|300') . '.cnt');
+                $throttle::$storeDir = $tmp . '/full';
+                propAssert(!$throttle::check('login', 'k', 5, 300), 'a full disk resets the login counter on every attempt');
+            }
+
+            // runtime/ 写不了时退到系统临时目录里本站专用的私有目录，计数跨请求有效
+            mkdir($tmp . '/app');
+            mkdir($tmp . '/sys');
+            file_put_contents($tmp . '/app/runtime', '');
+            $private = $tmp . '/sys/nncms_throttle_' . substr(hash('sha256', $tmp . '/app/'), 0, 12);
+            $run = static fn(string $code, int $copies = 1): string => propRunPhp('define("APP_PATH", ' . var_export($tmp . '/app/', true) . ');
+                foreach (array("func/globals.php", "cache/cache.php", "app/Service/System/ThrottleService.php") as $f) require ' . var_export(CORE_PATH, true) . ' . $f;
+                ' . $code, array('sys_temp_dir' => $tmp . '/sys'), $copies);
+            $attempt = 'echo (int)\App\Service\System\ThrottleService::check("login", "k", 2, 300);';
+            propAssert($run($attempt . $attempt) === '11' && $run($attempt) === '0', 'login attempts are not counted across requests when runtime/ is not writable');
+            propAssert(is_dir($private) && (fileperms($private) & 0777) === 0700, 'the fallback directory is not private');
+            propAssert($run('echo (int)\App\Service\System\ThrottleService::peek("login", "k", 3, 300);') === '0', 'peek() ignores the fallback directory');
+
+            // 临时目录人人可写：别人预先放好的目录或符号链接一律不用
+            foreach (array('open', 'link', 'foreign') as $trap) {
+                is_link($private) ? unlink($private) : rmdir_recusive($private);
+                $target = $trap === 'link' ? $tmp . '/elsewhere' : $private;
+                mkdir($target, 0700);
+                if ($trap === 'open') chmod($private, 0777);
+                if ($trap === 'link') symlink($target, $private);
+                if ($trap === 'foreign' && !@chown($private, 12345)) continue; // 非 root 环境造不出别人的目录
+                propAssert($run($attempt) === '0' && glob($target . '/*') === array(), "a planted fallback directory is trusted ({$trap})");
+            }
+
+            // 并发计数一次都不丢
+            is_link($private) ? unlink($private) : rmdir_recusive($private);
+            $counts = explode("\n", trim($run('for ($i = 0; $i < 100; $i++) $n = \App\Service\System\ThrottleService::hit("mw_viol", "k", 86400); echo $n, "\n";', 4)));
+            propAssert(count($counts) === 4 && max(array_map('intval', $counts)) === 400, 'concurrent hits overwrite each other: ' . implode(',', $counts));
+        });
+
+        $conf = array('cdn_on' => 0, 'cookie_domain' => '', 'danmu' => array('danmu_toggle' => 0));
+        propSandbox(null, $conf, array(), static function (string $tmp) use ($throttle, $memory, $useCache, $home, $moved, $other) {
+            $useCache($memory);
+            $throttle::$storeDir = $tmp . '/store';
+            $_SERVER['HTTP_USER_AGENT'] = 'Mozilla/5.0';
+            $at = static function (string $ip): void { $_SERVER['REMOTE_ADDR'] = $_SERVER['ip'] = $ip; };
+            // 同一 /64 用满次数后换后缀仍被拒，另一个 /64 不受影响
+            $shared = static function (callable $allowed, int $max) use ($home, $moved, $other): bool {
+                for ($i = 0; $i < $max; $i++) if (!$allowed($home)) return false;
+                return !$allowed($moved) && $allowed($other);
+            };
+
+            // 中间件在命令行下整体放行：在它的命名空间内换成 Web 环境，并接住状态码与响应头
+            eval('namespace App\Middleware;
+                const PHP_SAPI = "fpm-fcgi";
+                const IN_ADMIN = true;
+                function defined($name) { return $name === "IN_ADMIN" ? $GLOBALS["prop_entry"] === "admin.php" : \defined($name); }
+                function header($line) { $GLOBALS["prop_sent"][] = $line; }
+                function http_response_code($code) { $GLOBALS["prop_sent"][] = $code; }');
+            $next = new class implements \Psr\Http\Server\RequestHandlerInterface { public function handle($request) { return 'passed'; } };
+            // 返回 0=放行，否则为 429 响应要求等待的秒数
+            $visit = static function (string $ip, array $config = array(), string $entry = 'index.php') use ($next, $at): int {
+                $at($ip);
+                $GLOBALS['prop_entry'] = $entry;
+                $GLOBALS['prop_sent'] = array();
+                $_SERVER['SCRIPT_FILENAME'] = APP_PATH . $entry;
+                $config += array('enable' => true, 'session_limit' => 100000, 'ip_limit' => 100000, 'ip_window' => 600, 'api_limit' => 2, 'api_window' => 600, 'penalty_base' => 60, 'penalty_max' => 100000);
+                ob_start();
+                try {
+                    $result = (new \App\Middleware\ThrottleMiddleware($config))->process(null, $next);
+                } finally {
+                    $body = (string)ob_get_clean();
+                }
+                if ($result === 'passed') return 0;
+                propAssert($result === false && $GLOBALS['prop_sent'][0] === 429 && $body !== '', 'a blocked visitor must get a 429 page');
+                return (int)substr($GLOBALS['prop_sent'][1], strlen('Retry-After: '));
+            };
+            $limit = static fn(int $max, string $entry = 'index.php'): callable => static fn(string $ip): bool => $visit($ip, array('ip_limit' => $max), $entry) === 0;
+
+            propAssert($shared($limit(2), 2), 'an IPv6 visitor escapes the page limit by changing the address suffix');
+            propAssert($visit($home) > 0 && $visit($moved) > 0 && $visit($other) === 0, 'the penalty does not cover the whole /64, or covers more');
+            cache_delete('penalty:' . ip_rate_bucket($home));
+            propAssert($visit($home, array('ip_limit' => 2)) === 360, 'violations from one /64 are not added up');
+            propAssert($shared($limit(1, 'admin.php'), 30), 'an IPv6 visitor escapes the admin entry limit');
+            propAssert($shared($limit(2, 'api.php'), 2), 'an IPv6 visitor escapes the api.php limit');
+
+            // 违规次数不靠缓存累计：缓存不可用时惩罚照样逐级加重
+            $useCache(null);
+            $waits = array_map(static fn(): int => $visit('203.0.113.5', array('ip_limit' => 1)), range(1, 4));
+            propAssert($waits === array(0, 60, 360, 2160), 'penalties do not escalate without a cache: ' . json_encode($waits));
+            propAssert($visit('203.0.113.6', array('ip_limit' => 1)) === 0, 'neighbouring IPv4 addresses share a limit');
+            $useCache($memory);
+
+            // api.php：黑名单先于限流，按完整地址匹配；持有效令牌的机器流量仍豁免
+            cache_set('ip_blacklist:203.0.113.9', 1, 600);
+            cache_set('ip_blacklist:2001:db8:6::1', 1, 600);
+            foreach (array('203.0.113.9', '2001:db8:6::1') as $ip) {
+                propAssert($visit($ip, array(), 'api.php') > 0, "a blacklisted address still reaches api.php: {$ip}");
+                propAssert($visit($ip, array('verify_blacklist' => false), 'api.php') === 0, 'the blacklist switch no longer works on api.php');
+            }
+            propAssert($visit('2001:db8:6::2', array(), 'api.php') === 0, 'the blacklist blocks a neighbouring address');
+            $_SERVER['HTTP_X_NNCMS_TOKEN'] = api_wire_token('api');
+            propAssert($visit('203.0.113.9', array(), 'api.php') === 0, 'a valid machine token is no longer exempt');
+            unset($_SERVER['HTTP_X_NNCMS_TOKEN']);
+
+            // 弹幕与登录页的专项限流
+            $busy = '操作过于频繁，请稍后再试';
+            $token = static function (string $ip) use ($at, $busy): bool {
+                $at($ip);
+                $vars = array('conf' => App::get('conf'), 'gid' => 0, 'uid' => 0, 'user' => array());
+                return !str_contains(propRoute('route/danmu.php', $vars, array(0 => 'danmu', 1 => 'token'))->getMessage(), $busy);
+            };
+            propAssert($shared($token, 30), 'an IPv6 visitor escapes the danmu token limit');
+            $send = static function (string $ip) use ($at, $busy): bool {
+                $at($ip);
+                $_REQUEST = array('safe_token' => bull_token_set(0, 'danmu_send'));
+                $res = \App\Service\Front\DanmuService::send(App::get('conf'), 0, array());
+                propAssert(empty($res['token_error']), 'the danmu token was refused before the limit was checked');
+                return $res['msg'] !== $busy;
+            };
+            propAssert($shared($send, 30), 'an IPv6 visitor escapes the danmu limit');
+            $say = static function (string $ip) use ($at): bool {
+                $at($ip);
+                return \App\Service\Content\DanmuService::validatePayload(array('vid' => 1, 'text' => '同一句话', 'color' => '#FFFFFF'))['ok'];
+            };
+            propAssert($shared($say, 1), 'an IPv6 visitor repeats the same danmu by changing the address suffix');
+            function_exists('App\Service\Front\message') || eval('namespace App\Service\Front; function message($code, $message, $extra = array()) { throw new \PropSignal("message", $code, (string)$message); }');
+            $login = static function (string $ip) use ($at): bool {
+                $at($ip);
+                try {
+                    return \App\Service\Front\RouteMetaService::check('user', 'login', 0, 'POST');
+                } catch (PropSignal $refused) {
+                    propAssert($refused->getMessage() === lang('login_too_frequent'), 'unexpected refusal: ' . $refused->getMessage());
+                    return false;
+                }
+            };
+            propAssert($shared($login, \App\Service\Front\RouteMetaService::load()['user']['login']['throttle']['max']), 'an IPv6 visitor escapes the login page limit');
+
+            // 弹幕颜色：只接受 6 位十六进制，统一成 #大写；保存的仍是完整的真实地址
+            $memo =& kv_request_cache();
+            $memo['content_schema_v1'] = 0;
+            $at('203.0.113.5');
+            foreach (array(array('abcdef', '#ABCDEF'), array('#aBcDeF', '#ABCDEF'), array('#123456', '#123456'), array("#abcdef\n", '#FFFFFF'), array("abcdef\n", '#FFFFFF'), array('#12345', '#FFFFFF'), array('##12345', '#FFFFFF'), array('red', '#FFFFFF'), array('', '#FFFFFF')) as list($input, $stored)) {
+                $_REQUEST = array('vid' => '1', 'text' => 'x', 'color' => $input);
+                $row = \App\Service\Content\DanmuService::buildSendPayload(0, array());
+                propAssert($row['color'] === $stored, 'danmu colour ' . json_encode($input) . ' was stored as ' . json_encode($row['color']));
+                propAssert($row['ip'] === ip2long('203.0.113.5'), 'the sender address is no longer stored');
+            }
+        });
+    } finally {
+        $throttle::$storeDir = null;
+        $GLOBALS['g_multi_cache'] = $memory;
+    }
+});
+
+// ---------- P78~P81 公用工具 ----------
+// 在子进程里跑一段 PHP，用于必须换签名公钥常量、要定义 IN_ADMIN，或被测函数会 exit 的用例。
+// $code 接在公用引导之后执行，可用 $root（仓库根）与 $site（一次性站点目录，即子进程的 APP_PATH）；
+// 须在标准输出打印一个 JSON，返回其解码结果。子进程有任何多余输出都会解码失败，并连同原文一起报出。
+$runChildPhp = static function (string $code, string $site): array {
+    $boot = <<<'PHP'
+<?php
+error_reporting(E_ALL);
+ini_set('display_errors', '1');
+list(, $root, $site) = $argv;
+define('APP_PATH', $site . '/');
+define('CORE_PATH', $root . '/core/');
+define('DEBUG', 0);
+define('SECRET', 'k');
+spl_autoload_register(static function ($class) use ($root) {
+    $f = $root . '/core/app/' . str_replace('\\', '/', substr($class, 4)) . '.php';
+    if (str_starts_with($class, 'App\\') && is_file($f)) require_once $f;
+});
+require $root . '/core/App.php';
+foreach (array('core/paths.php', 'core/func/globals.php', 'core/func/polyfill.php', 'core/func/array.php', 'core/func/validate.php', 'core/func/ip.php', 'core/func/misc.php', 'core/func/static.php', 'core/lib/core.php') as $f) require_once $root . '/' . $f;
+
+PHP;
+    $file = tempnam(sys_get_temp_dir(), 'pchild_');
+    file_put_contents($file, $boot . $code);
+    try {
+        $proc = proc_open(array(PHP_BINARY, $file, rtrim(APP_PATH, '/\\'), $site), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes);
+        propAssert(is_resource($proc), 'cannot start a child PHP process');
+        $out = (string)stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($proc);
+    } finally {
+        @unlink($file);
+    }
+    $res = json_decode($out, true);
+    propAssert(is_array($res), 'child process failed: ' . substr($out, 0, 800));
+    return $res;
+};
+// 逐字节拼一个 zip：ZipArchive 自己写不出重名条目和 `data//config.php` 这类路径。$entries 每项为 [条目名, 内容, Unix 权限位]
+$rawZip = static function (string $file, array $entries): ZipArchive {
+    $files = $central = '';
+    foreach ($entries as $e) {
+        $meta = pack('vvvvvVVVvv', 20, 0, 0, 0, 0x5a21, crc32($e[1]), strlen($e[1]), strlen($e[1]), strlen($e[0]), 0);
+        $central .= "PK\x01\x02" . pack('v', 0x031e) . $meta . pack('vvvVV', 0, 0, 0, ($e[2] ?? 0100644) << 16, strlen($files)) . $e[0];
+        $files .= "PK\x03\x04" . $meta . $e[0] . $e[1];
+    }
+    file_put_contents($file, $files . $central . "PK\x05\x06" . pack('vvvvVVv', 0, 0, count($entries), count($entries), strlen($central), strlen($files), 0));
+    $zip = new ZipArchive();
+    propAssert(true === $zip->open($file) && $zip->numFiles === count($entries), 'the crafted zip does not open');
+    return $zip;
+};
+
+// =========================================================================
+// P77: 安装向导随机 CSRF 密钥与备份后缀、后台登录锁定文案一致、Cookie 根路径兜底清除
+// =========================================================================
+runProperty('P77', 'Installer uses random CSRF secret and .php backup, admin lockout text matches, logout clears root cookies', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $instSrc = (string)file_get_contents(APP_PATH . 'core/install/index.php');
+    propAssert(str_contains($instSrc, 'install_csrf_secret()') && !str_contains($instSrc, 'nncms_install_bootstrap_'), 'installer still uses deterministic bootstrap CSRF key');
+    propAssert(str_contains($instSrc, '.installed.bak.php') && !str_contains($instSrc, '.installed.bak\''), 'installer still renames database.php to non-php .installed.bak');
+    propAssert(str_contains($instSrc, '.install_csrf_key.php') && str_contains($instSrc, 'install_csrf_fallback_path()'), 'installer does not clean up CSRF key files after install');
+
+    // 在子进程中抽取 install_csrf_* 辅助函数实测：两次独立目录生成不同 64-hex 随机密钥，同目录跨请求稳定，且文件以 <?php exit 保护
+    if (function_exists('proc_open')) {
+        $site1 = sys_get_temp_dir() . '/p77_a_' . getmypid() . '_' . bin2hex(random_bytes(3));
+        $site2 = sys_get_temp_dir() . '/p77_b_' . getmypid() . '_' . bin2hex(random_bytes(3));
+        mkdir($site1 . '/runtime', 0755, true);
+        mkdir($site2 . '/runtime', 0755, true);
+        try {
+            $probe = <<<'PHP'
+$src = (string)file_get_contents($root . '/core/install/index.php');
+$start = strpos($src, 'function install_csrf_dir_is_private(');
+$end = strpos($src, 'function install_assert_same_origin()');
+eval(substr($src, $start, $end - $start));
+$k1 = install_csrf_secret();
+$k2 = install_csrf_secret();
+$raw = (string)@file_get_contents(APP_PATH . 'runtime/.install_csrf_key.php');
+$tok = install_csrf_token($k1);
+echo json_encode(array(
+    'k1' => $k1,
+    'k2' => $k2,
+    'raw_head' => substr($raw, 0, 26),
+    'ok_today' => install_verify_csrf($tok, $k1),
+    'ok_prev' => install_verify_csrf(install_csrf_token($k1, -1), $k1),
+    'bad_tok' => install_verify_csrf(str_repeat('0', 32), $k1),
+));
+PHP;
+            $r1 = $runChildPhp($probe, $site1);
+            $r2 = $runChildPhp($probe, $site2);
+            propAssert(preg_match('/^[a-f0-9]{64}$/', (string)$r1['k1']) === 1 && $r1['k1'] === $r1['k2'], 'install CSRF secret is not stable 64-hex');
+            propAssert(preg_match('/^[a-f0-9]{64}$/', (string)$r2['k1']) === 1 && $r1['k1'] !== $r2['k1'], 'two fresh installs produced the same CSRF secret');
+            propAssert(str_starts_with((string)$r1['raw_head'], "<?php exit('Access Denied'"), 'install CSRF secret file lacks PHP exit guard');
+            propAssert($r1['ok_today'] === true && $r1['ok_prev'] === true && $r1['bad_tok'] === false, 'install CSRF verification failed');
+        } finally {
+            rmdir_recusive($site1);
+            rmdir_recusive($site2);
+        }
+    }
+
+    // 后台登录账户级锁定文案前后统一，避免借提示词差异枚举账户是否存在
+    $admSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Admin/AdminIndexService.php');
+    propAssert(substr_count($admSrc, '该账户登录失败次数过多，请稍后再试') >= 2 && !str_contains($admSrc, '该账户在过去 10 分钟内'), 'AdminIndexService lockout messages diverge');
+
+    // 前台/会员登出均补根路径 `/` 清理，与 admin_token_clean() 一致
+    $uaSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Account/UserAuthService.php');
+    $fuSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Front/UserService.php');
+    propAssert(str_contains($uaSrc, "\$rootOpt['path'] = '/';") && str_contains($fuSrc, "\$rootOpt['path'] = '/';"), 'UserAuthService/Front\\UserService missing root-path cookie fallback cleanup');
+});
+
+// =========================================================================
+// P78: 商店替换清单只返回签过名的那份；升级包、主题、插件都不能被旧版本顶替
+// =========================================================================
+runProperty('P78', 'Signed store data is what gets used, and no signed old package can downgrade a site', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $cloud = \App\Service\System\CloudOpsService::class;
+    // 版本闸：缺版本、与商店下发不一致、比当前旧，一律拒绝；同版本允许（修复安装）
+    foreach (array(
+        array('1.0.6', '1.0.5', '1.0.6', true), array('1.0.5', '1.0.5', '1.0.5', true), array('1.0.10', '1.0.9', '', true), array('1.0.0', '', '', true),
+        array('', '1.0.5', '1.0.6', false), array('', '', '', false), array('1.0.7', '1.0.5', '1.0.6', false), array('1.0.4', '1.0.5', '1.0.4', false),
+        array('1.0.4', '1.0.5', '', false), array('1.0.9', '1.0.10', '1.0.9', false), array('1.0.5-beta', '1.0.5', '', false),
+    ) as $c) {
+        propAssert($cloud::upgradeVersionAllowed($c[0], $c[1], $c[2]) === $c[3], 'version gate is wrong for ' . json_encode($c));
+    }
+
+    // 没有签名的旧商店照常可用；签名不对的一律不返回数据
+    $parse = static fn(array $data, array $top = array()): array => $cloud::parseStoreReplacementsResponse((string)json_encode($top + array('code' => 0, 'data' => $data)));
+    propAssert($parse(array('list' => array(array('id' => 1)))) === array(array(array('id' => 1)), ''), 'an unsigned legacy response is refused');
+    propAssert($parse(array('list' => array(array('id' => 1)), 'sig' => '')) === array(array(array('id' => 1)), ''), 'an empty sig field must count as unsigned');
+    foreach (array('', 'oops', '[]', '{"data":{"list":"x"}}', '{"data":"x"}', '"x"') as $raw) {
+        list($rows, $err) = $cloud::parseStoreReplacementsResponse($raw);
+        propAssert($rows === array() && $err !== '', 'a malformed response is not reported: ' . $raw);
+    }
+    foreach (array(str_repeat('A', 86) . '==', 'x', array('x'), 1) as $sig) {
+        foreach (array(array(array('list' => array(array('id' => 1)), 'list_json' => '[{"id":2}]', 'sig' => $sig, 'exp' => time() + 60), array()), array(array('list' => array(array('id' => 1))), array('sig' => $sig, 'exp' => time() + 60))) as $c) {
+            list($rows, $err) = $parse($c[0], $c[1]);
+            propAssert($rows === array() && $err !== '', 'data with a bad signature is returned: ' . json_encode($sig));
+        }
+    }
+
+    if (!function_exists('sodium_crypto_sign_keypair') || !class_exists('ZipArchive') || !function_exists('proc_open')) return;
+    $site = sys_get_temp_dir() . '/p78_' . getmypid() . '_' . bin2hex(random_bytes(3));
+    mkdir($site, 0755, true);
+    try {
+        // 公钥是常量，官方私钥又不在仓库里：在子进程换一把临时密钥，走真实的验签、下载后校验、解压和部署。只有网络、缓存和设置存储是桩
+        $res = $runChildPhp(<<<'PHP'
+define('APP_VERSION', '1.0.5');
+$kp = sodium_crypto_sign_keypair();
+define('NNCMS_STORE_SIGN_PUBKEY', base64_encode(sodium_crypto_sign_publickey($kp)));
+$sign = static fn(string $m): string => base64_encode(sodium_crypto_sign_detached($m, sodium_crypto_sign_secretkey($kp)));
+$net = array('body' => '', 'sig' => '', 'calls' => 0);
+function http_download_to_file($url, $dest) {
+    global $net;
+    $net['calls']++;
+    file_put_contents($dest, $net['body']);
+    return array('ok' => true, 'bytes' => strlen($net['body']), 'sha256' => hash('sha256', $net['body']), 'error' => 'ok', 'http_code' => 200, 'store_sig' => '', 'store_manifest_sig' => $net['sig'], 'store_sig_exp' => 0);
+}
+$cache = array('store_site_host' => 'store.invalid');
+function cache_get($k) { return $GLOBALS['cache'][$k] ?? null; }
+function cache_set($k, $v, $life = 0) { $GLOBALS['cache'][$k] = $v; return true; }
+function cache_delete($k) { unset($GLOBALS['cache'][$k]); return true; }
+$settings = array();
+function setting_get($k) { return $GLOBALS['settings'][$k] ?? null; }
+function setting_set($k, $v) { $GLOBALS['settings'][$k] = $v; return true; }
+$conf = array('cache_path' => $site . '/runtime/cache/', 'log_path' => $site . '/runtime/log/', 'cloud_api' => 'https://store.invalid/', 'version' => '1.0.5', 'admin_entry' => 'admin.php', 'auth_key' => str_repeat('ab', 32), 'compress' => 0);
+$config = array('version' => '1.0.5');
+$_SERVER['conf'] = $conf;
+App::set('conf', $conf);
+foreach (array('data', 'core/config', 'runtime/cache', 'runtime/log', 'runtime/tmp', 'plugins', 'template') as $d) mkdir($site . '/' . $d, 0755, true);
+use App\Service\System\CloudOpsService as Cloud;
+$pack = static function (array $files) use ($site): string {
+    $zip = new ZipArchive();
+    $zip->open($site . '/pkg.zip', ZipArchive::CREATE | ZipArchive::OVERWRITE);
+    foreach ($files as $name => $body) $zip->addFromString($name, $body);
+    $zip->close();
+    $bytes = (string)file_get_contents($site . '/pkg.zip');
+    unlink($site . '/pkg.zip');
+    return $bytes;
+};
+$left = static fn(string $prefix): int => count(glob($site . '/runtime/cache/' . $prefix . '*') ?: array());
+$out = array();
+
+// 替换清单
+$good = '[{"id":7,"old_domain":"a.example","new_domain":"b.example"}]';
+$evil = array(array('id' => 7, 'old_domain' => 'a.example', 'new_domain' => 'evil.example'));
+$ask = static function (string $payload, int $exp, array $data, bool $top = false) use ($sign): array {
+    $s = array('sig' => $sign('store_push|' . hash('sha256', $payload) . '|' . $exp), 'exp' => $exp);
+    return Cloud::parseStoreReplacementsResponse((string)json_encode($top ? array('data' => $data) + $s : array('data' => $data + $s), JSON_UNESCAPED_SLASHES));
+};
+$soon = time() + 600;
+$out['rep'] = array(
+    'tampered list' => $ask($good, $soon, array('list_json' => $good, 'list' => $evil)),
+    'no list at all' => $ask($good, $soon, array('list_json' => $good)),
+    'top level sig' => $ask($good, $soon, array('list_json' => $good, 'list' => $evil), true),
+    'signed list only' => $ask($good, $soon, array('list' => json_decode($good, true))),
+    'empty signed list' => $ask('[]', $soon, array('list_json' => '[]', 'list' => $evil)),
+    'edited list_json' => $ask($good, $soon, array('list_json' => json_encode($evil), 'list' => $evil)),
+    'expired' => $ask($good, time() - 5, array('list_json' => $good, 'list' => $evil)),
+    'far future' => $ask($good, time() + 30 * 86400, array('list_json' => $good, 'list' => $evil)),
+);
+foreach (array('oops', 'null', '1', '"x"', '') as $payload) $out['invalid'][] = $ask($payload, $soon, array('list_json' => $payload, 'list' => $evil));
+
+// 整站升级
+$up = static function (string $pkgVer, string $expected, array $more = array(), string $signedVer = '', string $url = 'https://store.invalid/x.zip') use (&$net, $pack, $sign, $site, $left): array {
+    $logRel = 'runtime/log/' . date('Ym') . '/upgrade_error.php';
+    foreach (array('core/config/upgrade_deleted.php', 'pwned.txt', 'migrated.txt', $logRel) as $f) if (is_file($site . '/' . $f)) unlink($site . '/' . $f);
+    file_put_contents($site . '/core/x.php', 'live');
+    file_put_contents($site . '/old.txt', 'old');
+    file_put_contents($site . '/data/config.php', "<?php\nreturn array(\n  'version' => '1.0.5',\n);\n");
+    $files = $more + array('core/x.php' => 'pkg');
+    if ('' !== $pkgVer) $files['core/config/config.default.php'] = "<?php\nreturn array(\n  'version' => '" . $pkgVer . "',\n);\n";
+    $net = array('body' => $pack($files), 'sig' => '', 'calls' => 0);
+    $net['sig'] = $sign('cms|upgrade|' . ('' !== $signedVer ? $signedVer : $pkgVer) . '|' . hash('sha256', $net['body']));
+    $ok = Cloud::updateDown($url, $expected);
+    return array('ok' => $ok, 'live' => file_get_contents($site . '/core/x.php'), 'version' => (include $site . '/data/config.php')['version'], 'old' => is_file($site . '/old.txt'),
+        'pwned' => is_file($site . '/pwned.txt'), 'migrated' => is_file($site . '/migrated.txt'), 'left' => $left('upgrade_'), 'calls' => $net['calls'], 'logged' => is_file($site . '/' . $logRel));
+};
+$cipher = base64_encode((string)openssl_encrypt('https://store.invalid/x.zip', 'AES-256-CBC', hash('sha256', SECRET, true), OPENSSL_RAW_DATA, str_repeat("\0", 16)));
+$listOf = static fn(string $body): array => array('core/config/upgrade_deleted.php' => "<?php\n" . $body);
+$out['up'] = array(
+    'newer' => $up('1.0.6', '1.0.6', $listOf("/** 清单 */\nreturn array(\n    'old.txt',\n);\n")),
+    'same version' => $up('1.0.5', '1.0.5'),
+    'migration' => $up('1.0.6', '1.0.6', array('runtime/upgrade_sql.php' => "<?php\nfile_put_contents(APP_PATH . 'migrated.txt', '1');\n")),
+    'older' => $up('1.0.4', '1.0.4'),
+    'older than announced' => $up('1.0.4', '1.0.6'),
+    'other than announced' => $up('1.0.7', '1.0.6'),
+    'signed for the announced version only' => $up('1.0.7', '1.0.6', array(), '1.0.6'),
+    'no version inside' => $up('', '1.0.6', array(), '1.0.6'),
+    'code in the cleanup list' => $up('1.0.6', '1.0.6', $listOf("file_put_contents(APP_PATH . 'pwned.txt', '1');\nreturn array('old.txt');\n")),
+    'encrypted url' => $up('1.0.6', '1.0.6', array(), '', $cipher),
+);
+
+// 主题与插件：本机已装 2.0.0
+$out['theme'] = $out['plugin'] = array();
+foreach (array('1.9.0', '2.0.0', '2.1.0', '') as $ver) {
+    foreach (array('template', 'plugins') as $kind) {
+        rmdir_recusive($site . '/' . $kind . '/demo');
+        mkdir($site . '/' . $kind . '/demo', 0755, true);
+        file_put_contents($site . '/' . $kind . '/demo/conf.json', '{"name":"old","version":"2.0.0"}');
+    }
+    $body = $pack(array('demo/conf.json' => json_encode(array('name' => 'new') + ('' === $ver ? array() : array('version' => $ver))), 'demo/html/index.html' => '<p>x</p>'));
+    $net = array('body' => $body, 'sig' => $sign('theme|demo||' . hash('sha256', $body)), 'calls' => 0);
+    $ok = App\Service\System\TemplateService::download('https://store.invalid/t.zip', 'demo');
+    $out['theme'][$ver] = array($ok, json_decode((string)file_get_contents($site . '/template/demo/conf.json'), true)['name'], $left('theme_'));
+}
+// storePlugins() 在进程内记住清单，一个子进程只能验证一个插件版本
+$body = $pack(array('demo/conf.json' => '{"name":"new","version":"1.9.0"}'));
+$net = array('body' => $body, 'sig' => $sign('plugin|demo|1.9.0|' . hash('sha256', $body)), 'calls' => 0);
+$cache['store_plugins_v2'] = array(array('dir' => 'demo', 'name' => 'demo', 'version' => '1.9.0', 'software_version' => '', 'download_url' => 'https://store.invalid/p.zip', 'sha256' => '', 'sig' => ''));
+$ok = App\Service\System\AddonService::storeUpdate('demo');
+$out['plugin'] = array($ok, json_decode((string)file_get_contents($site . '/plugins/demo/conf.json'), true)['name'], App\Service\System\AddonService::$lastError);
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site);
+    } finally {
+        rmdir_recusive($site);
+    }
+
+    $signed = array(array('id' => 7, 'old_domain' => 'a.example', 'new_domain' => 'b.example'));
+    foreach (array('tampered list', 'no list at all', 'top level sig', 'signed list only') as $k) {
+        propAssert($res['rep'][$k] === array($signed, ''), "replacements, {$k}: " . json_encode($res['rep'][$k], JSON_UNESCAPED_UNICODE));
+    }
+    propAssert($res['rep']['empty signed list'] === array(array(), ''), 'a signed empty list must win over the unsigned one');
+    foreach (array('edited list_json', 'expired', 'far future') as $k) {
+        propAssert($res['rep'][$k][0] === array() && $res['rep'][$k][1] !== '', "replacements, {$k}: accepted");
+    }
+    foreach ($res['invalid'] as $i => $row) {
+        propAssert($row === array(array(), '商店替换清单签名载荷格式无效'), "a signed payload that is not a list must fail closed (#{$i}): " . json_encode($row, JSON_UNESCAPED_UNICODE));
+    }
+
+    $applied = static fn(array $u, string $ver): bool => $u['ok'] === true && $u['live'] === 'pkg' && $u['version'] === $ver && $u['left'] === 0;
+    propAssert($applied($res['up']['newer'], '1.0.6') && !$res['up']['newer']['old'], 'a normal upgrade broke: ' . json_encode($res['up']['newer']));
+    propAssert($applied($res['up']['same version'], '1.0.5'), 'a same-version repair is refused: ' . json_encode($res['up']['same version']));
+    propAssert($applied($res['up']['migration'], '1.0.6') && $res['up']['migration']['migrated'], 'the packaged migration did not run: ' . json_encode($res['up']['migration']));
+    foreach (array('older', 'older than announced', 'other than announced', 'signed for the announced version only', 'no version inside', 'code in the cleanup list', 'encrypted url') as $k) {
+        $u = $res['up'][$k];
+        propAssert($u['ok'] === false && $u['live'] === 'live' && $u['version'] === '1.0.5' && $u['old'] && !$u['pwned'], "upgrade, {$k}: the site changed: " . json_encode($u));
+        propAssert($u['left'] === 0 && $u['logged'], "upgrade, {$k}: files left behind or nothing logged: " . json_encode($u));
+    }
+    propAssert($res['up']['encrypted url']['calls'] === 0, 'an encrypted address is still decoded and downloaded');
+
+    propAssert($res['theme']['1.9.0'] === array(false, 'old', 0), 'an older theme replaced the installed one: ' . json_encode($res['theme']['1.9.0']));
+    foreach (array('2.0.0', '2.1.0', '') as $ver) {
+        propAssert($res['theme'][$ver] === array(true, 'new', 0), "theme version '{$ver}' is refused: " . json_encode($res['theme'][$ver]));
+    }
+    propAssert($res['plugin'][0] === false && $res['plugin'][1] === 'old' && str_contains($res['plugin'][2], '2.0.0'), 'an older plugin replaced the installed one: ' . json_encode($res['plugin'], JSON_UNESCAPED_UNICODE));
+});
+
+// =========================================================================
+// P79: 改名后的后台入口不出现在前台链接里；没开 CDN 不信回环转发头；模板里 `$v.count('x')` 不会编译成动态调用
+// =========================================================================
+runProperty('P79', 'The renamed admin entry stays private, loopback headers need cdn_on, dotted calls stay inert', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    require_once APP_PATH . 'core/model/view.php';
+    if (!function_exists('group_access')) {
+        // 与 core/model/user.php 里的同名函数一致；那份文件会和本套件的 user_read 桩重复声明，不能整个加载
+        function group_access($gid, $access) { return \App\Service\Account\GroupService::access($gid, $access); }
+    }
+    $bk = array($_SERVER, $GLOBALS['conf'] ?? null, App::get('conf'), $GLOBALS['gid'] ?? 0, $GLOBALS['grouplist'] ?? array());
+    try {
+        // 901 能进后台，902 不能，999 是不存在的用户组
+        $GLOBALS['grouplist'] = array(901 => array('gid' => 901, 'intoadmin' => 1), 902 => array('gid' => 902, 'intoadmin' => 0));
+        foreach (array(0, 1, 2, 3) as $mode) {
+            $conf = array('admin_entry' => 'x9k2m.php', 'url_rewrite_on' => $mode, 'path' => '/');
+            $GLOBALS['conf'] = $_SERVER['conf'] = $conf;
+            App::set('conf', $conf);
+            foreach (array(0, 902, 999, 1, 901) as $gid) {
+                $GLOBALS['gid'] = $gid;
+                foreach (array(3, TRUE) as $access) {
+                    $u = url('vod-edit', array('id' => 5), $access);
+                    if ($gid === 1 || $gid === 901) {
+                        propAssert($u === '/x9k2m.php?0=vod&1=edit&id=5', "mode {$mode}, gid {$gid}: an administrator lost the admin link: {$u}");
+                    } else {
+                        propAssert(!str_contains($u, 'x9k2m') && $u === url('vod-edit', array('id' => 5), FALSE), "mode {$mode}, gid {$gid}: the admin entry leaked: {$u}");
+                    }
+                }
+            }
+        }
+        $GLOBALS['gid'] = 0;
+        propAssert(!str_contains(url('x', array(), 3), 'x9k2m'), 'url(x, [], 3) leaked the admin entry');
+
+        // 回环上的转发头谁都能写进来，开了 cdn_on 才信；直连的 Cloudflare 边缘不受影响
+        $https = static function (string $remote, array $headers, array $conf): bool {
+            unset($_SERVER['HTTP_X_FORWARDED_PROTO'], $_SERVER['HTTP_CF_VISITOR'], $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_X_REAL_IP']);
+            $_SERVER = $headers + array('REMOTE_ADDR' => $remote, 'SERVER_PORT' => 80, 'HTTPS' => 'off') + $_SERVER;
+            return http_is_https($conf);
+        };
+        $proto = array('HTTP_X_FORWARDED_PROTO' => 'https');
+        $visitor = array('HTTP_CF_VISITOR' => '{"scheme":"https"}');
+        $claimsCf = array('HTTP_X_FORWARDED_FOR' => '203.0.113.9, 173.245.48.1');
+        foreach (array('127.0.0.1', '::1') as $lo) {
+            foreach (array($proto, $visitor, $proto + $claimsCf, $visitor + $claimsCf) as $h) {
+                foreach (array(array('cdn_on' => 0), array()) as $c) {
+                    propAssert(!$https($lo, $h, $c), "{$lo} is trusted without cdn_on: " . json_encode($h));
+                }
+            }
+            propAssert($https($lo, $proto, array('cdn_on' => 1)) && $https($lo, $visitor, array('cdn_on' => 1)), "{$lo} is no longer trusted with cdn_on");
+            propAssert($https($lo, array(), array('force_https' => 1)), 'force_https stopped working');
+        }
+        propAssert($https('173.245.48.1', $proto, array('cdn_on' => 0)) && $https('173.245.48.1', $visitor, array('cdn_on' => 0)), 'a direct Cloudflare peer is refused');
+        propAssert(!$https('173.245.48.1', $visitor, array('cdn_on' => 0, 'cdn_auto_cloudflare' => 0)), 'cdn_auto_cloudflare=0 is ignored');
+        propAssert(!$https('203.0.113.9', $proto + $visitor, array('cdn_on' => 1)), 'an arbitrary peer is trusted');
+    } finally {
+        list($_SERVER, $GLOBALS['conf'], $appConf, $GLOBALS['gid'], $GLOBALS['grouplist']) = $bk;
+        App::set('conf', $appConf);
+    }
+
+    // 后台页面自己（含未登录的登录页）仍要拿到真实入口
+    if (function_exists('proc_open')) {
+        $admin = $runChildPhp(<<<'PHP'
+define('IN_ADMIN', true);
+$_SERVER['conf'] = array('admin_entry' => 'x9k2m.php', 'url_rewrite_on' => 0);
+App::set('conf', $_SERVER['conf']);
+$GLOBALS['gid'] = 0;
+echo json_encode(array(url('index', '', TRUE), url('x', array(), 3)));
+PHP, sys_get_temp_dir());
+        propAssert($admin === array('/x9k2m.php?0=index', '/x9k2m.php?0=x'), 'back-office pages lost their own address: ' . json_encode($admin));
+    }
+
+    // 保存闸与编译器对点号路径的理解必须一致：放行的表达式不能编译出 `$v['x'](...)`
+    $scan = static fn(string $e): array => \App\Service\System\LexicalSafetyService::scanTemplate('{if:' . $e . '}x{/if}');
+    $bad = array("\$v.count('arg')", "\$v.a.count ('arg')", "!empty(\$v.a) && \$v.strtolower('ID')", "\$v.0('arg')", "\$v.array('arg')", "\$v.a.0count('arg')");
+    for ($i = 0; $i < 200; $i++) {
+        $e = '$v';
+        for ($k = $r->range(1, 3); $k > 0; $k--) $e .= '.' . $r->pick(array('count', 'a', '0', 'array', 'strtolower', 'b2', '12', 'intval', '_x', 'isset'));
+        $bad[] = $e . $r->pick(array('(', ' (', "\t(")) . $r->pick(array("'a'", '$v.a', '1')) . ')';
+    }
+    foreach ($bad as $e) {
+        $compiled = rep_vars(rep_dot($e));
+        propAssert(!preg_match('/\]\s*\(/', $compiled) && !preg_match("/'\]\w/", $compiled), "{$e} compiles to {$compiled}");
+        propAssert(!empty($scan($e)), "the save gate accepts {$e}");
+    }
+    propAssert(!empty($scan("\$v.count/**/('arg')")), 'a comment hides the call from the save gate');
+    foreach (array(
+        '$v.a.b' => "\$v['a']['b']",
+        'count($v.items) > 0' => "count(\$v['items']) > 0",
+        '$v.a.(int)($v.b) == 1' => "\$v['a'].(int)(\$v['b']) == 1",
+        '$v.a . count($v.b)' => "\$v['a'] . count(\$v['b'])",
+        '$v.count == 1' => "\$v['count'] == 1",
+        '($v.a) && (count($v.b))' => "(\$v['a']) && (count(\$v['b']))",
+        "!empty(\$v.a)&&\$v.b=='x'" => "!empty(\$v['a'])&&\$v['b']=='x'",
+    ) as $e => $want) {
+        propAssert(rep_dot($e) === $want, "{$e} compiles to " . rep_dot($e));
+        propAssert(empty($scan($e)), "the save gate refuses {$e}: " . json_encode($scan($e)));
+    }
+});
+
+// =========================================================================
+// P80: 用字符实体写的 // 与 /\ 浏览器照样当外站地址：富文本、播放器和影片编辑都要拦
+// =========================================================================
+runProperty('P80', 'Entity-encoded protocol-relative URLs are refused in rich text, player frames and the video editor', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $edit = \App\Service\Admin\VodEditService::class;
+    $bad = array('/&#47;evil.example', '/&sol;evil.example', '/&#92;evil.example', '/&#47evil.example', '/&bsol;evil.example', '/&#9;/evil.example', '/&Tab;&sol;evil.example', '/&amp;#47;evil.example', '//evil.example', '/\\evil.example');
+    // 随机组合：斜杠的各种写法之间夹浏览器会忽略的换行和制表符
+    for ($i = 0; $i < 100; $i++) {
+        $u = '/';
+        for ($k = $r->range(0, 2); $k > 0; $k--) $u .= $r->pick(array('&#9;', '&Tab;', '&#10;', '&NewLine;', '&#x0d;', '&#13'));
+        $bad[] = $u . $r->pick(array('&#47;', '&#047;', '&#47', '&#x2f;', '&#X2F;', '&#x2f', '&#x0002F;', '&sol;', '&#92;', '&#92', '&#x5c;', '&#x5C', '&bsol;')) . 'w.evil.example/' . $r->str(1, 6, 'xyz0189'); // 省略分号的十六进制实体会吞掉后面的 a-f，主机名不能以它们开头
+    }
+    foreach ($bad as $u) {
+        foreach (array('<a href="%s">t</a>', "<a href='%s'>t</a>", '<img src="%s">', '<area href="%s">') as $tag) {
+            $html = xn_html_safe(sprintf($tag, $u));
+            propAssert(!str_contains($html, 'evil.example'), "xn_html_safe kept {$u}: {$html}");
+        }
+        $frame = player_parse_build('/{url}', 1, 1, 1, substr($u, 1));
+        propAssert($frame === '', "player_parse_build framed {$u}: {$frame}");
+        propAssert(!$edit::picUrlAllowed($u), "the video editor accepts the picture {$u}");
+    }
+    foreach (array('javascript:alert(1)', '&#106;avascript:alert(1)', 'data&colon;image/png,x', 'upload/a.jpg', 'https:\\\\evil.example', 'ftp://a.example/x.jpg', '') as $u) {
+        propAssert(!$edit::picUrlAllowed($u), 'the video editor accepts the picture ' . $u);
+    }
+
+    // 正常地址原样保留；`&#20828;` 是汉字，不能按单字节误读成反斜杠
+    foreach (array('/upload/a.jpg', 'https://a.example/x.jpg?a=1&b=2', 'http://a.example/x.jpg?u=//b.example/y', '/search/&#20828;.html?a=1&amp;b=2', '/a?u=https://b.example/x') as $u) {
+        propAssert(xn_html_safe('<a href="' . $u . '">t</a>') === '<a href="' . $u . '">t</a>', 'xn_html_safe changed ' . $u . ': ' . xn_html_safe('<a href="' . $u . '">t</a>'));
+        propAssert(str_contains(xn_html_safe('<img src="' . $u . '">'), 'src="' . $u . '"'), 'xn_html_safe dropped the image ' . $u);
+        propAssert($edit::picUrlAllowed($u), 'the video editor refuses ' . $u);
+    }
+    propAssert(player_parse_build('/player/?url=', 1, 2, 3, 'https://a.example/1.m3u8?x=1&y=2') === '/player/?url=https://a.example/1.m3u8?x=1&y=2', 'a site player address changed');
+    propAssert(player_parse_build('/p/{vid}-{sid}-{nid}?u={url}', 1, 2, 3, 'abc') === '/p/1-2-3?u=abc', 'placeholders changed');
+    propAssert(player_parse_build('https://jx.example/?url=', 1, 2, 3, 'https://a.example/1.m3u8') === 'https://jx.example/?url=https://a.example/1.m3u8', 'a remote parser address changed');
+
+    // 播放地址：逐集过协议闸，线路段数不变，其余原样
+    foreach (array(
+        '' => '',
+        '第01集$https://a.example/1.m3u8#第02集$HTTP://a.example/2.m3u8$$$正片$https://b.example/x$y.mp4' => null,
+        '第1集$abc123#https://a.example/bare.m3u8$$$$$$第1集$/upload/v/1.mp4' => null,
+        '第1集$javascript:alert(1)#第2集$https://a.example/2.m3u8' => '第2集$https://a.example/2.m3u8',
+        '第1集$javascript&colon;alert(1)$$$正片$https://b.example/x.mp4' => '$$$正片$https://b.example/x.mp4',
+        '第1集$java&Tab;script:alert(1)$$$第1集$vbscript:x$$$第1集$ftp://a.example/1' => '$$$$$$',
+        '第1集$&#106;avascript:alert(1)' => '',
+    ) as $in => $want) {
+        propAssert($edit::filterPlayUrls((string)$in) === ($want ?? $in), "play_url {$in} became " . $edit::filterPlayUrls((string)$in));
+    }
+    // 与采集入库的同名规则一致，免得同一条地址采集能进、手工保存就丢
+    $m = new \ReflectionMethod(\App\Service\Collection\ApiExecutionService::class, 'filterPlayUrlScheme');
+    PHP_VERSION_ID < 80100 and $m->setAccessible(true);
+    for ($i = 0; $i < 100; $i++) {
+        $eps = array();
+        for ($k = $r->range(0, 4); $k > 0; $k--) $eps[] = $r->pick(array('第1集$', '', 'HD$')) . $r->pick(array('https://a.example/1.m3u8', 'http://b.example/2$3.mp4', 'javascript:x()', 'data:text/html,x', 'rtmp://c.example/l', 'id_9', '/v/1.mp4', ''));
+        $g = implode('#', $eps);
+        propAssert($edit::filterPlayUrls($g) === $m->invoke(null, $g), "differs from the import filter for {$g}");
+    }
+
+    // 走真实的编辑保存与海报同步：只有存库、商店请求是桩
+    if (!function_exists('proc_open') || !extension_loaded('curl')) return;
+    $save = static fn(array $post): array => $runChildPhp('$post = ' . var_export($post, true) . ';' . <<<'PHP'
+$conf = array('auth_key' => str_repeat('ab', 32), 'sitename' => '');
+$_SERVER['conf'] = $conf;
+App::set('conf', $conf);
+$_SERVER['HTTP_USER_AGENT'] = 'ua';
+$_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+$_SESSION = array();
+$json = true;
+require $root . '/core/lib/encrypt.php';
+require $root . '/core/admin/admin.func.php';
+class OriginStub { public static function saveManual(int $vid, array $update): bool { echo json_encode($update); return false; } }
+class_alias('OriginStub', 'App\Service\Collection\VideoOriginService');
+$_REQUEST = $post + array('safe_token' => bull_token_set(0, 'admin_vod_update'));
+App\Service\Admin\VodEditService::update(1);
+PHP, sys_get_temp_dir());
+    $row = $save(array('pic' => ' /upload/a.jpg ', 'pic_slide' => 'https://a.example/b.jpg?x=1&y=2', 'play_url' => '第1集$java"script:alert(1)#第2集$https://a.example/2.m3u8$$$第1集$data&colon;text/html,x#第2集$id_9'));
+    propAssert(array($row['pic'] ?? null, $row['pic_slide'] ?? null) === array('/upload/a.jpg', 'https://a.example/b.jpg?x=1&y=2'), 'the editor changed a normal picture address: ' . json_encode($row, JSON_UNESCAPED_UNICODE));
+    propAssert($row['play_url'] === '第2集$https://a.example/2.m3u8$$$第2集$id_9', 'the editor saved play_url as ' . $row['play_url']);
+    // 引号在入库前会被剥掉：`/"/host` 剥完就是外站地址
+    foreach (array('pic' => '/&#47;evil.example/a.jpg', 'pic_slide' => '/"/evil.example/a.jpg') as $field => $u) {
+        $row = $save(array($field => $u));
+        propAssert(($row['code'] ?? null) === -1 && !isset($row['pic']), "the editor saved {$field}={$u}: " . json_encode($row, JSON_UNESCAPED_UNICODE));
+    }
+    $sent = $runChildPhp(<<<'PHP'
+class CloudStub { public static function codes() { return array('hb' => '/?hb'); } public static function cloudUrl($u) { return 'https://store.invalid/?hb'; } }
+class_alias('CloudStub', 'App\Service\System\CloudOpsService');
+function outbound_request_context() { return ''; }
+function _curl_setup() { return curl_init(); }
+function outbound_curl_exec() { return json_encode(array('hb' => array(
+    array('douban_id' => '1', 'pic_slide' => '/&#47;evil.example/a.jpg'), array('douban_id' => '2', 'pic_slide' => '/"/evil.example/a.jpg'), array('douban_id' => '3', 'pic_slide' => 'https://a.example/b.jpg'),
+    array('douban_id' => '4', 'pic_slide' => '/upload/c.jpg'), array('douban_id' => '', 'pic_slide' => '/upload/d.jpg'), array('douban_id' => '5', 'pic_slide' => '/&sol;evil.example/a.jpg'),
+))); }
+class RepoStub { public static function vod() { return new class { public function bigUpdate($cond, $update, $db) { echo json_encode($update); return 0; } }; } }
+class_alias('RepoStub', 'App\Repository\RepositoryFactory');
+App\Service\Admin\VodEditService::posterSync();
+PHP, sys_get_temp_dir());
+    propAssert(array_map('current', $sent) === array(3 => 'https://a.example/b.jpg', 4 => '/upload/c.jpg'), 'poster sync wrote ' . json_encode($sent));
+});
+
+// =========================================================================
+// P81: 静态路径、升级包与主题包：换个写法绕过检查的路径一律拒绝
+// =========================================================================
+runProperty('P81', 'Path tricks cannot reach plugin internals, runtime config or executable theme markup', 1, static function (PropRng $r, int $t) use ($runChildPhp, $rawZip) {
+    foreach (array(
+        '/template/default/html./index.html', '/template/default/html /index.html', '/template/default/html. ./x.css', '/runtime./log/a.txt', '/upload/a.jpg.', '/upload/a.jpg ', '/data /x.txt',
+        '/plugins/demo/hook/x.js', '/plugins/demo/HOOK/x.js', '/plugins/demo/overwrite/static/x.css', '/plugins/demo/view/html/x.css', '/plugins/demo//view\\html/x.css', '/plugins/demo/template/x.css', '/plugins/demo/hook',
+    ) as $p) {
+        propAssert(static_path_is_blocked($p), 'not blocked: ' . $p);
+    }
+    foreach (array('/upload/a.b.jpg', '/upload/my file.jpg', '/plugins/demo/static/x.js', '/plugins/demo/view/x.css', '/plugins/demo/view/js/html/x.js', '/plugins/hook/x.js', '/template/demo/css/a.css', '/static/hook/x.js') as $p) {
+        propAssert(!static_path_is_blocked($p), 'wrongly blocked: ' . $p);
+    }
+
+    $cloud = \App\Service\System\CloudOpsService::class;
+    $theme = \App\Service\System\TemplateService::class;
+    $base = sys_get_temp_dir() . '/p81_' . getmypid() . '_' . bin2hex(random_bytes(3));
+    mkdir($base . '/site/template/demo/html', 0755, true);
+    $n = 0;
+    try {
+        // 软链能不能建取决于系统；建不了就跳过与软链有关的断言
+        $links = @symlink($base . '/site/template/demo/html', $base . '/site/template/demo/pub');
+        if ($links && function_exists('proc_open')) {
+            foreach (array('site/template/demo/css', 'site/upload', 'disk') as $d) mkdir($base . '/' . $d, 0755, true);
+            foreach (array('site/template/demo/html/s.txt', 'site/template/demo/css/a.css', 'site/upload/a.jpg', 'disk/b.jpg') as $f) file_put_contents($base . '/' . $f, 'BODY');
+            symlink($base . '/site/template/demo/css/a.css', $base . '/site/template/demo/css/link.css');
+            symlink($base . '/disk', $base . '/site/addons'); // 允许目录整个挂在站外的数据盘上
+            // 返回 [HTTP 状态码（没发送状态行时为 false）, 响应正文]
+            $request = static fn(string $p): array => $runChildPhp('ob_start(); register_shutdown_function(static function () { $b = ob_get_clean(); echo json_encode(array(http_response_code(), $b)); }); serveStaticFile(' . var_export($p, true) . ');', $base . '/site');
+            foreach (array('/template/demo/css/a.css' => true, '/upload/a.jpg' => true, '/addons/b.jpg' => true, '/template/demo/pub/s.txt' => false, '/template/demo/css/link.css' => false, '/template/demo/html/s.txt' => false) as $p => $served) {
+                $res = $request($p);
+                propAssert($served ? $res[1] === 'BODY' : $res === array(404, ''), "{$p}: " . json_encode($res));
+            }
+            // 搜索翻页把关键词原样放进路径，这类地址不读磁盘文件，要交还给动态路由（返回 false，不发 404）
+            foreach (array('/search/S.W.A.T./2.html', '/search/Dr. /3.html', '/search/a.b.js') as $p) {
+                propAssert($request($p) === array(false, ''), "{$p} no longer reaches the page router: " . json_encode($request($p)));
+            }
+            foreach (array('/data./x.txt', '/Core /x.js', '/search/.env.txt') as $p) {
+                propAssert($request($p) === array(404, ''), "{$p}: " . json_encode($request($p)));
+            }
+        }
+
+        if (class_exists('ZipArchive')) {
+            // 返回 [条目校验结论, 解压结论]
+            $try = static function (array $entries, int ...$limit) use ($rawZip, $cloud, $base, &$n): array {
+                $n++;
+                $zip = $rawZip("{$base}/{$n}.zip", $entries);
+                $got = array($cloud::validateUpgradeZip($zip), $cloud::extractZipBounded($zip, "{$base}/out{$n}", 1048576, ...$limit));
+                $zip->close();
+                return $got;
+            };
+            $ok = array(array('core/', ''), array('core/a.php', 'A'), array('static/b.js', 'B'), array('data/readme.txt', 'C'));
+            propAssert($try($ok) === array(true, true) && file_get_contents("{$base}/out{$n}/core/a.php") === 'A' && file_get_contents("{$base}/out{$n}/static/b.js") === 'B', 'a normal package is refused');
+            propAssert($try($ok, 4) === array(true, true) && $try($ok, 3) === array(true, false), 'the entry limit is not enforced');
+            foreach (array(
+                'data//config.php', 'data///database.php', 'core//config/config.php', 'core/config//site.php', 'core\\\\config.php', 'data/site.php', 'core/config/site.php', 'DATA/Site.PHP', 'data/config.php',
+            ) as $name) {
+                propAssert($try(array(array($name, 'x'))) === array(false, false), 'accepted ' . $name);
+            }
+            foreach (array(
+                array('core/a.php', 'core/a.php'), array('core/a.php', 'CORE/A.PHP'), array('core/a.php', 'core\\a.php'), array('core/', 'core/'), array('core/a', 'core/a/'),
+            ) as $pair) {
+                propAssert($try(array(array($pair[0], '1'), array('static/x.js', 'x'), array($pair[1], '2'))) === array(false, false), 'duplicate entries accepted: ' . json_encode($pair));
+            }
+            propAssert($try(array(array('core/link', '/etc', 0120777))) === array(false, false), 'a symlink entry is accepted');
+
+            if ($links) {
+                // 解压目录里预先埋了指向外面的软链：不能顺着它建目录或写文件
+                mkdir($base . '/outside');
+                foreach (array(array('core/sub/a.php', 'A'), array('core/a.php', 'A'), array('core/sub/', '')) as $e) {
+                    mkdir($dest = "{$base}/trap" . ++$n);
+                    symlink($base . '/outside', $dest . '/core');
+                    $zip = $rawZip("{$base}/{$n}.zip", array($e));
+                    propAssert(!$cloud::extractZipBounded($zip, $dest, 1048576), $e[0] . ' was extracted through a symlink');
+                    propAssert(glob($base . '/outside/*') === array(), $e[0] . ' reached a directory outside the target');
+                    $zip->close();
+                }
+                // 解压目录本身经软链访问是正常部署
+                mkdir($base . '/real');
+                symlink($base . '/real', $base . '/alias');
+                $zip = $rawZip($base . '/alias.zip', $ok);
+                propAssert($cloud::extractZipBounded($zip, $base . '/alias', 1048576) && is_file($base . '/real/core/a.php'), 'a symlinked cache directory stopped working');
+                $zip->close();
+            }
+        }
+
+        // 清理清单只当数据读：除「return 字符串数组」外的任何写法都不认，也不执行
+        $list = static function (string $code) use ($cloud, $base): ?array {
+            file_put_contents($base . '/list.php', $code);
+            return $cloud::loadLiteralStringListPhp($base . '/list.php');
+        };
+        propAssert($cloud::loadLiteralStringListPhp(APP_PATH . 'core/config/upgrade_deleted.php') === (include APP_PATH . 'core/config/upgrade_deleted.php'), 'the shipped cleanup list cannot be read');
+        propAssert($list("<?php\n// x\nreturn ['a', \"b/c.php\"];") === array('a', 'b/c.php') && $list('<?php return array();') === array(), 'a plain list is refused');
+        $mark = var_export($base . '/ran.txt', true);
+        foreach (array(
+            "<?php touch({$mark}); return array('a');", "<?php return array('a'); touch({$mark});", "<?php return array(touch({$mark}));", "<?php return array(('touch')({$mark}));", "<?php return ('touch')({$mark});", "<?php return ['touch']({$mark});",
+            '<?php return array(`id`);', '<?php $x = "a"; return array($x);', '<?php return array("a{$argv}");', "<?php return array(APP_PATH . 'a');", "<?php return array(PHP_VERSION);", "<?php return array('a' . 'b');",
+            "<?php return array('k' => 'a');", "<?php return array(array('a'));", "<?php return array('a' 'b');", "<?php return array(,);", "<?php return array('a',,'b');", "<?php return ['a');", "<?php return array('a')", "<?php return 'a';", '<?php return 1;', "['a']", "x<?php return array('a');", '',
+        ) as $code) {
+            propAssert($list($code) === null, 'accepted as a plain list: ' . $code);
+        }
+        propAssert(!file_exists($base . '/ran.txt'), 'the cleanup list was executed');
+        propAssert($cloud::loadLiteralStringListPhp($base . '/missing.php') === null, 'a missing list must not look like an empty one');
+
+        // 主题包：能在浏览器里跑脚本的标记文件只许放在 <目录>/html/ 下，服务器可解析的 shtml 等一律不收
+        $check = static function (string $rel) use ($theme, $base, &$n): string {
+            $root = "{$base}/t" . ++$n;
+            mkdir(dirname("{$root}/{$rel}"), 0755, true);
+            file_put_contents($root . '/demo/conf.json', '{"name":"demo"}');
+            file_put_contents("{$root}/{$rel}", '<p>x</p>');
+            return $theme::extractedThemeError($root, 'demo');
+        };
+        foreach (array('demo/evil.shtml', 'demo/html/evil.shtml', 'demo/a.SHTML', 'demo/a.xht', 'demo/html/a.xht', 'demo/a.mhtml', 'demo/a.mht', 'demo/a.html', 'demo/css/a.htm', 'demo/a.xhtml', 'demo/js/a.xml', 'demo/HTML/a.html', 'demo/sub/html/a.html', 'demo/html.html') as $rel) {
+            propAssert($check($rel) !== '', 'theme file accepted: ' . $rel);
+        }
+        foreach (array('demo/html/a.html', 'demo/html/user/a.htm', 'demo/html/a.xml', 'demo/css/a.css', 'demo/img/a.svg') as $rel) {
+            propAssert($check($rel) === '', 'theme file refused: ' . $rel . ': ' . $check($rel));
+        }
+    } finally {
+        rmdir_recusive($base);
+    }
+});
+
+// =========================================================================
+// P82: 反代来源判定：没开 cdn_on 只认直连的 Cloudflare 边缘；回环反代转来的 X-Real-IP 要和最右侧 XFF 对得上；X-Forwarded-Host 只认离本站最近的一跳
+// =========================================================================
+runProperty('P82', 'Loopback proxy headers cannot impersonate Cloudflare and the nearest X-Forwarded-Host wins', 1, static function (PropRng $r, int $t) {
+    require_once APP_PATH . 'core/admin/admin.func.php';
+    $bkServer = $_SERVER;
+    $bkConf = $GLOBALS['conf'] ?? array();
+    $request = static function (int $cdnOn, array $server) use ($bkServer, $bkConf): void {
+        $c = array_merge($bkConf, array('cdn_on' => $cdnOn, 'cdn_trusted_ips' => '', 'cdn_ip_header' => '', 'site_host' => '', 'allowed_hosts' => ''));
+        unset($c['cdn_auto_cloudflare']);
+        $_SERVER = $bkServer;
+        foreach (array('HTTP_CF_CONNECTING_IP', 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_FORWARDED_HOST', 'HTTP_ORIGIN', 'HTTP_SEC_FETCH_SITE') as $k) unset($_SERVER[$k]);
+        $_SERVER = array_merge($_SERVER, $server);
+        $GLOBALS['conf'] = $_SERVER['conf'] = $c;
+        App::set('conf', $c);
+    };
+    $cf = '173.245.48.9';        // Cloudflare 边缘网段内
+    $visitor = '198.51.100.7';
+    $attacker = '203.0.113.66';  // 反代看到的真实来源
+    $claimed = '192.0.2.10';     // 攻击者想冒充的访客
+    try {
+        // 1. cdn_on=0：回环反代转来的头不算数；直连的边缘照旧还原访客
+        foreach (array(
+            array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_REAL_IP' => $cf),
+            array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => $cf),
+            array('REMOTE_ADDR' => '::1', 'HTTP_X_REAL_IP' => '2606:4700::9'),
+        ) as $spoof) {
+            $request(0, $spoof + array('HTTP_CF_CONNECTING_IP' => $claimed));
+            propAssert(ip() === $spoof['REMOTE_ADDR'], 'cdn_on=0 trusted a loopback proxy header: ' . json_encode($spoof) . ' got ' . ip());
+        }
+        $request(0, array('REMOTE_ADDR' => $cf, 'HTTP_CF_CONNECTING_IP' => $visitor));
+        propAssert(ip() === $visitor, 'a direct Cloudflare peer is no longer recognised: ' . ip());
+
+        // 2. cdn_on=1：Nginx 标准写法里两个头都指向边缘；反代只写 XFF、放过伪造的 X-Real-IP 时取它看到的真实来源
+        $request(1, array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_REAL_IP' => $cf, 'HTTP_X_FORWARDED_FOR' => "$visitor, $cf", 'HTTP_CF_CONNECTING_IP' => $visitor));
+        propAssert(ip() === $visitor, 'nginx behind Cloudflare lost the visitor: ' . ip());
+        $request(1, array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_REAL_IP' => $cf, 'HTTP_X_FORWARDED_FOR' => "$claimed, $attacker", 'HTTP_CF_CONNECTING_IP' => $claimed));
+        propAssert(ip() === $attacker, 'forged X-Real-IP passed as Cloudflare: ' . ip());
+
+        // 3. X-Real-IP 自称边缘时，最右侧外网跳必须也是边缘；认不出的跳按不可信处理
+        foreach (array(
+            array('', true), array('127.0.0.1', true), array("$visitor, $cf", true), array("$visitor, $cf, 127.0.0.1", true),
+            array($attacker, false), array("$cf, $attacker", false), array("$cf, $attacker:4431", false),
+            array("$cf, $attacker, 127.0.0.1", false), array("$cf, not-an-ip", false),
+        ) as list($xff, $expected)) {
+            $request(1, array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_REAL_IP' => $cf, 'HTTP_X_FORWARDED_FOR' => $xff));
+            propAssert(request_from_verified_cloudflare('127.0.0.1') === $expected, "X-Forwarded-For '$xff' should " . ($expected ? '' : 'not ') . 'count as Cloudflare');
+        }
+
+        // 4. X-Forwarded-Host 靠左的段可能是浏览器自己带来的
+        foreach (array(
+            array(1, 'evil.example, admin.example.com', 'https://evil.example', false),
+            array(1, 'evil.example, admin.example.com', 'https://admin.example.com', true),
+            array(1, 'evil.example, admin.example.com:8443 , ', 'https://admin.example.com', true),
+            array(1, 'admin.example.com', 'https://admin.example.com', true),
+            array(1, ' , ', 'https://admin.example.com', false),
+            array(0, 'admin.example.com', 'https://admin.example.com', false),
+        ) as list($cdnOn, $forwarded, $origin, $expected)) {
+            $request($cdnOn, array('REQUEST_METHOD' => 'POST', 'REMOTE_ADDR' => '127.0.0.1', 'HTTP_HOST' => 'backend.internal', 'HTTP_X_FORWARDED_HOST' => $forwarded, 'HTTP_ORIGIN' => $origin));
+            propAssert(admin_same_origin_ok() === $expected, "cdn_on=$cdnOn X-Forwarded-Host '$forwarded' Origin $origin should be " . ($expected ? 'allowed' : 'refused'));
+        }
+    } finally {
+        $_SERVER = $bkServer;
+        $GLOBALS['conf'] = $bkConf;
+        App::set('conf', $bkConf);
+    }
+});
+
+// =========================================================================
+// P83: 出站主机名：127.0.0.1. 躲过数字 IP 检查被当成域名解析；`-host:port` 在 CURLOPT_RESOLVE 里是删除指令。这些写法不得进解析，也不得进固定列表
+// =========================================================================
+runProperty('P83', 'Trailing-dot numeric and hyphen-led hosts never reach DNS or the cURL pin list', 1, static function (PropRng $r, int $t) {
+    foreach (array('127.0.0.1.', '127.1.', '0x7f000001.', '0177.0.0.1.', '2130706433.', '169.254.169.254.', '-evil.example', 'a.-b.example', '.a.example', 'a..b.example', 'a.example..') as $h) {
+        propAssert(!outbound_url_safe("http://$h/", false), "host shape accepted: $h");
+        propAssert(!outbound_url_safe("http://$h/"), "host accepted: $h");
+    }
+    foreach (array('a-b.example', 'cdn_1.example', 'redis_cache', 'xn--tda.example', '93.184.216.34', '[2606:4700:4700::1111]') as $h) {
+        propAssert(outbound_url_safe("http://$h/", false), "host shape refused: $h");
+    }
+
+    // 离线时 DNS 必然失败，看不出是谁拦下的：换成「任何名字都解析到同一公网地址」的解析器（泛解析、运营商劫持）再测
+    if (function_exists('proc_open')) {
+        $code = <<<'PHP'
+            $asked = array();
+            function dns_get_record($host, $type) { $GLOBALS['asked'][] = $host; return DNS_A === $type ? array(array('ip' => '93.184.216.34')) : array(); }
+            function gethostbyname($host) { $GLOBALS['asked'][] = $host; return '93.184.216.34'; }
+            define('APP_PATH', $argv[1]);
+            foreach (array('core/func/globals.php', 'core/func/http.php', 'core/app/Service/System/AttachmentStorage.php') as $f) require APP_PATH . $f;
+            $out = array();
+            foreach (array('127.0.0.1.', '127.1.', '0x7f000001.', '169.254.169.254.', '127.0.0.1..', '.', 'cdn.example.com.') as $h) $out['ips'][$h] = outbound_host_ips($h);
+            $out['asked'] = array_values(array_unique($asked));
+            foreach (array('http://127.1./', 'http://-evil.example/', 'http://a..b.example/', 'http://cdn.example.com./', 'http://93.184.216.34/', 'https://CDN.Example.com/x') as $u) {
+                $pin = null;
+                $out['url'][$u] = outbound_url_safe($u, true, $pin) ? $pin : false;
+            }
+            $ftp = new ReflectionMethod('App\Service\System\AttachmentStorage', 'ftpPinnedResolve');
+            if (PHP_VERSION_ID < 80100) $ftp->setAccessible(true);
+            foreach (array('127.0.0.1.', '-ftp.example.com', 'a..b.example', 'ftp.example.com.', '93.184.216.34', 'FTP.Example.com') as $h) {
+                try { $out['ftp'][$h] = $ftp->invoke(null, array('host' => $h, 'port' => 21)); } catch (RuntimeException $e) { $out['ftp'][$h] = false; }
+            }
+            echo json_encode($out);
+            PHP;
+        $proc = proc_open(array(PHP_BINARY, '-d', 'disable_functions=dns_get_record,gethostbyname', '-r', $code, '--', APP_PATH), array(1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes);
+        $got = json_decode((string)stream_get_contents($pipes[1]), true);
+        $err = (string)stream_get_contents($pipes[2]);
+        proc_close($proc);
+        propAssert(is_array($got), 'child with the fake resolver failed: ' . $err);
+        propAssert($got['ips'] === array('127.0.0.1.' => false, '127.1.' => false, '0x7f000001.' => false, '169.254.169.254.' => false, '127.0.0.1..' => false, '.' => false, 'cdn.example.com.' => array('93.184.216.34')), 'resolved: ' . json_encode($got['ips']));
+        propAssert($got['asked'] === array('cdn.example.com.'), 'numeric hosts were sent to DNS: ' . json_encode($got['asked']));
+        propAssert($got['url'] === array('http://127.1./' => false, 'http://-evil.example/' => false, 'http://a..b.example/' => false, 'http://cdn.example.com./' => false,
+            'http://93.184.216.34/' => array(), 'https://CDN.Example.com/x' => array('cdn.example.com:443:93.184.216.34')), 'URL pins: ' . json_encode($got['url']));
+        propAssert($got['ftp'] === array('127.0.0.1.' => false, '-ftp.example.com' => false, 'a..b.example' => false, 'ftp.example.com.' => false,
+            '93.184.216.34' => array(), 'FTP.Example.com' => array('ftp.example.com:21:93.184.216.34')), 'FTP pins: ' . json_encode($got['ftp']));
+    }
+
+    function_exists('kv_get') || require_once APP_PATH . 'core/model/kv.php';
+    $kv =& kv_request_cache();
+    $oldKv = $kv;
+    try {
+        $kv['attachment_storage'] = array();
+        foreach (array('-ftp.example.com', 'ftp.-x.example.com', 'ftp.example.com.', '.ftp.example.com', 'a..b.example', '127.0.0.1.') as $h) {
+            $threw = false;
+            try {
+                \App\Service\System\AttachmentStorage::normalize(array('host' => $h));
+            } catch (\InvalidArgumentException $e) {
+                $threw = true;
+            }
+            propAssert($threw, "FTP settings accepted host $h");
+        }
+        foreach (array('', 'ftp.example.com', 'FTP-1.example.com', '93.184.216.34') as $h) {
+            propAssert(\App\Service\System\AttachmentStorage::normalize(array('host' => $h))['host'] === $h, "FTP settings changed host '$h'");
+        }
+    } finally {
+        $kv = $oldKv;
+    }
+});
+
+// =========================================================================
+// P84: 域名替换只改真正指向老域名的地址；写回以主库当前内容为准，提交成功才计数；云端记录按时间先后应用
+// =========================================================================
+runProperty('P84', 'Domain replacement parses authorities strictly, counts committed rows only and replays rules in order', 1, static function (PropRng $r, int $t) {
+    $svc = \App\Service\Content\DomainReplaceService::class;
+    // 1. 浏览器把 \ 当 /，真正的主机在它前面；空标签、以连字符开头或结尾的前缀不是子域名
+    foreach (array(
+        array('https://other.com\.old.com/a', 'old.com'), array('https://other.com\@old.com/a', 'old.com'), array('https://.old.com/a', 'old.com'),
+        array('https://a..old.com/a', 'old.com'), array('https://-a.old.com/a', 'old.com'), array('https://a-.old.com/a', 'old.com'),
+        array('https://other.com\.old.com:8443/a', 'old.com:8443'), array('https://.old.com:8443/a', 'old.com:8443'), array('https://a..old.com:8443/a', 'old.com:8443'),
+        array('https://notold.com/a', 'old.com'),
+    ) as list($url, $old)) {
+        propAssert($svc::replaceUrlAuthority($url, $old, 'new.com') === $url, "$url was rewritten to " . $svc::replaceUrlAuthority($url, $old, 'new.com'));
+    }
+    foreach (array(
+        array('https://a.b.old.com/a', 'old.com', 'https://a.b.new.com/a'), array('//V2.OLD.com:8443/a', 'old.com', '//V2.new.com:8443/a'),
+        array('https://old.com\x', 'old.com', 'https://new.com\x'), array('https://v2.old.com:8443/a', 'old.com:8443', 'https://v2.new.com/a'),
+    ) as list($url, $old, $expected)) {
+        propAssert($svc::replaceUrlAuthority($url, $old, 'new.com') === $expected, "$url became " . $svc::replaceUrlAuthority($url, $old, 'new.com'));
+    }
+
+    // 2. 地址查询串里的 $https:// 是参数值，不是第二个地址
+    foreach (array(
+        '第1集$https://other.com/play?u=$https://old.com/x' => '第1集$https://other.com/play?u=$https://old.com/x',
+        'https://other.com/play?u=$https://old.com/x' => 'https://other.com/play?u=$https://old.com/x',
+        '第1集$https://other.com/a$b?u=$https://old.com/x' => '第1集$https://other.com/a$b?u=$https://old.com/x',
+        '第1集$https://other.com\.old.com/a' => '第1集$https://other.com\.old.com/a',
+        '第1集$https://old.com/play?u=$https://old.com/x' => '第1集$https://new.com/play?u=$https://old.com/x',
+        '真的吗?$https://old.com/1.m3u8$m3u8' => '真的吗?$https://new.com/1.m3u8$m3u8',
+        '价值$100$ https://old.com/1.m3u8' => '价值$100$ https://new.com/1.m3u8',
+        'https://old.com/1.m3u8#//v2.old.com/2.m3u8$$$备用$https://old.com/3.m3u8' => 'https://new.com/1.m3u8#//v2.new.com/2.m3u8$$$备用$https://new.com/3.m3u8',
+        'https://old.com/share/1$https://old.com/1.m3u8' => 'https://new.com/share/1$https://new.com/1.m3u8',
+    ) as $in => $expected) {
+        $out = $svc::replaceFieldValue($in, 'play', 'old.com', 'new.com');
+        propAssert($out === $expected, "$in became $out");
+    }
+
+    $bkDb = array($_SERVER['db'] ?? null, App::get('db'));
+    $use = static function ($db): void { $_SERVER['db'] = $db; App::set('db', $db); };
+    $rule = array('type' => 'play', 'old_domain' => 'old.com', 'new_domain' => 'new.com');
+    $dir = sys_get_temp_dir() . '/p84_' . getmypid() . '_' . bin2hex(random_bytes(3));
+    try {
+        // 3. 没有 PDO 的驱动：commit() 返回 false 就是没写成
+        foreach (array(array(false, -1, 0), array(true, 0, 1)) as list($committed, $code, $updated)) {
+            $use(new class($committed) extends PdoDriver {
+                private bool $committed;
+                public function __construct(bool $committed) { $this->committed = $committed; parent::__construct(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_'))); }
+                public function connect(): ?\PDO { return null; }
+                public function beginTransaction(): bool { return true; }
+                public function commit(): bool { return $this->committed; }
+                public function rollBack(): bool { return true; }
+                public function prepare_execute(string $sql, array $params = array()) {
+                    return new class {
+                        public function fetchAll($mode = null): array { return array(array('vid' => 1, 'play_url' => '第1集$https://old.com/1.m3u8')); }
+                        public function rowCount(): int { return 1; }
+                    };
+                }
+            });
+            $res = $svc::run($rule);
+            propAssert($res['code'] === $code && $res['updated'] === $updated && empty($res['failed']) === $committed, 'commit()=' . json_encode($committed) . ' reported ' . json_encode($res, JSON_UNESCAPED_UNICODE));
+        }
+
+        if (in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
+            mkdir($dir, 0755, true);
+            $create = static function (string $name, array $urls) use ($dir): \PDO {
+                $pdo = new \PDO("sqlite:$dir/$name", null, null, array(\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION));
+                $pdo->exec('CREATE TABLE nn_vod (vid INTEGER PRIMARY KEY, play_url TEXT, pic TEXT)');
+                $ins = $pdo->prepare('INSERT INTO nn_vod VALUES (?, ?, \'\')');
+                foreach ($urls as $vid => $url) $ins->execute(array($vid, $url));
+                return $pdo;
+            };
+            $driver = static fn(string $name, array $extra = array()) => new PdoDriver(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_', 'name' => "$dir/$name")) + $extra);
+            $row = static fn(\PDO $pdo, int $vid) => $pdo->query("SELECT play_url FROM nn_vod WHERE vid = $vid")->fetchColumn();
+
+            // 4. 开了读写分离且从库落后：照从库的旧内容改写会冲掉主库的新内容；写完后本请求的读也要回主库
+            $master = $create('master.db', array(1 => '第1集$https://old.com/fresh.m3u8'));
+            $create('slave.db', array(1 => '第1集$https://old.com/stale.m3u8'));
+            $db = $driver('master.db', array('rw_split' => 1, 'rw_sticky_seconds' => 5, 'slaves' => array(array('name' => "$dir/slave.db"))));
+            $use($db);
+            $res = $svc::run($rule);
+            propAssert($res['code'] === 0 && $res['updated'] === 1 && $row($master, 1) === '第1集$https://new.com/fresh.m3u8', 'stale replica content was written back: ' . $row($master, 1));
+            propAssert($db->sql_find_one('SELECT play_url FROM nn_vod WHERE vid = 1')['play_url'] === '第1集$https://new.com/fresh.m3u8', 'reads after the replacement still hit the replica');
+
+            // 5. 读出之后、写回之前别人改过的行保持别人的内容（触发器冒充并发编辑）
+            $pdo = $create('race.db', array(1 => '第1集$https://old.com/1.m3u8', 2 => '第1集$https://old.com/2.m3u8'));
+            $pdo->exec("CREATE TRIGGER edit AFTER UPDATE ON nn_vod WHEN NEW.vid = 1 BEGIN UPDATE nn_vod SET play_url = '第1集\$https://editor.example/2.m3u8' WHERE vid = 2; END");
+            $use($driver('race.db'));
+            $res = $svc::run($rule);
+            propAssert($row($pdo, 2) === '第1集$https://editor.example/2.m3u8', 'a concurrent edit was overwritten: ' . $row($pdo, 2));
+            propAssert($res['code'] === 0 && $res['updated'] === 1, 'skipped rows were counted: ' . json_encode($res, JSON_UNESCAPED_UNICODE));
+
+            // 6. 第二批提交失败（延迟外键在 COMMIT 时才报错）：只算已提交的第一批 500 行
+            $urls = array();
+            for ($i = 1; $i <= 501; $i++) $urls[$i] = "第1集\$https://old.com/$i.m3u8";
+            $pdo = $create('commit.db', $urls);
+            $pdo->exec('CREATE TABLE parent (id INTEGER PRIMARY KEY)');
+            $pdo->exec('CREATE TABLE child (pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)');
+            $pdo->exec('CREATE TRIGGER orphan AFTER UPDATE ON nn_vod WHEN NEW.vid = 501 BEGIN INSERT INTO child VALUES (99); END');
+            $db = $driver('commit.db');
+            $db->connect()->exec('PRAGMA foreign_keys = ON');
+            $use($db);
+            $res = $svc::run($rule);
+            propAssert($res['code'] === -1 && !empty($res['failed']) && $res['updated'] === 500, 'failed commit reported ' . json_encode($res, JSON_UNESCAPED_UNICODE));
+            propAssert($row($pdo, 500) === '第1集$https://new.com/500.m3u8' && $row($pdo, 501) === '第1集$https://old.com/501.m3u8', 'committed and rolled back rows are mixed up');
+            propAssert(!$db->connect()->inTransaction(), 'a failed commit left the transaction open');
+
+            // 7. 查询本身失败仍按约定返回，不向外抛
+            $use($driver('empty.db'));
+            $res = $svc::run($rule);
+            propAssert($res['code'] === -1 && !empty($res['failed']) && $res['updated'] === 0, 'missing table reported ' . json_encode($res, JSON_UNESCAPED_UNICODE));
+
+            // 8. 后台「拉取并应用」：a→b→c 和 a→b→a→b 都按发生时间重放，与清单排列顺序无关
+            require_once APP_PATH . 'core/admin/admin.func.php';
+            $pdo = $create('pull.db', array(1 => '第1集$https://a.example/1.m3u8', 2 => '第1集$https://x.example/2.m3u8'));
+            $use($driver('pull.db'));
+            $bkEnv = array($_SERVER, $GLOBALS['conf'] ?? array(), $_REQUEST, $_SESSION ?? null, cache_get('niuniuzs_code'));
+            try {
+                $c = array_merge($bkEnv[1], array('cloud_api' => ''));
+                $GLOBALS['conf'] = $_SERVER['conf'] = $c;
+                App::set('conf', $c);
+                cache_set('niuniuzs_code', json_encode(array('replist' => array(
+                    array('type' => 'play', 'old' => 'b.example', 'new' => 'c.example', 'addtime' => '2026-02-01 00:00:00'),
+                    array('type' => 'play', 'old' => 'a.example', 'new' => 'b.example', 'addtime' => '2026-01-01 00:00:00'),
+                    array('type' => 'play', 'old' => 'x.example', 'new' => 'y.example', 'addtime' => '2026-01-01 00:00:00'),
+                    array('type' => 'play', 'old' => 'y.example', 'new' => 'x.example', 'addtime' => '2026-01-02 00:00:00'),
+                    array('type' => 'play', 'old' => 'x.example', 'new' => 'y.example', 'addtime' => '2026-01-03 00:00:00'),
+                ))), 60);
+                $_SESSION = array();
+                $_REQUEST = array('safe_token' => bull_token_set(7, 'admin_set_rep'));
+                $res = \App\Service\Admin\SetManageService::replacePull(7);
+                propAssert($res['code'] === 0, 'replacePull failed: ' . json_encode($res, JSON_UNESCAPED_UNICODE));
+                propAssert($row($pdo, 1) === '第1集$https://c.example/1.m3u8', 'rename chain ended at ' . $row($pdo, 1));
+                propAssert($row($pdo, 2) === '第1集$https://y.example/2.m3u8', 'switching back and forth ended at ' . $row($pdo, 2));
+            } finally {
+                list($_SERVER, $GLOBALS['conf'], $_REQUEST, $_SESSION) = $bkEnv;
+                App::set('conf', $bkEnv[1]);
+                $bkEnv[4] === null ? cache_delete('niuniuzs_code') : cache_set('niuniuzs_code', $bkEnv[4], 60);
+            }
+        }
+        // 9. 两个来源合并：同一条只留一次，时间戳与日期文本统一排序，没有时间的当作最早
+        $merge = new \ReflectionMethod(\App\Service\Admin\SetManageService::class, 'orderedReplaceRules');
+        if (PHP_VERSION_ID < 80100) $merge->setAccessible(true);
+        $rules = $merge->invoke(null, array(
+            array('type' => 'play', 'old_domain' => 'b.example', 'new_domain' => 'c.example', 'created_at' => strtotime('2026-03-01 00:00:00')),
+        ), array(
+            array('type' => 'play', 'old' => 'B.example', 'new' => 'c.example', 'addtime' => '2026-03-01 00:00:00'),
+            array('type' => 'img', 'old' => 'p.example', 'new' => 'q.example', 'addtime' => '2026-02-01 00:00:00'),
+            array('type' => 'play', 'old' => 'a.example', 'new' => 'b.example', 'addtime' => '2026-01-01 00:00:00'),
+            array('type' => 'play', 'old' => 'm.example', 'new' => 'n.example'),
+            array('type' => 'play', 'old' => '', 'new' => 'n.example'), 'not a row',
+        ));
+        propAssert($rules === array(
+            array('type' => 'play', 'old_domain' => 'm.example', 'new_domain' => 'n.example'),
+            array('type' => 'play', 'old_domain' => 'a.example', 'new_domain' => 'b.example'),
+            array('type' => 'pic', 'old_domain' => 'p.example', 'new_domain' => 'q.example'),
+            array('type' => 'play', 'old_domain' => 'b.example', 'new_domain' => 'c.example'),
+        ), 'merged rules: ' . json_encode($rules));
+    } finally {
+        $_SERVER['db'] = $bkDb[0];
+        App::set('db', $bkDb[1]);
+        is_dir($dir) and rmdir_recusive($dir);
+    }
+});
+
+// =========================================================================
+// P85: 查询层不把值当 SQL、只收列名与聚合列、断线不重放写语句；采集入库挡住实体编码的脚本协议；附件搜索按字面匹配
+// =========================================================================
+/** 语句已经执行、结果在回来的路上断线的连接：重放写语句就会执行两次 */
+class PropLossyPdo extends \PDO
+{
+    public bool $dropReply = false;
+
+    public function __construct()
+    {
+        parent::__construct('sqlite::memory:', null, null, array(\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION, \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC));
+        $this->setAttribute(\PDO::ATTR_STATEMENT_CLASS, array(PropLossyStatement::class, array($this)));
+    }
+
+    public function reply(): void
+    {
+        if (!$this->dropReply) return;
+        $this->dropReply = false;
+        throw new \PDOException('SQLSTATE[HY000]: General error: 2013 Lost connection to MySQL server during query');
+    }
+
+    public function exec(string $statement): int|false
+    {
+        $n = parent::exec($statement);
+        $this->reply();
+        return $n;
+    }
+}
+
+class PropLossyStatement extends \PDOStatement
+{
+    private PropLossyPdo $link;
+
+    protected function __construct(PropLossyPdo $link)
+    {
+        $this->link = $link;
+    }
+
+    public function execute(?array $params = null): bool
+    {
+        $ok = parent::execute($params);
+        $this->link->reply();
+        return $ok;
+    }
+}
+
+runProperty('P85', 'Query layer binds values, allowlists columns and never replays writes; imports drop encoded script URLs', 1, static function (PropRng $r, int $t) {
+    require_once APP_PATH . 'core/db/db.php';
+    $refuses = static function (callable $f): bool {
+        try {
+            $f();
+        } catch (\InvalidArgumentException $e) {
+            return true;
+        }
+        return false;
+    };
+    $mysql = new PdoDriver(array('type' => 'mysql', 'master' => array('tablepre' => 'nncms_')));
+    $qb = static fn() => new QueryBuilder($mysql, 'nncms_user');
+
+    // 1. where(列, 值) 的值恒绑定；判空走 null / whereNull / whereNotNull / 三参写法
+    foreach (array('IS NOT NULL', 'is null', ' IS NULL ') as $v) {
+        $q = $qb()->where('token', $v);
+        propAssert($q->toSql() === 'SELECT * FROM `nncms_user` WHERE `token` = ?' && $q->getParams() === array($v), 'value became SQL: ' . $q->toSql());
+    }
+    foreach (array(
+        'IS NULL' => array($qb()->where('token', null), $qb()->whereNull('token'), $qb()->where('token', 'IS NULL', null)),
+        'IS NOT NULL' => array($qb()->whereNotNull('token'), $qb()->where('token', 'IS NOT NULL', null), $qb()->where('token', '!=', null)),
+    ) as $sql => $queries) {
+        foreach ($queries as $q) propAssert($q->toSql() === 'SELECT * FROM `nncms_user` WHERE `token` ' . $sql && $q->getParams() === array(), 'null check: ' . $q->toSql());
+    }
+    foreach (array('whereNull', 'whereNotNull') as $m) propAssert($refuses(static fn() => $qb()->$m("token\n")), "$m accepted a bad column");
+
+    // 2. 列清单：QueryBuilder::select 与 PdoDriver::isSafeColumnExpr 同一口径
+    $safe = new \ReflectionMethod(PdoDriver::class, 'isSafeColumnExpr');
+    if (PHP_VERSION_ID < 80100) $safe->setAccessible(true);
+    foreach (array('VERSION()', 'LOAD_FILE(1)', 'COUNT(VERSION())', 'vid,LOAD_FILE(1)', 'COUNT(*),VERSION()', "vid\n", "COUNT(*) AS n\n", 'COUNT(*) AS n,1', 'a.b.c', '1', 'vid id', 'DISTINCT vid', '') as $c) {
+        propAssert($refuses(static fn() => $qb()->select(array('vid', $c))), 'select() accepted ' . json_encode($c));
+        propAssert($safe->invoke($mysql, $c) === false, 'isSafeColumnExpr accepted ' . json_encode($c));
+    }
+    foreach (array('*', 'v.*', 'vid', 'v.vid', 'vid AS id', 'COUNT(*) AS n', 'COUNT(*) as count', 'COUNT(1)', 'COUNT(DISTINCT vid) AS n', 'SUM(views)', 'max( v.vid )', 'GROUP_CONCAT(vid) as vids') as $c) {
+        propAssert(!$refuses(static fn() => $qb()->select(array($c))), "select() refused $c");
+        propAssert($safe->invoke($mysql, $c) === true, "isSafeColumnExpr refused $c");
+    }
+    foreach (array('a..b', 'a.', 'a.b.c', "cid\n") as $c) propAssert($refuses(static fn() => $qb()->groupBy($c)), 'groupBy accepted ' . json_encode($c));
+    propAssert($qb()->select(array('gid'))->groupBy('u.gid', 'cid')->toSql() === 'SELECT `gid` FROM `nncms_user` GROUP BY `u`.`gid`,`cid`', 'groupBy changed valid columns');
+
+    // 3. 采集播放地址：实体编码的脚本协议整集剔除，正常内容逐字节不变
+    $payload = new \ReflectionMethod(\App\Service\Collection\ApiExecutionService::class, 'videoRowPayload');
+    if (PHP_VERSION_ID < 80100) $payload->setAccessible(true);
+    $store = static function (string $from, string $url) use ($payload): array {
+        $item = array('vod_id' => '7', 'vod_name' => '测试影片', 'type_name' => '电影', 'vod_area' => '', 'vod_lang' => '', 'vod_year' => '2024', 'vod_pic' => '', 'vod_play_from' => $from, 'vod_play_url' => $url);
+        $players = array('mockm3u8' => array('status' => '1'), 'mock2' => array('status' => '1'));
+        return array($payload->invoke(null, $item, 3, $players, array('filter' => 0))['arr'], \App\Service\Collection\ApiImportService::fastDbBuildVodRow($item, 3));
+    };
+    foreach (array('&#106;avascript:alert(1)', '&#x6a;avascript:alert(1)', '&#106;avascript&#58;alert(1)', 'javascript&colon;alert(1)', 'java&Tab;script:alert(1)', 'javascript:alert(1)') as $bad) {
+        foreach ($store('mockm3u8', '第1集$' . $bad . '#第2集$https://v.example.com/2.m3u8') as $row) {
+            propAssert($row['play_url'] === '第2集$https://v.example.com/2.m3u8', "$bad stored as " . $row['play_url']);
+        }
+    }
+    foreach (array(
+        '第1集$https://v.example.com/1.m3u8?a=1&b=2&amp;c=x:y#第2集$abc123#//v.example.com/3.m3u8',
+        '第1集$https://v.example.com/1.m3u8?a=1&#第2集$https://v.example.com/2.m3u8',
+        '第1集$https://v.example.com/1.m3u8?a=1&#2$https://v.example.com/2.m3u8',
+    ) as $good) {
+        foreach ($store('mockm3u8', $good) as $row) propAssert($row['play_url'] === $good, "$good stored as " . $row['play_url']);
+    }
+    // 剥掉引号会拼出新的 $$$，拼出来的线路同样要过协议闸；线路被清空时保留位置，与 play_from 一一对应
+    foreach ($store('mockm3u8$$$mock2', '第1集$/$"$$1$javascript:alert(1)') as $row) propAssert(!str_contains($row['play_url'], 'javascript'), 'a line assembled by stripping kept its script URL: ' . $row['play_url']);
+    $row = $store('mock"m3u8$$$<mock2>', '第1集$javascript:alert(1)$$$第1集$https://v.example.com/b.m3u8')[1];
+    propAssert($row['play_from'] === 'mockm3u8$$$mock2' && $row['play_url'] === '$$$第1集$https://v.example.com/b.m3u8', 'fast import lines: ' . $row['play_from'] . ' / ' . $row['play_url']);
+    // 播放页见 `#` 就切集、见 `$$$` 就切线路，按它的切法取到的地址不能有脚本：前四条分别是藏在「像实体」的 `&#2` 前面、
+    // 以及剔除 / 去尾 # / 合并同名线路后某线路以 `$` 结尾，让后一条线路的集名变成地址；其余随机拼接
+    $cases = array(
+        array('mockm3u8', '第1集$javascript:alert(1)//&#2$https://v.example.com/2.m3u8'),
+        array('mockm3u8$$$mock2', '第1集$#javascript:alert(1)$$$javascript:alert(1)//$abc'),
+        array('mockm3u8$$$mock2', '第1集$#$$$javascript:alert(1)//$abc'),
+        array('mockm3u8$$$mockm3u8$$$mock2', 'y$$$x$#y$$$javascript:alert(1)//$abc'),
+    );
+    for ($i = 0; $i < 300; $i++) {
+        $cases[] = array($r->pick(array('mockm3u8', 'mockm3u8$$$mock2', 'mockm3u8$$$mockm3u8$$$mock2')), $r->utf8Chunks(3, 14, array('$', '$', '$$$', '#', '&#', '2', 'x', '"', 'https://v.example.com/1.m3u8', 'javascript:alert(1)//', 'javascript&colon;alert(1)//')));
+    }
+    foreach ($cases as [$from, $url]) {
+        foreach ($store($from, $url) as $row) {
+            foreach (\App\Service\Content\VideoService::playData($row['play_from'], $row['play_url'], '', 1) as $line) {
+                foreach ($line['info'] as $ep) propAssert(!preg_match('/^\s*javascript:/i', html_entity_decode($ep['play_url'], ENT_QUOTES | ENT_HTML5, 'UTF-8')), json_encode($url, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . ' plays ' . $ep['play_url']);
+            }
+        }
+    }
+    // 没写地址的集照旧列出来，后面各集的序号不变
+    foreach ($store('mockm3u8$$$mock2', '第1集$#$$$第1集$https://v.example.com/1.m3u8#第2集$') as $row) {
+        $lines = array_map(static fn($line) => array_column($line['info'], 'play_url', 'name'), \App\Service\Content\VideoService::playData($row['play_from'], $row['play_url'], '', 1));
+        propAssert($lines === array(array('第1集' => ''), array('第1集' => 'https://v.example.com/1.m3u8', '第2集' => '')), 'episodes without an address: ' . json_encode($lines, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    }
+
+    if (!in_array('sqlite', \PDO::getAvailableDrivers(), true)) return;
+    $link = new PropLossyPdo();
+    $db = new class($link) extends PdoDriver {
+        public int $connects = 0;
+        private \PDO $server;
+        public function __construct(\PDO $server) { $this->server = $server; parent::__construct(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_'))); }
+        public function connect(): ?\PDO { $this->connects++; return $this->wlink = $this->server; }
+    };
+    // 4. 写语句断线后不重放，但下一条语句要能重新连上；只读语句照旧重试一次
+    $link->exec('CREATE TABLE nn_counter (n INTEGER)');
+    $link->exec('INSERT INTO nn_counter VALUES (0)');
+    $n = static fn(): int => (int)$link->query('SELECT n FROM nn_counter')->fetchColumn();
+    foreach (array(static fn() => $db->exec('UPDATE nn_counter SET n = n + 1'), static fn() => $db->prepare_execute('UPDATE nn_counter SET n = n + ?', array(1))) as $i => $write) {
+        $link->exec('UPDATE nn_counter SET n = 0');
+        $link->dropReply = true;
+        propAssert($write() === false, "write #$i hid the lost connection");
+        propAssert($n() === 1, "write #$i ran " . $n() . ' times');
+        $before = $db->connects;
+        propAssert($write() !== false && $n() === 2 && $db->connects === $before + 1, "write #$i did not reconnect for the next statement");
+    }
+    $link->dropReply = true;
+    $st = $db->prepare_execute('SELECT n FROM nn_counter');
+    propAssert($st && (int)$st->fetchColumn() === 2, 'a read is no longer retried after a disconnect');
+    $link->dropReply = true;
+    propAssert($db->exec('SELECT n FROM nn_counter') !== false, 'exec() no longer retries a read');
+
+    // 5. 表名先校验再加引号；count() 收完整表名，find()/find_one() 自动补前缀
+    propAssert($db->find('counter', array(), array(), 1, 10, '', array('n')) === array(array('n' => 2)) && str_contains(end($db->sqls), 'FROM "nn_counter"'), 'find(): ' . end($db->sqls));
+    propAssert($db->find_one('counter', array('n' => 2), array(), array('n')) === array('n' => 2) && str_contains(end($db->sqls), 'FROM "nn_counter"'), 'find_one(): ' . end($db->sqls));
+    propAssert($db->count('nn_counter') === 1 && str_contains(end($db->sqls), 'FROM "nn_counter"'), 'count(): ' . end($db->sqls));
+    foreach (array('counter c', 'counter;', "counter\n", 'a.b', '1x', '') as $bad) {
+        foreach (array('find', 'find_one', 'count') as $m) propAssert($refuses(static fn() => $db->$m($bad)), "$m() accepted table " . json_encode($bad));
+    }
+
+    // 6. 附件列表：% _ ! 按字面匹配（total 与列表同一条件），页码封顶
+    $link->exec('CREATE TABLE nn_attachments (' . \App\Service\System\AttachmentService::COLS . ')');
+    $link->exec('CREATE TABLE nn_attachment_jobs (' . \App\Service\System\AttachmentProgress::JOB_COLS . ')');
+    foreach (array('/upload/100%_off.jpg', '/upload/100x-off.jpg', '/upload/wow!.jpg') as $i => $url) {
+        $link->prepare("INSERT INTO nn_attachments (id, url, origin, path, backend, stored_id) VALUES (?, ?, '', '', 'local', 0)")->execute(array($i + 1, $url));
+    }
+    $ready = new \ReflectionProperty(\App\Service\System\AttachmentSchema::class, 'ready');
+    if (PHP_VERSION_ID < 80100) $ready->setAccessible(true);
+    $bk = array($_SERVER['db'] ?? null, App::get('db'), $ready->getValue());
+    try {
+        $_SERVER['db'] = $db;
+        App::set('db', $db);
+        $ready->setValue(null, true);
+        foreach (array('' => 3, '100' => 2, '100%_' => 1, '%' => 1, 'wow!' => 1, '!' => 1, '_' => 1) as $q => $total) {
+            // 第 2 页没有图片，只比较 total：图片引用统计用了 MySQL 专有语法
+            $got = \App\Service\System\AttachmentJobService::overview(array('q' => (string)$q, 'page' => 2))['total'];
+            propAssert($got === $total, "search '$q' matched $got attachments");
+        }
+        propAssert(\App\Service\System\AttachmentJobService::overview(array('page' => PHP_INT_MAX))['page'] === 10000, 'page number is not capped');
+    } finally {
+        $_SERVER['db'] = $bk[0];
+        App::set('db', $bk[1]);
+        $ready->setValue(null, $bk[2]);
+    }
+});
+
+// =========================================================================
+// P86: 默认主题的站名/搜索词/线路名/集名/标题转义输出且不二次编码（统计代码除外）；后台页面数据块里的 PHP 值按 JSON 编码，外链带 noopener
+// =========================================================================
+runProperty('P86', 'Default theme escapes names and keywords, admin page data survives hostile values', 1, static function (PropRng $r, int $t) {
+    require_once APP_PATH . 'core/model/view.php';
+    $root = APP_PATH . 'template/default/html/';
+    $files = array_merge((array)glob($root . '*.html'), (array)glob($root . '*/*.html'));
+    propAssert(count($files) > 30, 'default theme templates not found');
+    foreach ($files as $f) {
+        $raw = preg_match('/\{\$(?:nncms(?:\.site_name|\[\W?site_name\W?\])|keyword|[pvi](?:\.name|\[\W?name\W?\])|header(?:\.title|\[\W?title\W?\]))\}/', (string)file_get_contents($f), $m);
+        propAssert($raw === 0, 'raw output ' . ($m[0] ?? '') . ' in ' . substr($f, strlen($root)));
+    }
+
+    $dir = sys_get_temp_dir() . '/p86_' . getmypid() . '_' . bin2hex(random_bytes(3));
+    mkdir($dir, 0755, true);
+    $bakLang = $_SERVER['lang'] ?? null;
+    $run = static function (string $file, array $vars): string {
+        extract($vars);
+        ob_start();
+        try {
+            include $file;
+        } finally {
+            $out = (string)ob_get_clean();
+        }
+        return $out;
+    };
+    try {
+        // {inc:}、{block:} 和权限判断要读数据库，去掉后其余内容走真实的编译和渲染
+        $render = static function (string $rel, string $name) use ($root, $dir, $run): string {
+            $src = (string)preg_replace(array('#\{inc:[^}]+\}#', '#\{block:.*?\{/block\}#s', '#\{if:\(group_access.*?\{/if\}#s'), '', (string)file_get_contents($root . $rel));
+            file_put_contents($page = $dir . '/' . strtr($rel, '/', '_'), $src);
+            $line = array('n' => 1, 'name' => $name, 'url' => '/plays-1-1-1.html', 'info' => array(array('n' => 1, 'name' => $name, 'url' => '/plays-1-1-1.html')));
+            $tmp = _file($page);
+            try {
+                return $run($tmp, array(
+                    'nncms' => array('site_name' => $name, 'site_url' => '/', 'path' => '/', 'tj' => '<script>tj()</script>'), 'header' => array('title' => $name), 'keyword' => $name,
+                    'video' => array('vid' => 1, 'name' => 'x', 'content' => '', 'play_data' => array($line)), 'play_list' => $line['info'], 'play_from' => 1, 'ep' => 1, 'play_name' => 'x',
+                    'user_access' => '1', 'player_local' => 0, 'player' => '', 'videolist' => array(), 'likelist' => array(), 'cate_nav' => array(), 'num' => 0, 'action' => '', 'gid' => 0,
+                    'nav_home' => 0, 'nav_pku' => 0, 'nav_active' => 0, 'user' => array('username' => 'u', 'groupname' => 'g'), 'conf' => array('url_rewrite_on' => 0, 'user_create_on' => 0),
+                ));
+            } finally {
+                @unlink($tmp);
+                @unlink($tmp . '.meta');
+            }
+        };
+        foreach (array('index.html' => 1, 'search.html' => 7, 'video.html' => 2, 'player.html' => 2, 'public/head.html' => 2, 'public/foot.html' => 2, 'user/head.html' => 2, 'user/header.html' => 2, 'user/footer.html' => 1, 'user/login.html' => 3, 'user/sidebar.html' => 1) as $rel => $min) {
+            $out = $render($rel, 'N"><svg onload=x()>');
+            propAssert(!str_contains($out, '<svg onload') && substr_count($out, 'N&quot;&gt;&lt;svg onload=x()&gt;') >= $min, $rel . ' prints a name unescaped or lost it');
+            $out = $render($rel, 'A &amp; B &lt;i&gt;');
+            propAssert(!str_contains($out, '&amp;amp;') && !str_contains($out, '&amp;lt;') && substr_count($out, 'A &amp; B &lt;i&gt;') >= $min, $rel . ' encodes an escaped name twice');
+        }
+        propAssert(str_contains($render('public/foot.html', 'x'), '<script>tj()</script>'), 'the analytics code configured by the super admin no longer runs');
+
+        // 后台页面的 #nnPageBoot 数据块：令牌和语言包文案都换成能闭合字符串和标签的值
+        $evil = "x'\"</script>";
+        $_SERVER['lang'] = array_fill_keys(array('user_admin_cant_be_deleted', 'user_delete_confirm', 'please_check_delete_vod', 'vod_delete_confirm'), $evil);
+        foreach (array('set_player' => 1, 'tmpl_cloud' => 2, 'tmpl_list' => 1, 'user_list' => 3, 'vod_list' => 3, 'user_group_list' => 0) as $page => $values) {
+            $src = (string)file_get_contents(APP_PATH . 'core/admin/html/' . $page . '.html');
+            propAssert(preg_match_all('#<script id="nnPageBoot" type="application/json">.*?</script>#s', $src, $m) === 1, $page . '.html has no single #nnPageBoot block');
+            file_put_contents($tmp = $dir . '/' . $page . '.php', $m[0][0]);
+            $out = $run($tmp, array('safe_token' => $evil, 'safe_token_save' => $evil, 'safe_token_down' => $evil, 'maxgid' => '7-alert(1)'));
+            propAssert(substr_count($out, '</script>') === 1 && !str_contains($out, "x'"), $page . '.html: a PHP value breaks out of the data block');
+            propAssert(substr_count($out, '"x\u0027\u0022\u003C\/script\u003E"') === $values, $page . '.html: a value is missing or not a JSON string');
+            $boot = json_decode((string)preg_replace('#^<script[^>]*>|</script>$#', '', $out), true);
+            propAssert(is_array($boot) && count(array_keys($boot, $evil, true)) === $values, $page . '.html: the data block does not decode to the original values');
+        }
+        propAssert(($boot['maxgid'] ?? null) === 7, 'user_group_list.html prints maxgid as it came');
+    } finally {
+        if ($bakLang === null) unset($_SERVER['lang']);
+        else $_SERVER['lang'] = $bakLang;
+        rmdir_recusive($dir);
+    }
+
+    foreach (array('api_fastapi.html' => 'xn_url_h(', 'vod_poster.html' => 'admin_link_url(') as $page => $href) {
+        preg_match_all('#<a\b(?:<\?php.*?\?>|[^>])*>#s', (string)file_get_contents(APP_PATH . 'core/admin/html/' . $page), $m);
+        $ext = array_filter($m[0], static fn(string $a): bool => str_contains($a, $href) && str_contains($a, 'target="_blank"'));
+        propAssert(count($ext) > 0, $page . ' has no external link any more, update this test');
+        foreach ($ext as $a) propAssert(str_contains($a, 'rel="noopener noreferrer"'), $page . ' opens an external page with access to the admin window');
+    }
+});
+
+// =========================================================================
+// P87: 十套商店主题：脚本跳转只放行本站地址，已看集名查表不碰原型链，历史封面校验协议，简介/正文里伪造的选集网格不挂筛选框
+// =========================================================================
+runProperty('P87', 'Theme scripts navigate same-origin only and ignore episode grids forged in rich text', 1, static function (PropRng $r, int $t) {
+    // 截取 $head 之后第一个花括号块（这几个函数的字符串里没有花括号）
+    $block = static function (string $js, string $head): string {
+        $at = strpos($js, $head);
+        if ($at === false) return '';
+        for ($i = (int)strpos($js, '{', $at), $depth = 0, $n = strlen($js); $i < $n; $i++) {
+            if ($js[$i] === '{') $depth++;
+            elseif ($js[$i] === '}' && --$depth === 0) return substr($js, $at, $i - $at + 1);
+        }
+        return '';
+    };
+    for ($i = 1; $i <= 10; $i++) {
+        $dir = APP_PATH . 'template/niuniucms_template' . $i;
+        if (!is_dir($dir)) continue; // 商店主题不随公开仓库分发
+        $js = (string)file_get_contents($dir . '/js/theme.js');
+
+        $guard = $block($js, 'function safeSameOriginHref(raw)');
+        propAssert(substr_count($js, 'function safeSameOriginHref(') === 1 && str_contains($guard, 'u.origin !== window.location.origin') && str_contains($guard, "u.protocol !== 'https:'"), "template{$i} has no same-origin guard");
+        $rest = str_replace(array($guard, $block($js, 'window.handleSearch = ')), '', $js);
+        foreach (array('function initDetailEpisodeFilter()', 'function initEpisodeQuickFilter()', 'function triggerEpisodeNav(') as $head) {
+            $body = $block($js, $head);
+            $ok = preg_match('/var (\w+) = [^;]*\bsafeSameOriginHref\(\w+\.getAttribute\(\'href\'\)\)[^;]*;/', $body, $m) === 1
+                && preg_match_all('/location\.href = ([^;]+);/', $body, $nav) === 1 && $nav[1][0] === $m[1];
+            propAssert($ok, "template{$i} {$head} navigates to an unchecked link");
+            $rest = str_replace($body, '', $rest);
+        }
+        $back = $block($js, ".backPage')");
+        if ($back !== '') {
+            propAssert(preg_match_all('/location\.href = ([^;]+);/', $back, $nav) === 1 && str_ends_with($nav[1][0], "|| './'") && !str_contains((string)preg_replace('/safeSameOriginHref\([^;|]*\)/', '', $nav[1][0]), 'getAttribute'), "template{$i} back button navigates to an unchecked link");
+            $rest = str_replace($back, '', $rest);
+        }
+        propAssert(!preg_match('/\blocation(?:\.href)?\s*=[^=]|\blocation\.(?:assign|replace)\(|window\.open\(/', $rest, $m), "template{$i} has another navigation that skips the guard");
+        propAssert(!preg_match('/document\.querySelector\(\'\.t\d+-ep-/', $js), "template{$i} takes the first episode link of the whole page, a synopsis can provide it");
+
+        $badges = $block($js, 'function applyWatchedBadges()');
+        propAssert(str_contains($badges, 'var set = Object.create(null);') && str_contains($badges, "if (typeof e === 'string') set[e] = true;"), "template{$i} marks episodes named like Object.prototype members as watched");
+
+        propAssert(preg_match('/if \(typeof item\.pic === \'string\' && (\/.+\/)\.test\(item\.pic\) && !(\/.+\/)\.test\(item\.pic\)\) \{\s*var img\b/', $js, $m) === 1, "template{$i} loads whatever the watch history stores as an image");
+        foreach (array(array('https://a.test/1.jpg', true), array('http://a.test/1.jpg', true), array('/upload/1.jpg', true), array('//a.test/1.jpg', false), array('/\\a.test/1.jpg', false), array('javascript:alert(1)', false), array('data:image/svg+xml,x', false), array("https://a.test/\n1.jpg", false), array('', false)) as list($pic, $ok)) {
+            propAssert((preg_match($m[1], $pic) === 1 && preg_match($m[2], $pic) === 0) === $ok, "template{$i} history cover rule is wrong for " . json_encode($pic));
+        }
+
+        // 容器类名取自主题自己的模板：改了模板没改脚本，或把真正的选集也排除掉，都会在这里失败
+        propAssert(preg_match('/var RICH_TEXT = \'([^\']+)\';/', $js, $m) === 1 && str_contains($block($js, 'function initDetailEpisodeFilter()'), 'grid.closest(RICH_TEXT)'), "template{$i} mounts the episode filter inside rich text");
+        $skip = array_map('trim', explode(',', $m[1]));
+        foreach (array('video', 'art', 'page') as $page) {
+            $html = (string)preg_replace('/\{\$(?:video|art|cate)\.content\}/', '<i id="rich"></i>', (string)file_get_contents("{$dir}/html/{$page}.html"));
+            $doc = new DOMDocument();
+            @$doc->loadHTML((string)preg_replace('/\{[^{}\r\n]*\}/', '', $html));
+            $xp = new DOMXPath($doc);
+            $excluded = static function (DOMNode $el) use ($xp, $skip): bool {
+                foreach ($xp->query('ancestor-or-self::*/@class', $el) as $cls) {
+                    foreach (preg_split('/\s+/', trim($cls->nodeValue)) as $c) if (in_array('.' . $c, $skip, true)) return true;
+                }
+                return false;
+            };
+            $rich = $xp->query('//*[@id="rich"]');
+            propAssert($rich->length > 0, "template{$i} {$page}.html: rich text output not found, update this test");
+            foreach ($rich as $el) propAssert($excluded($el), "template{$i} {$page}.html: an episode grid forged in the rich text gets the filter");
+            $grids = $xp->query("//*[contains(concat(' ', normalize-space(@class), ' '), ' t{$i}-ep-grid ')]");
+            propAssert($page !== 'video' || $grids->length > 0, "template{$i} video.html: episode grid not found, update this test");
+            foreach ($grids as $el) propAssert(!$excluded($el), "template{$i} {$page}.html: the real episode grid lost its filter");
+        }
+
+        // 改密成功后会话已更换，要重新载入页面，换上新会话的表单和令牌
+        propAssert(preg_match('/if \(code == 0\) \{(.*?)\} else if/s', (string)file_get_contents($dir . '/js/user-passwd.js'), $m) === 1
+            && str_contains($m[1], 'setTimeout(function () { window.location.reload(); }, 1500);') && !str_contains($m[1], "button('reset')"), "template{$i} keeps stale tokens on the page after a password change");
+
+        $stage = sys_get_temp_dir() . '/p87_' . getmypid() . '_' . $i . '_' . bin2hex(random_bytes(3));
+        mkdir($stage . '/' . basename($dir), 0755, true);
+        try {
+            copy_recusive($dir, $stage . '/' . basename($dir));
+            $why = \App\Service\System\TemplateService::extractedThemeError($stage, basename($dir));
+            propAssert($why === '', "template{$i} would be refused as a theme package: {$why}");
+        } finally {
+            rmdir_recusive($stage);
+        }
+    }
+});
+
+// =========================================================================
+// P88: 第 2 轮网络与反代加固：IPv6 非锚定 ::ffff: SSRF 拦截、回环私网/畸形 X-Real-IP 不得覆盖公网 XFF、CF-Visitor 不得覆盖显式 http、IPv6 ES 提示
+// =========================================================================
+runProperty('P88', 'IPv6 ::ffff: suffix never bypasses SSRF, spoofed private X-Real-IP loses to XFF, and CF-Visitor obeys X-Forwarded-Proto', 1, static function (PropRng $r, int $t) {
+    // 1. IPv6 尾段带 ::ffff:<公网IPv4> 仍属于对应私有/保留 IPv6 网段，必须全部拦截
+    foreach (array(
+        'fd00::ffff:1.1.1.1',
+        'fc00::ffff:8.8.8.8',
+        'fe80::ffff:1.1.1.1',
+        'fec0::ffff:1.1.1.1',
+        'ff02::ffff:1.1.1.1',
+        '100::ffff:1.1.1.1',
+        '64:ff9b:1::ffff:1.1.1.1',
+        '2002:7f00:1::ffff:1.1.1.1',
+        '2002:a9fe:a9fe::ffff:1.1.1.1',
+        '2001::ffff:1.1.1.1',
+        '2001:db8::ffff:1.1.1.1',
+        '::ffff:127.0.0.1',
+        '::ffff:169.254.169.254',
+    ) as $badV6) {
+        propAssert(outbound_ipv6_safe($badV6) === false, "IPv6 SSRF bypass accepted: {$badV6}");
+        propAssert(outbound_url_safe("http://[{$badV6}]/", false) === false || outbound_url_safe("http://[{$badV6}]/", true) === false, "URL with bad IPv6 accepted: {$badV6}");
+    }
+    foreach (array('::ffff:93.184.216.34', '2606:4700:4700::1111') as $goodV6) {
+        propAssert(outbound_ipv6_safe($goodV6) === true, "valid public IPv6 refused: {$goodV6}");
+    }
+
+    // 2. 回环反代：客户端伪造私网或畸形 X-Real-IP 时不得覆盖公网 X-Forwarded-For；http_is_https 不被 CF-Visitor 覆盖显式 http
+    $bkServer = $_SERVER;
+    $bkConf = $GLOBALS['conf'] ?? array();
+    try {
+        $c = array_merge($bkConf, array('cdn_on' => 1, 'cdn_trusted_ips' => '', 'cdn_ip_header' => ''));
+        $GLOBALS['conf'] = $_SERVER['conf'] = $c;
+        App::set('conf', $c);
+        $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+        unset($_SERVER['HTTP_CF_CONNECTING_IP'], $_SERVER['HTTP_X_FORWARDED_PROTO'], $_SERVER['HTTP_CF_VISITOR']);
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.42';
+        foreach (array('10.0.0.1', '192.168.1.9', '172.16.0.5', '127.0.0.1', 'fe80::1', 'not-an-ip') as $spoofReal) {
+            $_SERVER['HTTP_X_REAL_IP'] = $spoofReal;
+            propAssert(ip() === '203.0.113.42', "loopback spoofed X-Real-IP '{$spoofReal}' overrode XFF, got " . ip());
+        }
+        // X-Forwarded-Proto=http 明确为明文时，不得被伪造 CF-Visitor 升级为 https
+        $_SERVER['HTTPS'] = 'off';
+        $_SERVER['SERVER_PORT'] = 80;
+        $_SERVER['HTTP_X_FORWARDED_PROTO'] = 'http';
+        $_SERVER['HTTP_CF_VISITOR'] = '{"scheme":"https"}';
+        propAssert(http_is_https($c, false) === false, 'CF-Visitor overrode explicit X-Forwarded-Proto: http');
+        // 显式配置了不含回环的 cdn_trusted_ips 时，回环不再自动受信
+        $cStrict = array_merge($c, array('cdn_trusted_ips' => '198.51.100.10'));
+        $_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+        propAssert(http_is_https($cStrict, false) === false, 'loopback stayed trusted despite explicit cdn_trusted_ips excluding loopback');
+
+        // 3. IPv6 ES 地址提示：能正确识别为内网地址而不是报错“无法解析”
+        $hint = \App\Service\System\ElasticService::blockedHint(array('es' => array('host' => 'http://[::1]:9200')));
+        propAssert(str_contains($hint, "'es_private_origin' => 'http://[::1]:9200'"), 'IPv6 ElasticService::blockedHint broke: ' . $hint);
+    } finally {
+        $_SERVER = $bkServer;
+        $GLOBALS['conf'] = $bkConf;
+        App::set('conf', $bkConf);
+    }
+});
+
+// =========================================================================
+// P89: 第 2 轮 RBAC 与云端校验加固：fastCat 播放器隔离、remoteSyncBase 超管限流、reportHost 校验、Art/Bind 明文闸、replacePull 验签失败硬中止
+// =========================================================================
+runProperty('P89', 'fastCat/rsync/reportHost/art-bind/replacePull enforce RBAC, plaintext inputs, and fail-closed signatures', 1, static function (PropRng $r, int $t) {
+    // 1. ApiArtService::set() 拒绝旧密文与尾随换行编码
+    $cipher = base64_encode((string)openssl_encrypt('http://10.0.0.5/api', 'AES-256-CBC', hash('sha256', defined('SECRET') ? SECRET : 'k', true), OPENSSL_RAW_DATA, str_repeat("\0", 16)));
+    propAssert(\App\Service\Collection\ApiArtService::set('art1', $cipher, 'n')['success'] === false, 'ApiArtService::set accepted encrypted URL');
+    propAssert(\App\Service\Collection\ApiArtService::set("art1\n", 'https://8.8.8.8/a', 'n')['success'] === false, 'ApiArtService::set accepted trailing newline in code');
+
+    // 2. ApiBindService::autoBindAll / ApiArtService::autoBindAll 拒绝未登记采集源传入密文
+    $bkConf = $GLOBALS['conf'] ?? array();
+    try {
+        $c = array_merge($bkConf, array('api' => array(), 'bind' => array()));
+        $GLOBALS['conf'] = $_SERVER['conf'] = $c;
+        App::set('conf', $c);
+        propAssert(\App\Service\Collection\ApiBindService::autoBindAll('unlisted', $cipher)['success'] === false, 'ApiBindService::autoBindAll accepted unstored ciphertext');
+        propAssert(\App\Service\Collection\ApiArtService::autoBindAll('unlisted', $cipher)['success'] === false, 'ApiArtService::autoBindAll accepted unstored ciphertext');
+
+        // 3. ApiImportService::fastCat() 无 manageset 时禁止触碰 default
+        $threw = false;
+        try {
+            \App\Service\Collection\ApiImportService::fastCat('default', false, false);
+        } catch (\RuntimeException $e) {
+            $threw = str_contains($e->getMessage(), '权限');
+        }
+        propAssert($threw, 'fastCat allowed default player without manageset');
+
+        // 4. CloudOpsService::reportHost() 不采信未放行的伪造 HTTP_HOST
+        $bkHost = $_SERVER['HTTP_HOST'] ?? null;
+        $cHost = array_merge($bkConf, array('site_host' => 'safe.example.com'));
+        $GLOBALS['conf'] = $_SERVER['conf'] = $cHost;
+        App::set('conf', $cHost);
+        $_SERVER['HTTP_HOST'] = 'evil.attacker.invalid';
+        $m = new \ReflectionMethod(\App\Service\System\CloudOpsService::class, 'reportHost');
+        if (PHP_VERSION_ID < 80100) $m->setAccessible(true);
+        propAssert($m->invoke(null) === 'safe.example.com', 'reportHost accepted untrusted HTTP_HOST: ' . $m->invoke(null));
+        if ($bkHost === null) unset($_SERVER['HTTP_HOST']); else $_SERVER['HTTP_HOST'] = $bkHost;
+    } finally {
+        $GLOBALS['conf'] = $_SERVER['conf'] = $bkConf;
+        App::set('conf', $bkConf);
+    }
+
+    // 5. ApiCloudRsyncTrait 只读查询与非超管禁止自动补登记；SetManageService::replacePull 验签失败硬中止
+    $rsyncSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Collection/Traits/ApiCloudRsyncTrait.php');
+    propAssert(str_contains($rsyncSrc, "1 === intval(\$GLOBALS['gid'])"), 'remoteSyncBase auto-repair missing super-admin guard');
+    propAssert(substr_count($rsyncSrc, ', FALSE') >= 3, 'read-only rsync status paths still allow auto-repair');
+
+    $setSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Admin/SetManageService.php');
+    propAssert(str_contains($setSrc, "str_contains(\$err, '验签') || str_contains(\$err, '签名')"), 'replacePull does not fail closed on tampered store signature');
+});
+
+// =========================================================================
+// P90: 第 2 轮播放地址/合并/URL/外链跳转/QueryBuilder HAVING count 回归校验
+// =========================================================================
+runProperty('P90', 'mergeVideos/playData/player_parse_build/admin_link_url/jump/QueryBuilder HAVING count enforce security & correctness', 1, static function (PropRng $r, int $t) {
+    // 1. VideoService::playData() 读侧拦截历史脏库里的 javascript:/data:/反斜杠地址，且集号连续不乱
+    $pd = \App\Service\Content\VideoService::playData(
+        'p1',
+        '坏1$javascript:alert(1)#好1$https://v.example.com/1.m3u8#坏2$data:text/html,x#坏3$/\\evil.example/x#好2$abc123',
+        '',
+        42
+    );
+    propAssert(count($pd) === 1 && count($pd[0]['info']) === 2, 'playData read-side gate failed: ' . json_encode($pd));
+    propAssert($pd[0]['info'][0]['n'] === 1 && $pd[0]['info'][0]['play_url'] === 'https://v.example.com/1.m3u8', 'playData ep1 wrong');
+    propAssert($pd[0]['info'][1]['n'] === 2 && $pd[0]['info'][1]['play_url'] === 'abc123', 'playData ep2 numbering wrong');
+
+    // 2. mergeVideos 源码确保用 joinPlayUrlGroups + filterPlayUrlGroups（并验证组尾 $ 拼 $$$ 不会移位）
+    $vsSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Content/VideoService.php');
+    propAssert(str_contains($vsSrc, 'joinPlayUrlGroups($values)') && str_contains($vsSrc, 'filterPlayUrlGroups('), 'mergeVideos missing delimiter-shift guard');
+    $joined = \App\Service\Collection\ApiExecutionService::joinPlayUrlGroups(array('第1集$', 'javascript:alert(1)//$abc'));
+    $pd2 = \App\Service\Content\VideoService::playData('p1$$$p2', $joined, '', 9);
+    propAssert($pd2[0]['info'][0]['play_url'] === '' && $pd2[1]['info'][0]['play_url'] === 'abc', 'joinPlayUrlGroups shifted delimiter: ' . $joined);
+
+    // 3. player_parse_build 前导空白修剪 + player_parse_kind 拒绝无主机 authority 的 http:path
+    propAssert(player_parse_kind('http:path') === 'bad' && player_parse_kind('https:foo/bar') === 'bad', 'player_parse_kind accepted authority-less http:');
+    propAssert(player_parse_build(' /{url}', 1, 1, 1, '/evil.example/a') === '', 'leading space bypassed player_parse_build same-origin guard');
+    propAssert(player_parse_build(' /{url}', 1, 1, 1, '&#47;evil.example/a') === '', 'leading space + entity bypassed player_parse_build');
+    propAssert(player_parse_build(' /player/?url=', 1, 1, 1, 'https://a.example/1.m3u8') === '/player/?url=https://a.example/1.m3u8', 'valid trimmed same-origin player broke');
+
+    // 4. admin_link_url 拦截反斜杠与实体编码反斜杠/脚本协议，保留合法站内/CDN 协议相对地址
+    require_once APP_PATH . 'core/admin/admin.func.php';
+    foreach (array('/\\evil.example/a.jpg', '\\\\evil.example/a.jpg', '/&#92;evil.example/a.jpg', '/&bsol;evil.example/a.jpg', 'javascript:alert(1)', '&#106;avascript:alert(1)') as $badLink) {
+        propAssert(admin_link_url($badLink) === '', 'admin_link_url accepted ' . $badLink);
+    }
+    propAssert(admin_link_url('/upload/a.jpg') === '/upload/a.jpg' && admin_link_url('https://a.example/1.jpg') === 'https://a.example/1.jpg' && admin_link_url('//cdn.example/x.png') === '//cdn.example/x.png', 'admin_link_url refused valid URL');
+
+    // 5. UrlSafetyService::renderJumpConfirm 不包含自动跳转 <script>
+    $confirm = \App\Service\System\UrlSafetyService::renderJumpConfirm('提示', 'https://external.example/x', 3);
+    propAssert(!str_contains($confirm, '<script') && !str_contains($confirm, 'window.location') && str_contains($confirm, 'rel="nofollow noopener noreferrer"'), 'external jump confirm still auto-redirects: ' . $confirm);
+
+    // 6. QueryBuilder::count() 在带 HAVING 别名条件时保留 SELECT 列，正确返回分组总数
+    $db = propSqliteDriver('CREATE TABLE nn_dup (id INTEGER PRIMARY KEY, name TEXT)');
+    if ($db) {
+        $pdo = $db->connect();
+        foreach (array('A', 'A', 'B', 'C', 'C', 'C') as $idx => $nm) {
+            $pdo->prepare('INSERT INTO nn_dup (id, name) VALUES (?, ?)')->execute(array($idx + 1, $nm));
+        }
+        $qb = new QueryBuilder($db, 'nn_dup');
+        $cnt = $qb->select(array('name', 'MAX(name) AS hi'))->groupBy('name')->having('hi', '>', 'A')->count();
+        propAssert($cnt === 2, 'QueryBuilder::count() with HAVING returned ' . $cnt);
+    }
+});
+
+// =========================================================================
+// P91: 第 2 轮归档/插件/静态路径/PHP 8.0/安装器与 root 脚本软链加固
+// =========================================================================
+runProperty('P91', 'Zip ./ prefix & trailing dot/space, addon gate, BOM list, addons static block, PHP 8.0 polyfill & root symlink guards', 1, static function (PropRng $r, int $t) use ($rawZip) {
+    $cloud = \App\Service\System\CloudOpsService::class;
+    $addon = \App\Service\System\AddonService::class;
+
+    // 1. array_is_list 在 PHP 8.0+ polyfill 与原生一致
+    propAssert(function_exists('array_is_list') && array_is_list(array()) && array_is_list(array(1, 2)) && !array_is_list(array('a' => 1)), 'array_is_list broken');
+    propAssert(str_contains((string)file_get_contents(APP_PATH . 'core/func/polyfill.php'), 'function array_is_list('), 'polyfill.php missing PHP 8.0 array_is_list polyfill');
+
+    // 2. validateUpgradeZip 兼容 ./ 前缀，同时拒绝 Windows 尾点/尾空格段
+    $base = sys_get_temp_dir() . '/p91_' . getmypid() . '_' . bin2hex(random_bytes(3));
+    mkdir($base, 0755, true);
+    try {
+        if (class_exists('ZipArchive')) {
+            $z1 = $rawZip($base . '/dot.zip', array(array('./core/a.php', '<?php'), array('./static/b.js', '1')));
+            propAssert($cloud::validateUpgradeZip($z1) === true && $cloud::extractZipBounded($z1, $base . '/out1', 65536) === true, './-prefixed archive wrongly rejected');
+            $z1->close();
+            foreach (array('core/a.php.', 'core/a.php ', 'data/config.php.', 'core /a.php', 'core/./a.php') as $badName) {
+                $zb = $rawZip($base . '/bad_' . md5($badName) . '.zip', array(array($badName, 'x')));
+                propAssert($cloud::validateUpgradeZip($zb) === false, 'validateUpgradeZip accepted ' . json_encode($badName));
+                $zb->close();
+            }
+        }
+
+        // 3. loadLiteralStringListPhp 兼容 UTF-8 BOM 与闭合标签后纯空白
+        file_put_contents($base . '/bom.php', "\xEF\xBB\xBF<?php return array('a.php', 'b.php'); ?" . ">\n  \n");
+        propAssert($cloud::loadLiteralStringListPhp($base . '/bom.php') === array('a.php', 'b.php'), 'loadLiteralStringListPhp rejected BOM or trailing whitespace');
+    } finally {
+        rmdir_recusive($base);
+    }
+
+    // 4. AddonService::entryBlocked 拦截尾点/尾空格/shtml/xht/mhtml/双扩展名
+    foreach (array('a/evil.phtml.', 'a/evil.phar ', 'a/x.shtml', 'a/x.xht', 'a/x.mhtml', 'a/x.phtml.jpg', 'a/x.phtml.php', 'a /b.php') as $badEntry) {
+        propAssert($addon::entryBlocked($badEntry) === true, 'AddonService::entryBlocked accepted ' . json_encode($badEntry));
+    }
+    foreach (array('./demo/bootstrap.php', 'demo/conf.json', 'demo/hook/nav.php', 'demo/static/app.js') as $goodEntry) {
+        propAssert($addon::entryBlocked($goodEntry) === false, 'AddonService::entryBlocked refused ' . json_encode($goodEntry));
+    }
+
+    // 5. static_path_is_blocked 同样覆盖遗留 addons/ 内部目录
+    foreach (array('/addons/demo/hook/x.js', '/addons/demo/overwrite/a.css', '/addons/demo/template/x.css', '/addons/demo/view/html/x.css') as $p) {
+        propAssert(static_path_is_blocked($p) === true, 'static_path_is_blocked missed legacy addons path: ' . $p);
+    }
+
+    // 6. 安装器仅未安装态写密钥；plugin.php 与 entrypoint.sh 均做软链保护
+    $instSrc = (string)file_get_contents(APP_PATH . 'core/install/index.php');
+    propAssert(str_contains($instSrc, 'DEBUG ? install_csrf_secret() : bin2hex(random_bytes(32))'), 'installer still writes CSRF secret on installed sites');
+    propAssert(str_contains((string)file_get_contents(APP_PATH . 'plugin.php'), '$f->isLink()'), 'plugin.php missing symlink skip in plugin_cli_fix_owner');
+    $epSrc = (string)file_get_contents(APP_PATH . 'docker/entrypoint.sh');
+    propAssert(str_contains($epSrc, '[ ! -e data/.htaccess ] && [ ! -L data/.htaccess ]'), 'entrypoint.sh missing dangling symlink guard for data/.htaccess');
+});
+
+// =========================================================================
+// P92: 主题脚本键盘事件、热词入库限速与截断、多站共用 Redis 的会话隔离、重定向与安装上报协议、图标与会员菜单、镜像与重复键
+// =========================================================================
+runProperty('P92', 'Like keys, hot words, shared-Redis sessions, redirects, install report, logo, user menu and image build', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    // 1. 主题点赞脚本：addEventListener 的 function 回调里 this 是按钮元素，没有 btn 属性，只能经外层 self 取实例（箭头函数不受此限）
+    $scripts = glob(APP_PATH . 'template/*/js/like.js') ?: array(); // 商店主题不随公开仓库分发，有几套查几套
+    propAssert(in_array(APP_PATH . 'template/default/js/like.js', $scripts, true), 'the default theme has no like.js');
+    foreach ($scripts as $file) {
+        $theme = basename(dirname($file, 2));
+        $js = (string)file_get_contents($file);
+        preg_match_all('/\.addEventListener\(\'(\w+)\', function\b/', $js, $m, PREG_OFFSET_CAPTURE);
+        propAssert($m[0] !== array() || $theme === 'default', "{$theme}: no event handler found in like.js, update this test");
+        foreach ($m[0] as $k => list(, $at)) {
+            // 按花括号配对取出回调体（这些脚本的字符串里没有花括号）
+            for ($i = (int)strpos($js, '{', $at), $depth = 0, $n = strlen($js); $i < $n; $i++) {
+                if ($js[$i] === '{') $depth++;
+                elseif ($js[$i] === '}' && --$depth === 0) break;
+            }
+            $body = substr($js, $at, $i - $at + 1);
+            $event = $m[1][$k][0];
+            propAssert(!preg_match('/\bthis\.btn\b/', $body), "{$theme}: the {$event} handler reads this.btn, which does not exist on the element");
+            propAssert($event !== 'keydown' || (str_contains($body, "if (self.btn.tagName !== 'BUTTON' && ") && preg_match('/\bvar self = this;[^}]*$/', substr($js, 0, (int)strrpos(substr($js, 0, $at), 'click'))) === 1), "{$theme}: the keydown handler does not check its own button");
+        }
+    }
+
+    // 2. 重定向目标 //host/path 自带主机：只沿用来源的协议，不带来源的主机和端口；其余形态不变，内网地址照样拦下
+    foreach (array(
+        array('https://site.example/a/b.html', '//cdn.example/a.jpg', 'https://cdn.example/a.jpg'),
+        array('http://site.example:8080/a', '//cdn.example/a.jpg', 'http://cdn.example/a.jpg'),
+        array('https://site.example:8443/a', '//cdn.example:9000/a.jpg?x=1', 'https://cdn.example:9000/a.jpg?x=1'),
+        array('https://site.example:8443/a/b.html', '/c.jpg', 'https://site.example:8443/c.jpg'),
+        array('https://site.example/a/b.html', 'c.jpg', 'https://site.example/a/c.jpg'),
+        array('https://site.example', 'c.jpg', 'https://site.example/c.jpg'),
+        array('https://site.example/a', 'http://other.example/x', 'http://other.example/x'),
+        array('https://site.example/a', '', 'https://site.example/a'),
+        array('https://site.example/a', '#top', 'https://site.example/a'),
+    ) as list($base, $to, $want)) {
+        propAssert(http_url_resolve($base, $to) === $want, "{$to} redirected from {$base} became " . http_url_resolve($base, $to));
+    }
+    for ($i = 0; $i < 50; $i++) {
+        $scheme = $r->pick(array('http', 'https'));
+        $base = $scheme . '://' . $r->str(3, 8, 'abcdef') . '.example' . $r->pick(array('', ':8080', ':8443')) . $r->pick(array('', '/', '/a/b.html', '/a/?u=//x.example/y'));
+        $to = '//' . $r->str(3, 8, 'ghijkl') . '.example' . $r->pick(array('', ':9000')) . '/' . $r->str(0, 12, 'abc/._-?=&');
+        propAssert(http_url_resolve($base, $to) === $scheme . ':' . $to, "{$to} redirected from {$base} became " . http_url_resolve($base, $to));
+    }
+    foreach (array('127.0.0.1' => false, '169.254.169.254' => false, '10.0.0.8' => false, '[::1]' => false, '1.1.1.1' => true) as $host => $safe) {
+        propAssert(outbound_url_safe(http_url_resolve('https://8.8.8.8/a', "//{$host}/x")) === $safe, "wrong outbound decision for a redirect to //{$host}/x");
+    }
+
+    // 3. 搜索热词：IPv6 按 /64 限速，截断不留半截实体，被 429 拦下的请求不写库
+    $throttle = \App\Service\System\ThrottleService::class;
+    $hot = new class(array('master' => array('tablepre' => 'nn_'))) extends PdoDriver { // 只记下写进 search_hot 的词
+        public array $words = array();
+        public function connect(): ?\PDO { return null; }
+        public function prepare_execute(string $sql, array $params = array())
+        {
+            if (!str_contains($sql, 'nn_search_hot')) return false;
+            $this->words[] = $params[0];
+            return true;
+        }
+    };
+    function_exists('App\Service\Content\db_find_table') || eval('namespace App\Service\Content; function db_find_table($table) { return true; }');
+    function_exists('PropSearch\message') || eval('namespace PropSearch;
+        function message($code, $message, $extra = array()) { throw new \PropSignal("message", $code, is_array($message) ? json_encode($message) : (string)$message); }
+        function view_load($name, $cid = 0) { throw new \PropSignal("view", ob_get_level(), $name); }
+        function _file($path) { return $path; }
+        function http_response_code($code) { $GLOBALS["prop_status"] = $code; return true; }
+        function page_cache_start($key) { if ($GLOBALS["prop_page_hit"]) { echo "cached page"; return true; } ob_start(); return false; }');
+    try {
+        propSandbox($hot, array('search_on' => 1, 'api_on' => 1, 'cdn_on' => 0), array(), static function (string $tmp) use ($r, $throttle, $hot) {
+            $throttle::$storeDir = $tmp . '/store';
+            $record = static function (string $ip, string $escaped) use ($hot): array {
+                $_SERVER['REMOTE_ADDR'] = $ip;
+                $hot->words = array();
+                \App\Service\Content\KeywordService::record($escaped);
+                return $hot->words;
+            };
+
+            // 同一 /64 轮换后缀：每分钟 20 个词的额度共用，同一个词只计一次；别的 /64 和相邻 IPv4 各算各的
+            $net = '2001:db8:92:' . dechex($r->range(1, 0xfffe));
+            $stored = 0;
+            for ($i = 0; $i < 30; $i++) $stored += count($record($net . sprintf(':%x:%x:%x:%x', $r->range(0, 0xffff), $r->range(0, 0xffff), $r->range(0, 0xffff), $i), 'word' . $i));
+            propAssert($stored === 20, "one IPv6 /64 stored {$stored} hot words within a minute");
+            propAssert($record('2001:db8:93:1::1', 'word0') === array('word0'), 'another /64 is limited by its neighbour');
+            propAssert($record('2001:db8:93:1:ffff::2', 'word0') === array(), 'the same word counts again from another suffix of the /64');
+            propAssert($record('203.0.113.7', 'word0') === array('word0') && $record('203.0.113.8', 'word0') === array('word0') && $record('::ffff:203.0.113.8', 'word0') === array(), 'IPv4 visitors are not limited one by one');
+
+            // 入参已转义：存下的词不超过 64 字、没有半截实体，还原后是原词的开头；本来就不超长的一字不改
+            $fits = static function (string $ip, string $raw) use ($record): void {
+                $escaped = htmlspecialchars($raw, ENT_QUOTES, 'UTF-8');
+                $kw = $record($ip, $escaped)[0] ?? '';
+                $plain = html_entity_decode($kw, ENT_QUOTES, 'UTF-8');
+                $len = mb_strlen($kw, 'UTF-8');
+                propAssert(htmlspecialchars($plain, ENT_QUOTES, 'UTF-8') === $kw && str_starts_with($raw, $plain)
+                    && (mb_strlen($escaped, 'UTF-8') <= 64 ? $kw === $escaped : ($len >= 59 && $len <= 64)), 'hot word ' . json_encode($raw, JSON_UNESCAPED_UNICODE) . ' was stored as ' . $kw);
+            };
+            $host = 0;
+            foreach (array('&', '<', '>', '"', "'") as $char) {
+                for ($at = 57; $at <= 65; $at++) $fits('198.51.100.' . ++$host, str_repeat('字', $at) . $char . 'bcdefghij');
+            }
+            for ($i = 1; $i <= 100; $i++) $fits('198.51.101.' . $i, 'x' . $r->utf8Chunks(5, 60, array('&', '<', '>', '"', "'", 'a', 'Z9', '#', ' ', '&amp;', '星际', '复仇者', '😀')) . 'x');
+
+            // 真实执行 route/search.php，只替换整页缓存、状态码、结束请求和载入视图；返回 [走到哪一步, 状态, HTTP 状态码, 写库的词]
+            $route = 'namespace PropSearch;' . preg_replace(array('/^<\?php\b/', '/\bexit\s*;/'), array('', 'throw new \PropSignal("exit", 0, "");'), (string)file_get_contents(APP_PATH . 'route/search.php'));
+            $search = static function (string $ip, string $raw, bool $json, bool $hit = false) use ($route, $hot): array {
+                $_SERVER['REMOTE_ADDR'] = $ip;
+                $_REQUEST = array(0 => 'search', 'keyword' => $raw);
+                $GLOBALS['prop_page_hit'] = $hit;
+                $GLOBALS['prop_status'] = 200;
+                $hot->words = array();
+                $level = ob_get_level();
+                ob_start();
+                try {
+                    (static function (string $__route, array $__vars): void { extract($__vars); eval($__route); })($route, array('conf' => App::get('conf'), 'json' => $json, 'uid' => 0, 'gid' => 0, 'cid' => 0, 'seo' => array()));
+                    $signal = new PropSignal('done', 0, '');
+                } catch (PropSignal $signal) {
+                } finally {
+                    while (ob_get_level() > $level) ob_end_clean();
+                }
+                // 视图记作「模板名+尚未关闭的整页缓存缓冲层数」
+                return array($signal->kind, $signal->kind === 'view' ? $signal->getMessage() . '+' . ($signal->status - $level - 1) : $signal->status, $GLOBALS['prop_status'], $hot->words);
+            };
+            list($free, $full) = array('2001:db8:94:1::1', '2001:db8:94:2:ffff::9');
+            for ($i = 0; $i < 30; $i++) $throttle::check('front_search', ip_rate_bucket('2001:db8:94:2::1'), 30, 60);
+            foreach (array(
+                'an API search' => array($search($free, 'w1', true), array('message', 0, 200, array('w1'))),
+                'a page search' => array($search($free, 'w2', false), array('view', 'search+1', 200, array('w2'))),
+                'a cached page' => array($search($free, 'w3', false, true), array('exit', 0, 200, array('w3'))),
+                'a throttled API search' => array($search($full, 'w4', true), array('message', -1, 429, array())),
+                'a throttled page search' => array($search($full, 'w5', false), array('view', 'message+0', 429, array())),
+                'a cached page for a throttled visitor' => array($search($full, 'w6', false, true), array('exit', 0, 200, array('w6'))),
+            ) as $case => list($got, $want)) {
+                propAssert($got === $want, "{$case} ended as " . json_encode($got));
+            }
+            propAssert($throttle::peek('front_search', ip_rate_bucket($free), 3, 60) && !$throttle::peek('front_search', ip_rate_bucket($free), 2, 60), 'only live searches may use up the search quota');
+            list($words, $blocked) = array(0, 0);
+            for ($i = 0; $i < 60; $i++) {
+                $got = $search('2001:db8:95:1::' . dechex($i + 1), 'spam' . $i, true);
+                $words += count($got[3]);
+                $blocked += (int)($got[2] === 429);
+            }
+            propAssert($words === 20 && $blocked === 30, "random words from one /64: {$words} stored, {$blocked} of 60 requests refused");
+        });
+    } finally {
+        $throttle::$storeDir = null;
+    }
+
+    // 4. 多站共用一个 Redis 库：会话读写、删除、在线统计、按用户踢下线、清缓存都只动本站的键
+    $sess = \App\Service\Account\SessionService::class;
+    class_exists('Redis') || eval('class Redis {}'); // 没装扩展时只借用类名
+    $redis = new class extends \Redis {
+        public array $store = array();
+        public array $expire = array();
+        private array $pages = array();
+        public function __construct() {}
+        public function ping($message = null): bool { return true; }
+        public function get($key): mixed { return $this->store[$key] ?? false; }
+        public function mget($keys): array { return array_map(fn($k) => $this->store[$k] ?? false, $keys); }
+        public function exists($key, ...$more): int { return (int)isset($this->store[$key]); }
+        public function setex($key, $ttl, $value): bool { $this->store[$key] = $value; $this->expire[$key] = $ttl; return true; }
+        public function del($key, ...$more): int
+        {
+            propAssert(array_values((array)$key) === (array)$key, 'del() got a sparse key list ' . json_encode($key));
+            $before = count($this->store);
+            $this->store = array_diff_key($this->store, array_flip((array)$key));
+            return $before - count($this->store);
+        }
+        /** 按 Redis 的 glob 规则匹配；首页为空、每页两个键，调用方必须按游标翻到底 */
+        public function scan(&$iterator, $pattern = null, $count = 0, $type = null): array|false
+        {
+            if ($iterator === 0) return false;
+            if ($iterator === null) {
+                $hits = array_filter(array_map('strval', array_keys($this->store)), static fn(string $k): bool => fnmatch((string)$pattern, $k));
+                $this->pages = array_merge(array(array()), array_chunk($hits, 2));
+            }
+            $page = (array)array_shift($this->pages);
+            $iterator = count($this->pages);
+            return $page;
+        }
+    };
+    $open = static function (string $class, string $prop): \ReflectionProperty {
+        $p = new \ReflectionProperty($class, $prop);
+        if (PHP_VERSION_ID < 80100) $p->setAccessible(true);
+        return $p;
+    };
+    // 与安装器写出的配置同形：各站 cookie_pre 相同，只有 redis 层的 cachepre 按站随机
+    $layers = static fn(string $pre): array => array('multi' => array('enable' => true, 'layers' => array(
+        array('driver' => 'static'),
+        array('driver' => 'apcu', 'config' => array('cachepre' => 'apcu_')),
+        array('driver' => 'redis', 'config' => array('host' => '127.0.0.1', 'port' => 6379, 'cachepre' => $pre)),
+    )));
+    $db = propSqliteDriver(
+        "CREATE TABLE nn_session (sid TEXT PRIMARY KEY, uid INTEGER NOT NULL DEFAULT 0, cid INTEGER NOT NULL DEFAULT 0, url TEXT NOT NULL DEFAULT '', ip INTEGER, useragent TEXT NOT NULL DEFAULT '', data TEXT NOT NULL DEFAULT '', bigdata INTEGER NOT NULL DEFAULT 0, last_date INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE nn_session_data (sid TEXT PRIMARY KEY, last_date INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '')"
+    );
+    $bkSession = $GLOBALS['g_session'] ?? null;
+    try {
+        propSandbox($db, array(), array(), static function (string $tmp) use ($r, $db, $sess, $redis, $open, $layers) {
+            $open($sess, 'redisInstance')->setValue(null, $redis);
+            $open($sess, 'redisFailedAt')->setValue(null, 0);
+            $base = array('cache_path' => $tmp . '/', 'cookie_pre' => 'nncms_') + (array)App::get('conf');
+            $as = static function (string $pre) use ($base, $layers): void { App::set('conf', array('cache' => $layers($pre)) + $base); };
+            $row = static fn(int $uid): string => serialize(array('uid' => $uid, 'data' => ''));
+            $keys = static function () use ($redis): array { $k = array_keys($redis->store); sort($k); return $k; };
+            list($a, $b) = array('a.example_1a2b3c_', 'b.example_4d5e6f_');
+
+            // 前缀来源的先后；两项都没配置时保持旧的 sess_
+            foreach (array(
+                array(array(), 'sess_'),
+                array(array('cookie_pre' => '', 'cache' => array('redis' => array('cachepre' => ''))), 'sess_'),
+                array(array('cookie_pre' => 'ck_'), 'ck_sess_'),
+                array(array('cookie_pre' => 'ck_', 'cache' => $layers('')), 'ck_sess_'),
+                array(array('cookie_pre' => 'ck_', 'cache' => $layers('ly_')), 'ly_sess_'),
+                array(array('cookie_pre' => 'ck_', 'cache' => array('redis' => array('cachepre' => 'rd_'))), 'rd_sess_'),
+                array(array('cookie_pre' => 'ck_', 'cache' => array('redis' => array('cachepre' => 'rd_')) + $layers('ly_')), 'ly_sess_'),
+                array(array('cookie_pre' => 'ck_', 'cache' => array('redis' => array('cachepre' => 'rd_')) + $layers('')), 'rd_sess_'),
+                array(array('cookie_pre' => '0'), '0sess_'),
+            ) as list($conf, $want)) {
+                App::set('conf', $conf);
+                propAssert($sess::redisKeyPrefix() === $want, 'wrong session key prefix ' . $sess::redisKeyPrefix() . ' for ' . json_encode($conf));
+            }
+
+            // 长连接标识：站点或库号不同就不同，显式配置的照用
+            $pid = new \ReflectionMethod($sess, 'redisPersistentId');
+            if (PHP_VERSION_ID < 80100) $pid->setAccessible(true);
+            $ids = array();
+            foreach (array($a, $b) as $pre) {
+                $as($pre);
+                propAssert($pid->invoke(null, array()) === $pid->invoke(null, array('db' => 2)) && $pid->invoke(null, array('persistent_id' => 'own', 'db' => 3)) === 'own_sess', 'wrong persistent id defaults');
+                foreach (array(0, 2, 3) as $n) $ids[] = $pid->invoke(null, array('db' => $n));
+            }
+            propAssert(count(array_unique($ids)) === 6 && preg_grep('/^nncms_sess_[0-9a-f]{12}$/', $ids) === $ids, 'sites or databases share a persistent connection: ' . implode(',', $ids));
+            propAssert(preg_match('/\$pid = self::redisPersistentId\(\$cfg\);\s*if \(true !== \$r->pconnect\([^;]*, \$pid\)\)/', (string)file_get_contents(APP_PATH . 'core/app/Service/Account/SessionService.php')) === 1, 'SessionService::redis() does not connect with the derived persistent id');
+
+            // 清缓存：同库时会话留下，本站缓存全清，别站的键不动
+            require_once CORE_PATH . 'cache/pool/RedisPool.php';
+            require_once CORE_PATH . 'cache/RedisDriver.php';
+            $redis->store = array_fill_keys(array($a . 'page_1', $a . 'session_stats', $a . 'sess_s1', $a . 'x', $a . 'sess_s2', $a . 'sess', $b . 'x', $b . 'sess_s1', 'sess_s1'), 'v');
+            $driver = new \RedisDriver(array('cachepre' => $a));
+            $open(\RedisDriver::class, 'connection')->setValue($driver, $redis);
+            propAssert($driver->clear() === true && $keys() === array($a . 'sess_s1', $a . 'sess_s2', $b . 'sess_s1', $b . 'x', 'sess_s1'), 'clearing the cache left ' . json_encode($keys()));
+            $open(\RedisPool::class, 'pools')->setValue(null, array());
+
+            if (!$db) return; // 以下还要查 MySQL 侧的会话表
+            function_exists('App\Service\Account\Handler\session_status') || eval('namespace App\Service\Account\Handler;
+                function session_status() { return PHP_SESSION_ACTIVE; }
+                function session_encode() { return \App\Service\Account\SessionService::buildSessionData($_SESSION); }');
+            // 一次完整请求：校验会话号、读出、改动、写回；返回 [服务端是否认得这个会话号, 读到的 cart]
+            $visit = static function (string $pre, string $sid, array $set = array()) use ($as, $sess): array {
+                $as($pre);
+                $_SESSION = array();
+                $GLOBALS['g_session'] = null;
+                $handler = new \App\Service\Account\Handler\DualSessionHandler();
+                $known = $handler->validateId($sid);
+                $_SESSION = $sess::parseSessionData($handler->read($sid)) + $_SESSION;
+                $cart = $_SESSION['cart'] ?? null;
+                $_SESSION = $set + $_SESSION;
+                $handler->write($sid, 'changed');
+                return array($known, $cart);
+            };
+            $redis->store = array();
+            $sid = $r->str(26, 26, 'abcdefghijklmnopqrstuv0123456789');
+            propAssert($visit($a, $sid, array('cart' => 'A')) === array(false, null) && $keys() === array($a . 'sess_' . $sid), 'the session was stored as ' . json_encode($keys()));
+            propAssert($redis->expire[$a . 'sess_' . $sid] === (int)$base['online_hold_time'], 'an anonymous session has no expiry');
+            propAssert($visit($b, $sid, array('cart' => 'B')) === array(false, null), 'a session ID of one site is accepted by another');
+            propAssert($visit($a, $sid) === array(true, 'A') && $visit($b, $sid) === array(true, 'B'), 'two sites overwrite each other\'s session');
+            $visit($b, $sid, array('uid' => 5)); // 在乙站登录：会话转入 MySQL，只清掉乙站的匿名键
+            propAssert($keys() === array($a . 'sess_' . $sid) && $db->connect()->query('SELECT uid FROM nn_session')->fetchAll(\PDO::FETCH_COLUMN) == array(5), 'logging in on one site touched the other: ' . json_encode($keys()));
+            $redis->store[$b . 'sess_' . $sid] = $row(0);
+            (new \App\Service\Account\Handler\DualSessionHandler())->destroy($sid);
+            propAssert($keys() === array($a . 'sess_' . $sid) && $visit($a, $sid) === array(true, 'A'), 'logging out of one site ended the session of another');
+
+            // 在线人数、在线用户、按用户踢下线；库里另有一条登录会话
+            $db->connect()->exec("DELETE FROM nn_session; INSERT INTO nn_session (sid, uid) VALUES ('m1', 9)");
+            $redis->store = array();
+            foreach (array('s1' => 5, 's2' => 5, 's3' => 6, 's4' => 0) as $id => $uid) $redis->store[$a . 'sess_' . $id] = $row($uid);
+            foreach (array('s1' => 5, 's5' => 7) as $id => $uid) $redis->store[$b . 'sess_' . $id] = $row($uid);
+            $redis->store['sess_s9'] = $row(8);
+            foreach (array($a => 5, $b => 3) as $pre => $online) {
+                $as($pre);
+                propAssert($sess::onlineCount() === $online, "{$pre} counts " . $sess::onlineCount() . " visitors online instead of {$online}");
+            }
+            $as($a);
+            $users = array_keys($sess::onlineUserListCache());
+            sort($users);
+            cache_delete('online_user_list');
+            propAssert($users === array(5, 6, 9), 'users of another site are shown online: ' . json_encode($users));
+            propAssert($sess::destroyByUid(5, 's2') === 1 && $keys() === array($a . 'sess_s2', $a . 'sess_s3', $a . 'sess_s4', $b . 'sess_s1', $b . 'sess_s5', 'sess_s9'), 'signing a user out left ' . json_encode($keys()));
+
+            // 前缀里的 * ? [ \ 按字面匹配，不会扫到别站
+            $db->connect()->exec('DELETE FROM nn_session');
+            $pairs = array(array('a*_', 'abc_'), array('a?_', 'ab_'), array('[ab]_', 'a_'));
+            while (count($pairs) < 40) $pairs[] = array($r->str(1, 4, 'ab*?[]\\-') . '_', $r->str(1, 4, 'ab*?[]\\-') . '_');
+            foreach ($pairs as list($p, $q)) {
+                if ($p === $q) continue;
+                $redis->store = array();
+                foreach (array($p => 2, $q => 3) as $pre => $n) for ($i = 0; $i < $n; $i++) $redis->store[$pre . 'sess_' . $i] = $row(0);
+                foreach (array($p => 2, $q => 3) as $pre => $n) {
+                    $as($pre);
+                    propAssert($sess::onlineCount() === $n, "prefix {$pre} counts " . $sess::onlineCount() . " sessions instead of {$n} next to {$p} and {$q}");
+                }
+            }
+        });
+    } finally {
+        $open($sess, 'redisInstance')->setValue(null, null);
+        $open($sess, 'redisFailedAt')->setValue(null, 0);
+        $GLOBALS['g_session'] = $bkSession;
+    }
+
+    // 5. 安装上报的站点地址：协议与 CloudOpsService::reportScheme() 一致，不依赖 Web 服务器是否传 REQUEST_SCHEME
+    propAssert(preg_match('/^\s*\'domain\' => (.+),$/m', (string)file_get_contents(APP_PATH . 'core/install/index.php'), $m) === 1, 'the install report has no domain field');
+    $domain = static fn(array $conf): string => eval('return ' . $m[1] . ';');
+    $scheme = new \ReflectionMethod(\App\Service\System\CloudOpsService::class, 'reportScheme');
+    if (PHP_VERSION_ID < 80100) $scheme->setAccessible(true);
+    foreach (array(
+        'plain HTTP' => array(array(), array(), 'http'),
+        'web server TLS' => array(array('HTTPS' => 'on'), array(), 'https'),
+        'port 443' => array(array('SERVER_PORT' => '443'), array(), 'https'),
+        'Cloudflare' => array(array('REMOTE_ADDR' => '173.245.48.9', 'REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https'), array(), 'https'),
+        'trusted local proxy' => array(array('REMOTE_ADDR' => '127.0.0.1', 'REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https'), array('cdn_on' => 1), 'https'),
+        'forged header' => array(array('REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_PROTO' => 'https'), array(), 'http'),
+        'force_https' => array(array('REQUEST_SCHEME' => 'http'), array('force_https' => 1), 'https'),
+    ) as $case => list($server, $conf, $want)) {
+        propSandbox(null, $conf + array('cdn_on' => 0, 'cdn_trusted_ips' => '', 'force_https' => 0), array(), static function () use ($case, $server, $want, $domain, $scheme) {
+            unset($_SERVER['HTTPS'], $_SERVER['SERVER_PORT'], $_SERVER['REQUEST_SCHEME'], $_SERVER['HTTP_X_FORWARDED_PROTO'], $_SERVER['HTTP_CF_VISITOR']);
+            $_SERVER = $server + $_SERVER;
+            propAssert($domain(App::get('conf')) === $want . '://site.example.com' && $scheme->invoke(null) === $want, "{$case}: the installer reports " . $domain(App::get('conf')));
+        });
+    }
+
+    // 6. 前台 logo 变量：后台填了 logo 就用它，否则退回 logo_pc，两项都没有时为空串而不报错
+    propAssert(preg_match('/^\s*\'logo\' => (.+),$/m', (string)file_get_contents(APP_PATH . 'index.inc.php'), $m) === 1, 'index.inc.php no longer exposes logo');
+    $logo = static fn(array $conf): string => eval('return ' . $m[1] . ';');
+    set_error_handler(static function (int $no, string $msg): bool { throw new \RuntimeException('logo: ' . $msg); });
+    try {
+        foreach (array(
+            array(array('logo' => '/upload/a.png', 'logo_pc' => '/static/logo.png'), '/upload/a.png'),
+            array(array('logo' => '', 'logo_pc' => '/static/logo.png'), '/static/logo.png'),
+            array(array('logo_pc' => '/static/logo.png'), '/static/logo.png'),
+            array(array('logo' => '/upload/a.png'), '/upload/a.png'),
+            array(array(), ''),
+        ) as list($conf, $want)) {
+            propAssert($logo($conf) === $want, 'logo is ' . $logo($conf) . ' for ' . json_encode($conf));
+        }
+    } finally {
+        restore_error_handler();
+    }
+
+    // 7. 会员中心菜单：后台入口名转义输出，新窗口链接带 noopener noreferrer，普通会员看不到入口
+    $entries = array('default' => null, 'renamed' => 'x7k2.php', 'hostile' => '"><script>alert(1)</script>&\'.php');
+    $menus = $runChildPhp('$entries = ' . var_export($entries, true) . ';' . <<<'PHP'
+foreach (array('core/func/security.php', 'core/func/param.php', 'core/lib/encrypt.php') as $f) require_once $root . '/' . $f;
+$_SESSION = array();
+$conf = array('auth_key' => str_repeat('k', 64), 'url_rewrite_on' => 0, 'path' => './');
+App::set('conf', $conf);
+App::set('time', time());
+function user_read($uid) { return array('uid' => $uid, 'password' => 'p'); }
+function group_access($gid, $perm) { return 1 === $gid && 'intoadmin' === $perm; }
+$render = static function (int $gid, ?string $entry) use ($root, $conf): string {
+    $user = array('uid' => 7, 'username' => 'u', 'groupname' => 'g');
+    $action = 'index';
+    if (null !== $entry) $admin_entry = $entry;
+    ob_start();
+    include $root . '/template/user/html/menu.html';
+    return (string)ob_get_clean();
+};
+$out = array('member' => $render(0, 'x7k2.php'));
+foreach ($entries as $name => $entry) $out[$name] = $render(1, $entry);
+echo json_encode($out);
+PHP, sys_get_temp_dir());
+    foreach ($menus as $name => $html) {
+        $doc = new DOMDocument();
+        @$doc->loadHTML('<?xml encoding="UTF-8">' . $html);
+        $xp = new DOMXPath($doc);
+        propAssert($xp->query('//script')->length === 0, "the {$name} menu lets the entry name break out of the link");
+        $blank = $xp->query('//a[@target="_blank"]');
+        propAssert($blank->length === ($name === 'member' ? 0 : 1), "the {$name} menu has {$blank->length} admin links");
+        foreach ($blank as $link) {
+            propAssert($link->getAttribute('href') === '/' . ($entries[$name] ?? 'admin.php'), "the {$name} menu links to " . $link->getAttribute('href'));
+            propAssert(array_diff(array('noopener', 'noreferrer'), explode(' ', $link->getAttribute('rel'))) === array(), "the {$name} menu opens the admin panel without noopener noreferrer");
+        }
+    }
+
+    // 8. 镜像：GD 带 WebP；启动脚本递归改属主时不跟随符号链接（BusyBox 的 chown 缺 -h 会改到链接指向的文件）
+    $docker = (string)preg_replace('/\\\\\r?\n\s*/', ' ', (string)file_get_contents(APP_PATH . 'Dockerfile')); // 续行并成一行
+    propAssert(preg_match('/apt-get install [^;]*\blibwebp-dev\b[^;]*;.*docker-php-ext-configure gd ([^;]+);.*docker-php-ext-install [^;]*\bgd\b/s', $docker, $m) === 1, 'the image does not install libwebp-dev before configuring GD');
+    propAssert(array_diff(array('--with-freetype', '--with-jpeg', '--with-webp'), explode(' ', trim($m[1]))) === array(), 'GD is configured with only ' . $m[1]);
+    propAssert(preg_match_all('/\bchown +(-\S+) +([^\n]+)/', (string)file_get_contents(APP_PATH . 'docker/entrypoint.sh'), $m) >= 1 && in_array('www-data:www-data data runtime upload plugins template', $m[2], true), 'entrypoint.sh no longer fixes the volume owner');
+    foreach ($m[1] as $flags) propAssert(!str_contains($flags, 'R') || $flags === '-hRP', "entrypoint.sh runs chown {$flags} over the volumes");
+
+    // 9. 后台菜单的数组字面量没有重复键（后写的会悄悄覆盖先写的）
+    $repeated = static function (string $code): array {
+        list($found, $stack, $prev) = array(array(), array(), null);
+        foreach (token_get_all($code) as $token) {
+            if (is_array($token) && in_array($token[0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) continue;
+            $text = is_array($token) ? $token[1] : $token;
+            if (in_array($text, array('(', '[', '{', '${', '#['), true)) {
+                $stack[] = array();
+            } elseif (in_array($text, array(')', ']', '}'), true)) {
+                array_pop($stack);
+            } elseif ($text === '=>' && is_array($prev) && $prev[0] === T_CONSTANT_ENCAPSED_STRING) {
+                $key = trim($prev[1], '\'"');
+                $top = count($stack) - 1;
+                if (isset($stack[$top][$key])) $found[] = $key . ' (line ' . $prev[2] . ')';
+                $stack[$top][$key] = true;
+            }
+            $prev = $token;
+        }
+        return $found;
+    };
+    propAssert($repeated('<?php $x = array("a" => f(["a" => 1]), \'b\' => array(\'a\' => 2),' . "\n" . '\'a\' => 3);') === array('a (line 2)'), 'the duplicate key scan is broken');
+    $menuSrc = (string)file_get_contents(APP_PATH . 'core/app/Service/Admin/AdminMenuService.php');
+    propAssert($repeated($menuSrc) === array(), 'AdminMenuService repeats array keys: ' . implode(', ', $repeated($menuSrc)));
+    foreach (array('快速采集', '在线升级', '替换信息') as $label) {
+        propAssert(preg_match("/array\\(\\s*'blank' => true,\\s*'comment' => '<!-- {$label}/", $menuSrc) === 1, "the {$label} menu item lost its blank flag");
+    }
+});
+
+// =========================================================================
+// P93: 后台只放行 static/js/ 的外部脚本（script-src 'self'）：模板、提示页和 PHP 拼出的 HTML 不含内联脚本、事件属性与 javascript: 地址，页面参数走 JSON 数据块
+// =========================================================================
+runProperty('P93', 'Admin CSP is a bare script-src self and no admin output depends on inline script', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    // 会被这套 CSP 拦下的写法：没有 src 的可执行脚本、事件属性、javascript: 地址
+    $blocked = static function (string $html): array {
+        $bad = array();
+        preg_match_all('/<script\b([^>]*)>(.*?)<\/script\s*>/is', $html, $m, PREG_SET_ORDER);
+        if (count($m) !== preg_match_all('/<script\b/i', $html)) $bad[] = 'a script tag that is never closed';
+        foreach ($m as list($tag, $attrs, $body)) {
+            if (preg_match('/\ssrc\s*=/i', $attrs) ? trim($body) !== '' : !preg_match('/\stype="application\/json"/', $attrs)) $bad[] = $tag;
+        }
+        if (preg_match_all('/<[a-z][^<>]*?\bon[a-z]{2,}\s*=/i', $html, $m)) $bad = array_merge($bad, $m[0]);
+        if (preg_match_all('/[^\s<>]*javascript\s*:[^\s<>]*/i', $html, $m)) $bad = array_merge($bad, $m[0]);
+        return array_map(static fn(string $s): string => substr($s, 0, 120), $bad);
+    };
+    propAssert(count($blocked('<a href="javascript:;" onclick="x()">a</a><script>x()</script><script src="/a.js"></script>')) === 3, 'the inline script scan is broken');
+
+    // 1. 入口响应头：脚本来源只有 'self'，浏览器与 CDN 都不缓存，且在引入前台引导之前就发出
+    preg_match_all('/^header\((["\'])(.+)\1\);/m', (string)strstr((string)file_get_contents(APP_PATH . 'admin.php'), "\ninclude 'index.php';", true), $m);
+    $csp = array_values((array)preg_grep('/^Content-Security-Policy:/i', $m[2]));
+    propAssert(count($csp) === 1 && preg_match('/[:;]\s*script-src ([^;]*)/', $csp[0], $src) === 1 && trim($src[1]) === "'self'" && !str_contains($csp[0], 'unsafe-'), 'the admin CSP is ' . json_encode($csp));
+    propAssert(array_diff(array('Cache-Control: private, no-store, max-age=0', 'CDN-Cache-Control: no-store'), $m[2]) === array(), 'admin pages may be cached: ' . json_encode($m[2]));
+
+    // 2. 全部后台模板与两个提示页。PHP 段换成其中的字符串字面量，由 PHP 拼进标签的属性和地址也一起查
+    $markup = static function (string $code): string {
+        $html = '';
+        foreach (token_get_all($code) as $token) {
+            if (!is_array($token)) continue;
+            if ($token[0] === T_INLINE_HTML || $token[0] === T_ENCAPSED_AND_WHITESPACE) $html .= $token[1];
+            elseif ($token[0] === T_CONSTANT_ENCAPSED_STRING) $html .= substr($token[1], 1, -1);
+        }
+        return $html;
+    };
+    $files = array('core/html/message.htm', 'core/install/html/message.html');
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(APP_PATH . 'core/admin/html', FilesystemIterator::SKIP_DOTS)) as $file) {
+        $files[] = 'core/admin/html/' . strtr(substr((string)$file, strlen(APP_PATH . 'core/admin/html/')), '\\', '/');
+    }
+    propAssert(count($files) > 50, 'the admin templates were not found');
+    $boots = array(); // 模板 => 其中数据块的 id
+    foreach ($files as $rel) {
+        $code = (string)file_get_contents(APP_PATH . $rel);
+        $html = $markup($code);
+        propAssert($blocked($html) === array(), "{$rel}: " . implode(' | ', $blocked($html)));
+        // 脚本地址都是真实文件，?v= 取的也是同一个文件的修改时间
+        preg_match_all('/<script\b[^>]*\ssrc="([^"]*)"/i', $html, $m);
+        foreach ($m[1] as $src) {
+            propAssert(preg_match('#^\.?/(static/js/[\w./-]+\.js)(?:\?v=(.*))?$#', $src, $s) === 1 && is_file(APP_PATH . $s[1]) && in_array($s[2] ?? '', array('', $s[1]), true), "{$rel} loads {$src}");
+        }
+        // 数据块里只有一段带 JSON_HEX_TAG 的 json_encode 输出，值里的 </script> 才闭合不了它
+        preg_match_all('#<script id="(\w+)" type="application/json">(.*?)</script>#s', $code, $m);
+        propAssert(count($m[0]) === substr_count($code, 'application/json'), "{$rel}: a data block is not written in the usual form");
+        foreach ($m[2] as $k => $body) {
+            propAssert(preg_match('/^<\?php echo json_encode\((?:(?!\?>).)+, JSON_HEX_TAG\|(?:(?!\?>).)*\); \?>$/s', $body) === 1, "{$rel}: a value can close #{$m[1][$k]}");
+        }
+        $boots[$rel] = $m[1];
+    }
+    propAssert($boots['core/admin/html/foot.html'] === array('nnAdminBoot') && $boots['core/admin/html/attachment.html'] === array('attachmentBoot'), 'the shared admin data blocks are gone, update this test');
+
+    // 3. 带服务端参数的页面：数据块的键与脚本读取的键一一对应（写错键名只会得到 undefined，要到令牌校验失败才暴露），href="#" 的链接都由脚本拦下默认跳转
+    $links = 0;
+    foreach (array('ad', 'api_res', 'art_list', 'cate_list', 'collection_list', 'collection_schedule', 'hot_search', 'link', 'set_player', 'tmpl_cloud', 'tmpl_list', 'user_group_list', 'user_list', 'vod_category_review', 'vod_duplicate', 'vod_list', 'vod_poster', 'vod_update') as $page) {
+        list($id, $name) = array($page === 'collection_schedule' ? 'nnScheduleBoot' : 'nnPageBoot', strtr($page, '_', '-'));
+        $code = (string)file_get_contents(APP_PATH . "core/admin/html/{$page}.html");
+        $js = (string)file_get_contents(APP_PATH . "static/js/admin/{$name}.js");
+        propAssert($boots["core/admin/html/{$page}.html"] === array($id) && str_contains($js, "getElementById('{$id}')") && strpos($code, "/static/js/admin/{$name}.js?v=") > strpos($code, "id=\"{$id}\""), "{$page}.html does not hand its values to {$name}.js");
+        preg_match('#<script id="' . $id . '".*?</script>#s', $code, $m);
+        preg_match_all("/'(\w+)' => /", $m[0], $keys);
+        preg_match_all('/\bboot\.(\w+)/', $js, $used);
+        list($keys, $used) = array($keys[1], array_unique($used[1]));
+        sort($keys);
+        sort($used);
+        propAssert($keys !== array() && $keys === $used, "{$page}.html passes " . implode(',', $keys) . " but {$name}.js reads " . implode(',', $used));
+        preg_match_all("/\.on\('click', '([^']+)', function \((\w+)\) \{\s*\\2\.preventDefault\(\);/", $js, $m);
+        $guarded = implode(',', $m[1]);
+        preg_match_all('/<a\b[^>]*\shref="#"[^>]*>/', $markup($code), $m);
+        foreach ($m[0] as $a) {
+            $links++;
+            preg_match('/\sclass="([^"]*)"/', $a, $c);
+            propAssert((bool)array_filter(explode(' ', $c[1] ?? ''), static fn(string $cls): bool => $cls !== '' && preg_match('/\.' . preg_quote($cls, '/') . '(?![\w-])/', $guarded) === 1), "{$page}.html: clicking {$a} jumps to #");
+        }
+    }
+    propAssert($links > 0, 'no href="#" link was checked');
+
+    // 4. 片段引入后同一页面的数据块 id 不重复：getElementById 只取前一个，后面的脚本会读到别人的参数
+    $ids = static function (string $rel) use (&$ids, $boots): array {
+        preg_match_all('#\binclude _include\(ADMIN_PATH\s*\.\s*\'(html/[\w/]+\.html)\'\)#', (string)file_get_contents(APP_PATH . $rel), $m);
+        return array_merge($boots[$rel], ...array_map(static fn(string $part): array => $ids('core/admin/' . $part), $m[1]));
+    };
+    foreach (array_keys($boots) as $rel) propAssert(count($ids($rel)) === count(array_unique($ids($rel))), "{$rel} ends up with two data blocks of the same id: " . implode(',', $ids($rel)));
+    propAssert(array_intersect(array('nnPageBoot', 'nnScheduleBoot', 'nnAdminBoot'), $ids('core/admin/html/collection_list.html')) === array('nnPageBoot', 'nnScheduleBoot', 'nnAdminBoot'), 'the include scan no longer follows collection_list.html');
+
+    // 5. PHP 拼出的 HTML：侧栏菜单、jump() 的返回值、外链确认块、地址输出
+    $child = <<<'PHP'
+foreach (array('core/func/security.php', 'core/func/http.php', 'core/func/url.php', 'core/func/param.php', 'core/lib/encrypt.php') as $f) require_once $root . '/' . $f;
+define('IN_ADMIN', true);
+define('IN_CMD', false);
+define('ADMIN_URL', '/admin.php');
+define('APP_NAME', 'nncms');
+function _include($file) { return $file; }
+function user_read($uid) { return array('uid' => $uid, 'gid' => 1, 'password' => 'p'); }
+$_SESSION = array();
+$_SERVER['HTTP_HOST'] = 'site.example.com';
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+$_SERVER['lang'] = include $root . '/core/lang/zh_cn.php';
+$gid = 1;
+$conf = array('auth_key' => str_repeat('k', 64), 'sitename' => 's', 'path' => './', 'url_rewrite_on' => 0, 'admin_entry' => 'admin.php', 'site_host' => 'site.example.com', 'allowed_hosts' => '') + (array)include $root . '/core/config/config.default.php';
+App::set('conf', $conf);
+App::set('time', time());
+
+PHP;
+    $root = rtrim(APP_PATH, '/\\');
+    $evil = '"><script>x()</script><img src=x onerror=x()>';
+    $evilUrl = 'https://evil.example/?a="><script>x()</script>'; // 不带 on*=：转义后留在属性值里的文字会被上面的扫描当成事件属性
+    $samples = array('renderJumpConfirm()' => \App\Service\System\UrlSafetyService::renderJumpConfirm($evil, $evilUrl, 3));
+    list($samples['the admin menu']) = $runChildPhp($child . <<<'PHP'
+$menu = \App\Service\Admin\AdminMenuService::class;
+echo json_encode(array($menu::render($menu::items('vod', 'list', $conf, '1.0', '1.1', array(), 1), 'vod', 'list')));
+PHP, $root);
+    foreach (array('back', '/admin.php?0=vod', 'javascript:alert(1)', "java\tscript:alert(1)", $evilUrl) as $url) $samples["jump() to {$url}"] = jump($evil, $url, 2);
+    unset($GLOBALS['_nncms_jump_meta']);
+    foreach ($samples as $name => $html) propAssert(is_string($html) && $html !== '' && $blocked($html) === array(), "{$name}: " . implode(' | ', $blocked((string)$html)));
+    propAssert(substr_count($samples['the admin menu'], 'href="#"') > 3, 'the admin menu has no collapsible items any more, update this test');
+    foreach (array('javascript:alert(1)', "java\tscript:alert(1)", 'data:text/html,x') as $url) propAssert(xn_url_h($url) === '#', "xn_url_h() prints {$url} as " . xn_url_h($url));
+
+    // 6. message() 的两套提示页：站内地址和「返回上一页」只写进数据块，外链不给自动跳转的目标；AJAX 响应仍带 jump_url
+    $notice = static fn(string $url, string $page, int $json): string => (string)$runChildPhp($child . '$url = ' . var_export($url, true) . '; $json = $_SERVER["json"] = ' . $json . '; define("MESSAGE_HTM_PATH", APP_PATH . ' . var_export($page, true) . ');' . <<<'PHP'
+ob_start();
+register_shutdown_function(static function () { $out = ob_get_clean(); echo json_encode(array($out)); });
+message(0, jump('"><script>x()</script>', $url, 2));
+PHP, $root)[0];
+    foreach (array('core/html/message.htm', 'core/install/html/message.html') as $page) {
+        foreach (array(
+            '/admin.php?0=vod&1=list' => array('url' => '/admin.php?0=vod&1=list', 'back' => false, 'delay' => 2, 'fallback' => './'),
+            'back' => array('url' => '', 'back' => true, 'delay' => 2, 'fallback' => './'),
+            'https://evil.example/x' => array('fallback' => './'),
+        ) as $url => $want) {
+            $html = $notice($url, $page, 0);
+            propAssert($blocked($html) === array(), "{$page} for {$url}: " . implode(' | ', $blocked($html)));
+            propAssert(preg_match('#<script id="nnMessageBoot" type="application/json">(.*?)</script>#s', $html, $m) === 1 && json_decode($m[1], true) === $want, "{$page} for {$url} passes " . ($m[1] ?? 'nothing'));
+        }
+    }
+    foreach (array('/admin.php?0=vod&1=list' => '/admin.php?0=vod&1=list', 'back' => 'javascript:history.back()') as $url => $want) {
+        $res = json_decode($notice($url, 'core/html/message.htm', 1), true);
+        propAssert(is_array($res) && ($res['code'] ?? null) === 0 && ($res['jump_url'] ?? null) === $want, "the AJAX response for {$url} lost jump_url: " . json_encode($res));
+    }
+
+    // 7. 「返回上一页」：新标签页没有历史记录时，占位的 href="#" 不算退路，回后台首页
+    propAssert(preg_match('/closest\(\'\[data-action="history-back"\]\'\).*?\n\}\);/s', (string)file_get_contents(APP_PATH . 'static/js/admin-common.js'), $m) === 1
+        && str_contains($m[0], "var fb = rawFb.charAt(0) === '#' ? '' : rawFb;") && str_contains($m[0], 'window.nnSafeNav(fb || defaultFb)')
+        && preg_match_all('/location(?:\.href)?\s*=(?!=)\s*(\w+)/', $m[0], $to) === 1 && $to[1] === array('safe'), 'the back link can navigate to #');
+});
+
+// =========================================================================
+// P94: 附件表单快捷键不走原生提交、清缓存按字面前缀、已关闭的多层缓存不供会话使用、插件模板源不可直访、多余的闭合标签不截断正文、网页标题不混进正文、查询串与非 HTTP 重定向、CSV 导出不报弃用
+// =========================================================================
+runProperty('P94', 'Attachment forms, literal cache prefixes, disabled layers, plugin sources, stray closing tags, page titles, redirects and CSV export', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    // 1. 附件管理的表单：app.js 的 Ctrl+Enter / Alt+S 走 jQuery trigger('submit')，它不触发原生监听，只认 jQuery 处理器和 onsubmit；
+    //    脚本还没就绪时由 method="post" 兜底，FTP 密码不会进地址栏
+    $js = (string)file_get_contents(APP_PATH . 'static/js/attachment.js');
+    propAssert(preg_match('/^body\.on\(\'keyup\', \'form\'.*?^\}\);/ms', (string)file_get_contents(APP_PATH . 'static/js/app.js'), $m) === 1 && str_contains($m[0], "jthis.trigger('submit')"), 'app.js no longer submits forms through jQuery, update this test');
+    preg_match_all('/<form\b[^>]*>/i', (string)file_get_contents(APP_PATH . 'core/admin/html/attachment.html'), $m);
+    $forms = array();
+    foreach ($m[0] as $tag) {
+        propAssert(preg_match('/\sid="(\w+)"/', $tag, $id) === 1 && preg_match('/\smethod="post"/i', $tag) === 1, "attachment.html: {$tag} may put its fields into the URL");
+        $forms[] = $id[1];
+    }
+    propAssert($forms === array('storageForm', 'syncForm'), 'attachment.html has the forms ' . implode(',', $forms) . ', update this test');
+    propAssert(preg_match('/\[([^\]]+)\]\.forEach\(id => \{\s*\$\(id\)\.onsubmit = event => \{ event\.preventDefault\(\); return false; \};\s*\}\);/', $js, $m) === 1
+        && preg_split('/[\s,\']+/', $m[1], -1, PREG_SPLIT_NO_EMPTY) === $forms, 'attachment.js does not cancel both forms through onsubmit');
+    propAssert(!preg_match('/addEventListener\(\s*[\'"]submit/', $js), 'attachment.js relies on a native submit listener, which jQuery trigger() never calls');
+
+    // 2. 清缓存：前缀里的 * ? [ \ 按字面匹配，只删本站的缓存键；本站会话、邻站的缓存和会话都留下
+    class_exists('Redis') || eval('class Redis {}'); // 没装扩展时只借用类名
+    require_once CORE_PATH . 'cache/pool/RedisPool.php';
+    require_once CORE_PATH . 'cache/RedisDriver.php';
+    $redis = new class extends \Redis {
+        public array $store = array();
+        public bool $wide = false; // 模拟服务端多返回了别的前缀的键，只剩驱动自己的核对
+        private array $pages = array();
+        public function __construct() {}
+        public function ping($message = null): bool { return true; }
+        public function del($key, ...$more): int
+        {
+            $before = count($this->store);
+            $this->store = array_diff_key($this->store, array_flip((array)$key));
+            return $before - count($this->store);
+        }
+        /** 按 Redis 的 glob 规则匹配，每页三个键 */
+        public function scan(&$iterator, $pattern = null, $count = 0, $type = null): array|false
+        {
+            if ($iterator === 0) return false;
+            if ($iterator === null) {
+                $this->pages = array_chunk(array_filter(array_map('strval', array_keys($this->store)), fn(string $k): bool => $this->wide || fnmatch((string)$pattern, $k)), 3);
+            }
+            $page = (array)array_shift($this->pages);
+            $iterator = count($this->pages);
+            return $page;
+        }
+    };
+    $open = static function (string $class, string $prop): \ReflectionProperty {
+        $p = new \ReflectionProperty($class, $prop);
+        if (PHP_VERSION_ID < 80100) $p->setAccessible(true);
+        return $p;
+    };
+    $pairs = array(array('a?_', 'ab_'), array('a*_', 'abc_'), array('[ab]_', 'a_'), array('a\\_', 'a_'), array('a\\*_', 'a*_'));
+    while (count($pairs) < 60) $pairs[] = array($r->str(1, 4, 'ab*?[]\\-') . '_', $r->str(1, 4, 'ab*?[]\\-') . '_');
+    try {
+        foreach ($pairs as list($own, $other)) {
+            if ($own === $other) continue;
+            $keep = array($own . 'sess_s1', $other . 'page_1', $other . 'sess_s1', 'x' . $own . 'page_1', 'sess_s1');
+            foreach (array(false, true) as $wide) {
+                $redis->wide = $wide;
+                $redis->store = array_fill_keys(array_merge(array($own . 'page_1', $own . 'sess', $own . 'session_stats', $own . 'x'), $keep), 'v');
+                $driver = new \RedisDriver(array('cachepre' => $own));
+                $open(\RedisDriver::class, 'connection')->setValue($driver, $redis);
+                propAssert($driver->clear() === true && array_keys($redis->store) === $keep, "clearing {$own} next to {$other} left " . json_encode(array_keys($redis->store)));
+            }
+        }
+    } finally {
+        $open(\RedisPool::class, 'pools')->setValue(null, array());
+    }
+
+    // 3. 会话与主缓存用同一份 Redis 配置：multi.enable 关闭后，留在配置里的 layers 不再生效
+    $sess = \App\Service\Account\SessionService::class;
+    $layer = array('host' => 'layer.example', 'port' => 6380, 'db' => 5, 'cachepre' => 'ly_');
+    $single = array('host' => 'single.example', 'port' => 6379, 'db' => 1, 'cachepre' => 'rd_');
+    $layers = array(array('driver' => 'static'), array('driver' => 'redis', 'config' => $layer));
+    $bkConf = App::get('conf');
+    try {
+        foreach (array(true, 1, '1', false, 0, '0', '', null) as $enable) {
+            $on = !empty($enable);
+            $multi = array('multi' => array('enable' => $enable, 'layers' => $layers));
+            foreach (array(
+                array(array('type' => 'redis', 'redis' => $single) + $multi, $on ? $layer : $single, $on ? 'ly_sess_' : 'rd_sess_'),
+                array(array('type' => 'apcu', 'apcu' => array('cachepre' => 'ap_')) + $multi, $on ? $layer : array(), $on ? 'ly_sess_' : 'ck_sess_'),
+            ) as list($cache, $want, $pre)) {
+                App::set('conf', array('cookie_pre' => 'ck_', 'cache' => $cache));
+                propAssert($sess::redisConfig() === $want && $sess::redisKeyPrefix() === $pre, 'sessions use ' . json_encode($sess::redisConfig()) . ' with the prefix ' . $sess::redisKeyPrefix() . ' for ' . json_encode($cache));
+            }
+        }
+        App::set('conf', array('cache' => array('redis' => $single, 'multi' => array('enable' => true, 'layers' => array(array('driver' => 'static'))))));
+        propAssert($sess::redisConfig() === $single, 'layers without redis no longer fall back to cache.redis');
+    } finally {
+        App::set('conf', $bkConf);
+    }
+
+    // 4. 插件的服务端模板源：四份 Web 服务器配置都拦下 template、hook、overwrite、view/html，与 static_path_is_blocked() 一致；player/ 等公开目录照常放行
+    $nginx = static function (string $file): \Closure {
+        $conf = (string)preg_replace('/^\s*#.*$/m', '', (string)file_get_contents(APP_PATH . $file));
+        $locations = array(); // 顶层 location：[修饰符, 模式, 是否 deny all]
+        for ($at = 0; preg_match('/^[ \t]*location\s+(?:(=|~\*?|\^~)\s+)?(\S+)\s*\{/m', $conf, $m, PREG_OFFSET_CAPTURE, $at) === 1; $at = $i) {
+            $start = $m[0][1] + strlen($m[0][0]);
+            for ($i = $start, $depth = 1, $n = strlen($conf); $i < $n && $depth > 0; $i++) {
+                if ($conf[$i] === '{') $depth++;
+                elseif ($conf[$i] === '}') $depth--;
+            }
+            $locations[] = array($m[1][0], $m[2][0], preg_match('/^\s*deny\s+all\s*;/', substr($conf, $start, $i - $start)) === 1);
+        }
+        propAssert(count($locations) > 10, "{$file}: the location blocks were not found");
+        // 与 nginx 的取舍顺序相同：精确匹配、带 ^~ 的最长前缀、按出现顺序的第一条正则、最长前缀
+        return static function (string $uri) use ($locations): bool {
+            $prefix = array('', '', false);
+            foreach ($locations as $loc) {
+                if ($loc[0] === '=' && $loc[1] === $uri) return $loc[2];
+                if (in_array($loc[0], array('', '^~'), true) && str_starts_with($uri, $loc[1]) && strlen($loc[1]) > strlen($prefix[1])) $prefix = $loc;
+            }
+            foreach ($prefix[0] === '^~' ? array() : $locations as $loc) {
+                if (in_array($loc[0], array('~', '~*'), true) && preg_match('~' . $loc[1] . '~' . ($loc[0] === '~*' ? 'i' : ''), $uri) === 1) return $loc[2];
+            }
+            return $prefix[2];
+        };
+    };
+    preg_match_all('/^\s*RewriteRule\s+(\S+)\s+-\s+\[F,L,NC\]/m', (string)file_get_contents(APP_PATH . '.htaccess.example'), $forbid);
+    $plugin = (string)file_get_contents(APP_PATH . 'plugins/.htaccess');
+    propAssert(preg_match('/<If "%\{REQUEST_URI\} =~ m#([^#]+)#i">\s*Require all denied\s*<\/If>/', $plugin, $if) === 1 && preg_match('/^\s*RedirectMatch 404 (\S+)$/m', $plugin, $redirect) === 1, 'plugins/.htaccess lost one of its two rules');
+    $deniers = array(
+        'docker/nginx.conf' => $nginx('docker/nginx.conf'),
+        '.skills/deploy/nginx.conf.example' => $nginx('.skills/deploy/nginx.conf.example'),
+        '.htaccess.example' => static fn(string $uri): bool => (bool)array_filter($forbid[1], static fn(string $rule): bool => preg_match('~' . $rule . '~i', ltrim($uri, '/')) === 1),
+        'plugins/.htaccess on Apache 2.4' => static fn(string $uri): bool => preg_match('~' . $if[1] . '~i', $uri) === 1,
+        'plugins/.htaccess on Apache 2.2' => static fn(string $uri): bool => preg_match('~' . $redirect[1] . '~', $uri) === 1,
+        'static_path_is_blocked()' => 'static_path_is_blocked',
+    );
+    foreach ($deniers as $name => $denied) {
+        foreach (array('plugins', 'addons') as $dir) {
+            if ($dir === 'addons' && str_starts_with($name, 'plugins/')) continue; // 这份文件只对 plugins/ 生效
+            foreach (array('live', 'hook', 'template', 'view', 'my-plugin.2') as $id) {
+                foreach (array('template/index.html', 'template/css/a.css', 'hook/index_head.htm', 'overwrite/template/default/html/index.html', 'view/html/list.html', 'HOOK/a.html', 'View/Html/a.html') as $path) {
+                    propAssert($denied("/{$dir}/{$id}/{$path}") === true, "{$name} serves /{$dir}/{$id}/{$path}");
+                }
+                foreach (array('player/player.html', 'player/hook/a.js', 'player/view/html/a.html', 'view/js/a.js', 'view/htmlx/a.css', 'static/template/a.css', 'hooks/a.js', 'icon.png') as $path) {
+                    propAssert($denied("/{$dir}/{$id}/{$path}") === false, "{$name} blocks /{$dir}/{$id}/{$path}");
+                }
+            }
+        }
+    }
+
+    // 5. 正文里多余的 </div>、</body>、</html>：后文一段不丢，净化结果与没有它们时逐字相同；纯文本不会被包上 <p>
+    $clean = static fn(string $s, bool $decode = true): string => \App\Service\Collection\ApiExecutionService::sanitizeImportedArtContent($s, $decode);
+    foreach (array(
+        '<p>第一段</p></div><p>第二段</p>' => '<p>第一段</p><p>第二段</p>',
+        '<p>ok</p></div><script>alert(1)</script><img src=x onerror=alert(1)><p>after</p>' => '<p>ok</p><img src="x"><p>after</p>',
+        '<p>一</p></div><div id="__nn_art_root__" class="k"><p>二</p></div>' => '<p>一</p><div class="k"><p>二</p></div>',
+        '甲</div>乙<b>丙</b>丁' => '甲乙<b>丙</b>丁',
+        '纯文本，没有标签' => '纯文本，没有标签',
+        '文字<b>粗体</b>文字' => '文字<b>粗体</b>文字',
+        // 整页 HTML 的 <head>、<title> 连同里面的标签都不进正文；缺 </head> 时 libxml2 会把 <article> 留在 head 里，它仍是正文
+        '<html><head><meta charset=utf-8><title>Site - News</title><script>alert(1)</script></head><body><article><p>Real body</p></article></body></html>' => '<article><p>Real body</p></article>',
+        '<p>a</p></div></body></html><head><title>LeakTitle</title></head><p>b</p>' => '<p>a</p><p>b</p>',
+        '<p>a</p></div></body></html><head><title>LeakTitle</title><article><p>b</p></article>' => '<p>a</p><article><p>b</p></article>',
+        '<title><b>bold</b><img src=x onerror=x></title><p>body</p>' => '<p>body</p>',
+    ) as $in => $want) {
+        propAssert($clean($in) === $want && $clean($want, false) === $want, "{$in} became " . $clean($in));
+    }
+    $strays = array('</div>', '</DIV >', '</div></div>', '</body>', '</html>', '</div></body></html>');
+    foreach (array(
+        '<script>alert(1)</script>', '<svg onload=alert(1)></svg>', '<style>*{}</style>', '<iframe src="//evil.example"></iframe>', '<form action="//evil.example"><input name=a></form>',
+        '<img src=x onerror=alert(1)>', '<img src="javascript:alert(1)">', '<a href="javascript:alert(1)">x</a>', '<a href="&amp;#106;avascript:alert(1)">x</a>', '<a href="//evil.example" target="_blank">x</a>',
+        '<p onclick="alert(1)" style="background:url(javascript:alert(1))" id="location">x</p>', '<div id="__nn_art_root__" onmouseover=alert(1)>x</div>', '<marquee onstart=alert(1)>x</marquee>',
+        str_repeat('<div>', 60) . '深' . str_repeat('</div>', 60),
+    ) as $bad) {
+        foreach ($strays as $stray) {
+            $out = $clean("<p>ok</p>{$stray}{$bad}<p>after</p>");
+            propAssert($out === '<p>ok</p>' . $clean("{$bad}<p>after</p>") && str_ends_with($out, '<p>after</p>'), "{$bad} is cleaned differently after {$stray}: {$out}");
+            propAssert(!preg_match('/<(?:script|svg|style|iframe|form|input|marquee)|\bon\w+\s*=|javascript:|\sid=/i', $out), "{$bad} still runs after {$stray}: {$out}");
+        }
+    }
+    for ($i = 0; $i < 60; $i++) {
+        list($in, $want) = array('', '');
+        for ($k = $r->range(2, 8); $k > 0; $k--) {
+            $p = '<p>' . $r->utf8Chunks(1, 3, array('星际', '穿越', 'abc', '&amp;', '&lt;b&gt;')) . $k . '</p>';
+            $in .= $p . ($r->bool() ? $r->pick($strays) : '');
+            $want .= $p;
+        }
+        propAssert($clean($in, false) === $want, "{$in} became " . $clean($in, false));
+    }
+
+    // 6. 重定向：只有查询串时沿用来源的完整路径；非 HTTP 协议原样返回，由出站校验直接拒绝，不会拼成来源站内的地址
+    foreach (array(
+        array('https://api.example.com/api.php?ac=list', '?ac=detail', 'https://api.example.com/api.php?ac=detail'),
+        array('https://api.example.com/api.php?ac=list', '?ac=detail&pg=2', 'https://api.example.com/api.php?ac=detail&pg=2'),
+        array('https://site.example', '?a=1', 'https://site.example/?a=1'),
+        array('https://site.example?x=1', '?a=1', 'https://site.example/?a=1'),
+        array('https://site.example/a/b.html', 'c.php?u=ftp://x.example/y', 'https://site.example/a/c.php?u=ftp://x.example/y'), // 协议只出现在查询串里，仍是相对地址
+        array('https://site.example/a/b.html', '/c?t=12:30', 'https://site.example/c?t=12:30'),
+    ) as list($base, $to, $want)) {
+        propAssert(http_url_resolve($base, $to) === $want, "{$to} redirected from {$base} became " . http_url_resolve($base, $to));
+    }
+    for ($i = 0; $i < 50; $i++) {
+        $base = $r->pick(array('http', 'https')) . '://' . $r->str(3, 8, 'abcdef') . '.example' . $r->pick(array('', ':8080')) . $r->pick(array('/', '/api.php', '/a/b/', '/inc/api.php'));
+        $to = '?' . $r->str(0, 16, 'ab=&/:?.2');
+        propAssert(http_url_resolve($base . $r->pick(array('', '?ac=list', '?u=/x/y')), $to) === $base . $to, "{$to} redirected from {$base} became " . http_url_resolve($base, $to));
+    }
+    foreach (array('ftp://other.example/x', 'file:///etc/passwd', 'FILE:///etc/passwd', 'gopher://127.0.0.1:6379/_x', 'dict://127.0.0.1:11211/stat', 'php://filter/resource=x', 'javascript:alert(1)', 'data:text/html,x') as $to) {
+        $next = http_url_resolve('https://8.8.8.8/a/b.php?x=1', $to); // 来源本身可以出站，拼错的结果会通过校验
+        propAssert($next === $to && outbound_url_safe($next) === false, "a redirect to {$to} became {$next}");
+    }
+
+    // 7. CSV 导出：PHP 8.4 起 fputcsv() 不写明 $escape 就报弃用，每写一行报一次。core/、route/ 里的调用都写满五个参数；
+    //    真实导出在 E_ALL 加 display_errors 下逐字节相符，没有提示混进文件，反斜杠后面的引号也照样双写
+    $calls = 0;
+    foreach (array('core', 'route') as $dir) {
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(APP_PATH . $dir, FilesystemIterator::SKIP_DOTS)) as $file) {
+            if ($file->getExtension() !== 'php') continue;
+            $code = php_strip_whitespace((string)$file); // 去掉注释，跨行的调用并成一行
+            $calls += $n = substr_count(strtolower($code), 'fputcsv');
+            propAssert($n === preg_match_all('/\bfputcsv\s*\((?:[^()]|(\((?:[^()]|(?1))*\)))*,\s*\',\',\s*\'"\',\s*\'\'\)/i', $code), substr((string)$file, strlen(APP_PATH)) . ' calls fputcsv() without an explicit escape character');
+        }
+    }
+    propAssert($calls > 0, 'no fputcsv() call was found, update this test');
+    foreach (array(
+        "名称,前后值\n" . 'a,"{""name"":""甲\""乙, 丙""}"' . "\n" => array(array('名称' => 'a', '前后值' => '{"name":"甲\"乙, 丙"}')),
+        "动作,结果,VID,CID,名称,差异字段,更新范围,前后值,导入时间\n" => array(),
+    ) as $want => $rows) {
+        list($csv) = $runChildPhp('$rows = ' . var_export($rows, true) . ';' . <<<'PHP'
+function db_find_table($table) { return true; }
+class Items {
+    public static function filterResult(...$args) { return array(); }
+    public static function exportRows($items) { return $GLOBALS['rows']; }
+}
+class_alias('Items', 'App\Service\Collection\ApiBatchItemService');
+register_shutdown_function(static function () { echo json_encode(array(ob_get_clean())); });
+ob_start();
+ob_start(); // 导出时会先关掉一层缓冲
+\App\Service\Collection\ApiBatchService::exportCsv(1, array());
+PHP, sys_get_temp_dir());
+        propAssert($csv === "\xEF\xBB\xBF" . $want, "the batch export wrote {$csv}");
+    }
+});
+
 echo "\n";
 if (!empty($failures)) {
     foreach ($failures as $f) echo "  " . $f . "\n";

@@ -10,13 +10,14 @@ switch ($action) {
         $filters = array(
             'page' => param('page', 1),
             'srchtype' => param('srchtype'),
-            'keyword' => trim(param('keyword')),
+            'keyword' => admin_param_text('keyword', '', 100),
         );
         extract(\App\Service\Admin\UserManageService::listPage($filters, $grouplist, $uid), EXTR_SKIP);
         include _include(ADMIN_PATH . 'html/user_list.html');
         break;
     case 'create': 
         if ('GET' == $method) { 
+            FALSE === group_access($gid, 'managecreateuser') and message(1, lang('user_group_insufficient_privilege'));
             extract(\App\Service\Admin\UserManageService::createPage($grouplist, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/user_create.html');
         } elseif ('POST' == $method) {
@@ -27,6 +28,12 @@ switch ($action) {
     case 'update':
         $_uid = param('uid', 0);
         if ('GET' == $method) {
+            FALSE === group_access($gid, 'manageupdateuser') and message(1, lang('user_group_insufficient_privilege'));
+            // 表单会显示邮箱等资料，与保存时同一判断；账号不存在时由 updatePage() 提示
+            $_target = \App\Service\Account\UserService::read($_uid);
+            if (!empty($_target) && !\App\Service\Admin\UserManageService::canManageTargetUser(intval($uid), intval($gid), $_target, false)) {
+                message(1, lang('user_group_insufficient_privilege'));
+            }
             extract(\App\Service\Admin\UserManageService::updatePage($_uid, $grouplist, $uid), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/user_update.html');
         } elseif ('POST' == $method) {

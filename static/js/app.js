@@ -133,8 +133,8 @@ $.xpost = function (url, postdata, callback, progress_callback) {
             if (!r) return callback(-1, 'Server Response Empty!');
             var s = xn.json_decode(r);
             if (!s || s.code === undefined) return callback(-1, 'Server Response Not JSON：' + r);
-            // 第三参透传后端完整响应（含 jump_script）：调用方需要处理「成功后的服务端跳转」时用，
-            // 老调用方只取前两参，向后兼容。jump_script 由 core/func/misc.php::message() 白名单生成。
+            // 第三参透传后端完整响应（含 jump_url）：调用方需要处理「成功后的服务端跳转」时用，
+            // 老调用方只取前两参，向后兼容。jump_url 由 core/func/misc.php::message() 校验后给出。
             return callback(s.code, s.message, s);
         },
         error: function (xhr, type) {

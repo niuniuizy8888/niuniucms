@@ -27,8 +27,12 @@ define('ADMIN_PATH', __DIR__ . '/core/admin/');
 header('X-Frame-Options: SAMEORIGIN');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: same-origin');
-// script-src 只挡外站脚本；后台页面仍有内联脚本，去掉 'unsafe-inline' 需要先逐页改成 nonce
-header("Content-Security-Policy: script-src 'self' 'unsafe-inline'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'");
+// 后台响应带会话令牌和管理数据，浏览器与 CDN 都不得缓存；写在最前面，admin_token_check() 之前就结束的错误页也带上
+header('Cache-Control: private, no-store, max-age=0');
+header('CDN-Cache-Control: no-store');
+// 后台脚本全部是 static/js/ 下的外部文件，页面参数只写在 <script type="application/json"> 数据块里（不执行，不受 script-src 限制），
+// 因此不放行 unsafe-inline：内联脚本、onclick 之类的事件属性和 javascript: 地址都会被浏览器拦下，插件加到后台的页面也一样
+header("Content-Security-Policy: script-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'");
 $url_access = TRUE;
 // API AJAX 端点提前开启输出缓冲（框架加载前就用 $_GET 检测）
 $is_api = ('api' === ($_GET[0] ?? '') && in_array($_GET[1] ?? '', ['cate', 'newcreate', 'setdel', 'auto', 'create'], TRUE));

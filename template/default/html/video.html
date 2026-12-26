@@ -51,7 +51,7 @@
                                         <a href="{$p.url}" class="hover-effect cursor-pointer style_radioOptionCard__ON4rV style_selectedOptionCard__gDNFU">
                                             <div class="flex flex-row gap-1 items-center">
                                                 <div class="w-6 h-6 flex justify-center items-center">
-                                                <img alt="" width="21" height="20" loading="lazy" src="{$path_tpl}images/playsource.svg" style="padding-right: 2px;"></div><span class="whitespace-nowrap text-sm">{$p.name}</span>
+                                                <img alt="" width="21" height="20" loading="lazy" src="{$path_tpl}images/playsource.svg" style="padding-right: 2px;"></div><span class="whitespace-nowrap text-sm">{h:$p.name}</span>
                                             </div>
                                         </a>
                                     </div> 
@@ -63,7 +63,7 @@
                                         <div class="py-1 mobileVideoItem" style="margin-right: 0.4rem; height: fit-content; min-width: 4.5rem; max-width: 11rem;">
                                             <div class="style_radioOptionCard__ON4rV style_unselectedOptionCard__xcEwl" style="justify-content: center;">
                                                 <label>
-                                                    <a href="{$i.url}" class="text-sm text-white/80 cursor-pointer">{$i.name}</a>
+                                                    <a href="{$i.url}" class="text-sm text-white/80 cursor-pointer">{h:$i.name}</a>
                                                 </label>
                                             </div>
                                         </div>
