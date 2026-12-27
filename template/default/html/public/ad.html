@@ -1,12 +1,25 @@
 {if:!empty($adlist)}
-<aside class="w-full container nn-ads" aria-label="广告">
+<style>
+.nn-ads{display:flex;flex-flow:row wrap;flex-shrink:0;gap:10px;align-items:center;justify-content:center;grid-column:1/-1;box-sizing:border-box;width:100%;max-width:1280px;margin:12px auto;padding:0 12px}
+/* main 是左右两栏时，广告单独占一行，不挤压正文 */
+main:has(>.nn-ads):has(>aside,>[class*=side],>[class*=right]){flex-wrap:wrap}
+main:has(>aside,>[class*=side],>[class*=right])>.nn-ads{min-width:calc(100% + .02px)}
+.nn-ad{position:relative;box-sizing:border-box;min-width:0;max-width:100%;overflow:hidden;border-radius:10px}
+.nn-ad a{display:block;color:inherit;text-decoration:none}
+.nn-ad img{display:block;width:auto;max-width:100%;height:auto;max-height:240px;margin:0 auto}
+.nn-ad-text{display:block;padding:10px 52px 10px 14px;border:1px solid rgba(128,128,128,.4);border-radius:10px;background:rgba(128,128,128,.14);color:inherit;font-size:14px;line-height:1.6}
+.nn-ad-tag{position:absolute;right:6px;bottom:6px;padding:0 6px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;line-height:18px;pointer-events:none}
+</style>
+<div class="nn-ads" role="complementary" aria-label="广告">
     {loop:$adlist $ad}
+    {if:!empty($ad['img_url']) || !empty($ad['name'])}
     <div class="nn-ad">
         {if:!empty($ad['url'])}<a href="{h:$ad.url}" target="_blank" rel="nofollow sponsored noopener">{/if}
         {if:!empty($ad['img_url'])}<img src="{h:$ad.img_url}" alt="{h:$ad.name}" loading="lazy" decoding="async">{else}<span class="nn-ad-text">{h:$ad.name}</span>{/if}
         {if:!empty($ad['url'])}</a>{/if}
         <span class="nn-ad-tag">广告</span>
     </div>
+    {/if}
     {/loop}
-</aside>
+</div>
 {/if}

@@ -133,6 +133,8 @@ class TmplManageService
         if (!\App\Service\System\TemplateService::download($url, $dir)) {
             return array('code' => -1, 'message' => lang('down_err'));
         }
+        // 覆盖的可能就是当前主题：不清整页缓存，前台最多半小时仍是旧页面
+        function_exists('page_cache_bump') and page_cache_bump(true);
         admin_audit_log('tmpl_down', array('name' => $dir));
         return array('code' => 0, 'message' => lang('down_successfully'));
     }

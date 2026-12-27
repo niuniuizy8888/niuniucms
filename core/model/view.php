@@ -55,7 +55,7 @@ function tmpl_prewarm(bool $force = false, bool $silent = false): array
 /**
  * 模板编译器核心：把模板源编译成缓存产物并返回产物路径，供 `include _file(...)` 使用。
  *
- * 失效判定：产物缺失 / DEBUG>1 / 源比产物新 / hook 签名变化，任一命中即重编。
+ * 失效判定：产物或旁边的 .meta 缺失 / DEBUG>1 / 源比产物新 / 指纹不同（编译规则版本、广告自动插入开关、源文件与子模板）/ hook 签名变化，任一命中即重编。
  * 重编流水（顺序敏感）：读 overwrite 替换后的源 → BOM 剥离 → 先剥模板原生 PHP
  * （tpl_allow_php 安全规则，只作用于模板作者内容）→ 内联插件 hook 标记 →
  * 依次展开 {inc:}/{php}/{block:}/{loop:}/{if:}/点语法变量/{@EXPR}/{$var}/<template include>
@@ -66,9 +66,10 @@ function tmpl_prewarm(bool $force = false, bool $silent = false): array
  * 输出层零转义——整条 XSS 防线押在「入库前已转义」纪律上，新增入库字段必须显式转义。
  *
  * @param string $srcfile 模板源绝对路径（view_load()/tmpl_prewarm() 产出）
+ * @param bool $adInject 传 false 表示这次不自动插入广告位，只在插入后的页面没通过检查时由本函数自己使用
  * @return string 编译缓存产物的绝对路径（$conf['cache_path'] 下，路径分隔符转下划线）
  */
-function _file($srcfile)
+function _file($srcfile, bool $adInject = true)
 {
     // hook model_view__file_start.php
 
@@ -82,12 +83,18 @@ function _file($srcfile)
     $tmpZero = $tmpM && 0 === (int)@filesize($tmpfile) && $srcM && $activeSize > 0;
     // 审查轮 U-1：mtime 粒度 1 秒，用「实际生效源（含 overwrite）及子模板 mtime|字节数」指纹兜底（产物旁 .meta）
     $srcZ = $srcM ? $activeSize : 0;
-    $mainFp = ($resolvedSrc !== $srcfile ? ('ow|' . $resolvedSrc . '|') : '') . $srcM . '|' . $srcZ;
+    $tplScope = view_tpl_in_scope($srcfile);
+    // 先判断类是否存在：只覆盖了一部分核心文件时不能白屏
+    $adOn = $tplScope && class_exists(\App\Service\System\AdInjectService::class) && \App\Service\System\AdInjectService::enabled();
+    // cv 是编译规则版本，改了编译规则就加一：手工覆盖文件升级后模板源没有变化，靠它让旧产物立即重编；切换广告开关同理
+    $mainFp = 'cv2|' . ($tplScope ? ($adOn ? 'ad1|' : 'ad0|') : '') . ($resolvedSrc !== $srcfile ? ('ow|' . $resolvedSrc . '|') : '') . $srcM . '|' . $srcZ;
     $metafile = $tmpfile . '.meta';
     $fpStale = false;
     if (is_file($tmpfile)) {
         $metaOld = is_file($metafile) ? @file_get_contents($metafile) : false;
-        if ($metaOld !== false) {
+        if ($metaOld === false) {
+            $fpStale = true; // 没有指纹就无从判断产物新旧，重编一次补上
+        } else {
             $metaArr = @json_decode($metaOld, true);
             if (is_array($metaArr) && isset($metaArr['main'])) {
                 if ($metaArr['main'] !== $mainFp) {
@@ -114,7 +121,6 @@ function _file($srcfile)
         $s = ltrim($s);
         $s = preg_replace('#(?:\<\?.*?\?\>|\<\?.*)#s', '', $s);
         $s = preg_replace('#<!--(?!\{hook\b)[\s\S]*?-->#', ' ', $s);
-        $tplScope = view_tpl_in_scope($srcfile);
         $blockedHtml = '<!-- template blocked --><div style="margin:12px;padding:10px 14px;border:1px solid #e0b4b4;background:#fff6f6;color:#9f3a38;font-size:14px">'
             . '该页面模板未通过安全检查，已停止渲染。请站长到后台查看提示并修正模板文件。</div>';
         $tplGateWhy = $tplScope ? view_tpl_body_gate($s) : '';
@@ -146,6 +152,25 @@ function _file($srcfile)
         } finally {
             \App\Service\System\AddonService::$g_include_tpl_scope = $prevIncScope;
         }
+        // 主题没接广告位的内容页：把广告片段（模板源文本）插进正文，后面照常过闸、编译
+        $adSlot = '';
+        $adInserted = false;
+        if ($tplScope && '' === $tplGateWhy && class_exists(\App\Service\System\AdInjectService::class)) {
+            list($adSlot, $withAd) = \App\Service\System\AdInjectService::inject($s, $srcfile, $incDeps);
+            if ('auto' === $adSlot && $adOn) {
+                if ($adInject) {
+                    $s = $withAd;
+                    $adInserted = true;
+                } else {
+                    $adSlot = 'none';
+                }
+            }
+        }
+        // 插入广告后才没通过检查（多半是主题自带的广告片段有错）：改为不插入重新编译，不能让正常页面因为广告被停用或变成空白
+        $dropAd = static function (string $why) use ($srcfile): string {
+            xn_log('ad slot auto-insert skipped: ' . $srcfile . ' :: ' . $why, 'addon_compile_error');
+            return _file($srcfile, false);
+        };
         // 2) 处理 {php} / {@EXPR}（禁用时替换为空格而非空串，阻断 <{php}{/php}?php 字符拼接重组）
         $allow_tpl_php = !empty($conf['tpl_allow_php']);
         if (!$allow_tpl_php) {
@@ -174,6 +199,7 @@ function _file($srcfile)
             } else {
                 $tplGateWhy = view_tpl_body_gate($s);
             }
+            if ($adInserted && '' !== $tplGateWhy) return $dropAd($tplGateWhy);
             if ('' !== $tplGateWhy) {
                 xn_log('template assembled content gate rejected: ' . $srcfile . ' :: ' . $tplGateWhy, 'addon_compile_error');
                 \App\Service\System\AddonService::degradedMark($tmpfile, $srcfile, 'template content gate: ' . $tplGateWhy);
@@ -227,6 +253,7 @@ function _file($srcfile)
                 $cf0 = $compiledFindings[0];
                 $tplGateWhy = trim((string)($cf0['kind'] ?? '') . ' ' . (string)($cf0['name'] ?? ''));
                 if ('' === $tplGateWhy) $tplGateWhy = 'compiled template gate rejected';
+                if ($adInserted) return $dropAd($tplGateWhy);
                 xn_log('template compiled content gate rejected: ' . $srcfile . ' :: ' . $tplGateWhy, 'addon_compile_error');
                 \App\Service\System\AddonService::degradedMark($tmpfile, $srcfile, 'template content gate: ' . $tplGateWhy);
                 $s = $blockedHtml;
@@ -247,6 +274,7 @@ function _file($srcfile)
         // 7) 最终语法闸（作用于完整最终代码，之后单次原子落盘）
         $tplParseErr = \App\Service\System\AddonService::artifactParseError($s);
         $fgTplRejected = (NULL !== $tplParseErr);
+        if ($adInserted && $fgTplRejected) return $dropAd((string)$tplParseErr);
         if ($fgTplRejected) {
             xn_log('template artifact rejected ' . $tmpfile . ' :: ' . $tplParseErr, 'addon_compile_error');
             if (is_file($tmpfile) && (int)filesize($tmpfile) > 0) {
@@ -276,6 +304,7 @@ function _file($srcfile)
             @file_put_contents($metafile, json_encode(array(
                 'main' => $mainFp,
                 'deps' => $incDeps,
+                'ad' => $adSlot,
             ), JSON_UNESCAPED_SLASHES), LOCK_EX);
         }
     }

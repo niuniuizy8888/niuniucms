@@ -1,15 +1,20 @@
 <?php
 namespace App\Service\Admin;
 
+use App\Repository\RepositoryFactory;
+use App\Service\Front\AdService;
+use App\Service\System\AdInjectService;
+
 class AdManageService
 {
+    /** 广告位置。cate 只有顶层频道页用到，普通分类页和片库页都是 list */
     const AREA_OPTIONS = array(
         'all' => '全站',
         'index' => '首页',
-        'cate' => '分类',
+        'cate' => '频道页（顶层）',
         'art' => '文章',
         'art_detail' => '文章详情页',
-        'list' => '列表',
+        'list' => '分类/列表页',
         'detail' => '详情页',
         'player' => '播放页',
         'search' => '搜索',
@@ -20,10 +25,10 @@ class AdManageService
 
     /**
      * 广告管理列表页数据装配：按 id 倒序分页（页码钳制 1..10000，VULN-M10 防无界 OFFSET），
-     * 组装表单 input、列表 arrlist、pagination、header 与安全令牌（场景 admin_ad，供写操作校验）。
-     * 数据读取走兼容壳 ad_find()/ad_count()（底层 RepositoryFactory::table('ad','id')）。
+     * 组装表单 input、列表 arrlist（每行附展示状态，见 rowView()）、pagination、header 与安全令牌（场景 admin_ad，供写操作校验）。
      * @param int $uid 当前管理员 ID（签发 safe_token 用）
-     * @return array 视图数据（input/arrlist/pagination/header/safe_token）
+     * @return array 视图数据（input/arrlist/ad_status/pagination/header/safe_token）；
+     *               ad_status 是页顶状态栏：AdInjectService::themeStatus() 的各项，加上 live 展示中条数、enabled 开关、locked 开关是否由配置文件固定
      */
     public static function listPage(int $uid): array
     {
@@ -41,10 +46,21 @@ class AdManageService
             'area_default' => 'all',
         );
 
+        $now = time();
+        $table = RepositoryFactory::table('ad', 'id');
+        $arrlist = $table->find(array(), array('id' => -1), $page, $pagesize, 'id') ?: array();
+        foreach ($arrlist as &$row) $row += self::rowView($row, $now);
+        unset($row);
+
         return array(
             'input' => $input,
-            'arrlist' => \App\Repository\RepositoryFactory::table('ad', 'id')->find(array(), array('id' => -1), $page, $pagesize, 'id'),
-            'pagination' => pagination(url('ad', $extra, TRUE), \App\Repository\RepositoryFactory::table('ad', 'id')->count(), $page, $pagesize),
+            'arrlist' => $arrlist,
+            'ad_status' => AdInjectService::themeStatus() + array(
+                'live' => AdService::liveCount(),
+                'enabled' => AdInjectService::enabled(),
+                'locked' => AdInjectService::lockedByConfig(),
+            ),
+            'pagination' => pagination(url('ad', $extra, TRUE), $table->count(), $page, $pagesize),
             'header' => array(
                 'title' => lang('ad_manage'),
                 'mobile_title' => lang('ad_manage'),
@@ -55,19 +71,47 @@ class AdManageService
     }
 
     /**
-     * 新建广告：先 verifyToken（admin_ad 场景，失败即 message 终止）→ 取参（admin_param_* 已带长度钳制）
-     * → name/area 过 filter_all_html，url/img_url 过 safeUrl（仅放行 http/https，防 javascript: 注入）
-     * → days>0 折算 end_time，0=不过期；ad_create 返回 FALSE 即 message(-1)。成功写 ad_create 审计。
+     * 列表一行的展示状态。只检查本地文件是否存在，不请求外站图片。
+     * @param array $row 广告表一行
+     * @return array{badges:array<int,array{0:string,1:string}>,thumb:string,preview:string}
+     *               badges 状态徽章 [样式, 文字]；thumb 直接显示的缩略图地址；preview 点击后才加载的地址。
+     *               已过期的外站图片只给 preview：页面不会自动去访问它，免得外站借此得到管理员的 IP
+     */
+    private static function rowView(array $row, int $now): array
+    {
+        $end = intval($row['end_time']);
+        $expired = $end > 0 && $end <= $now;
+        $complete = null !== AdService::present($row);
+        $img = self::safeImgUrl((string)$row['img_url']);
+        $local = '' !== $img && !preg_match('#^https?://#i', $img);
+        $missing = $local && !is_file(\APP_PATH . ltrim($img, '/'));
+        $local and $img = '/' . ltrim($img, '/');
+
+        $badges = array();
+        if ($expired) $badges[] = array('bg-secondary', '已过期');
+        if (!$complete) $badges[] = array('bg-warning text-dark', '未配置完整（前台不展示）');
+        if ($missing) $badges[] = array('bg-danger', '本地图片缺失');
+        return array(
+            'badges' => $badges ?: array(array('bg-success', '展示中')),
+            'thumb' => $missing || (!$local && $expired) ? '' : $img,
+            'preview' => !$local && $expired ? $img : '',
+        );
+    }
+
+    /**
+     * 新建广告。名称过 filter_all_html，链接和图片只收合法地址（见 validatedUrls()），days>0 折算成到期时间，0 为不过期。
+     * 内容不完整（前台不会显示）的广告不保存。
      * @param int $uid 管理员 ID
      * @param int $time 服务器时间戳（add_time/end_time 计算基准）
-     * @return void 失败经 message 终止；本函数无成功返回值
+     * @return array {code, message}：code 为 0 表示成功，其余为出错的字段名或负数，由路由交给 message() 提示
      */
-    public static function create(int $uid, int $time): void
+    public static function create(int $uid, int $time): array
     {
         self::verifyToken($uid);
 
+        $urls = self::validatedUrls();
+        if (isset($urls['code'])) return $urls;
         $name = filter_all_html(admin_param_text('name', '', 100));
-        list($url, $img_url) = self::validatedUrls();
         $area = filter_all_html(admin_param_text('area', 'all', 32));
         if (!array_key_exists($area, self::AREA_OPTIONS)) {
             $area = 'all';
@@ -75,58 +119,81 @@ class AdManageService
         $days = admin_param_int('days', 30, 0, 3650);
         $arr = array(
             'name' => $name,
-            'url' => $url,
-            'img_url' => $img_url,
+            'url' => $urls['url'],
+            'img_url' => $urls['img_url'],
             'area' => $area,
             'add_time' => $time,
             'end_time' => $days > 0 ? ($time + $days * 86400) : 0,
         );
-        FALSE === \App\Repository\RepositoryFactory::table('ad', 'id')->replace($arr) and message(-1, lang('create_failed'));
+        if (null === AdService::present($arr)) return self::incomplete();
+        if (FALSE === RepositoryFactory::table('ad', 'id')->replace($arr)) return array('code' => -1, 'message' => lang('create_failed'));
 
         page_cache_bump();
         admin_audit_log('ad_create', array('name' => $name, 'area' => $area));
+        return array('code' => 0, 'message' => lang('create_successfully'));
     }
 
     /**
-     * 更新广告：verifyToken 后按字段非空增量组装 update 数组（空串视为不修改；days 传空不动 end_time，
-     * 传 0 置过期时间清零=不过期）；全空 message(1) 提示，ad_update 返回 FALSE 即 message(-1)。
-     * URL 同样过 safeUrl 白名单。成功写 ad_update 审计（只记变更字段名）。
+     * 更新广告：只改提交了的字段。名称、链接、图片提交空值就是清空；位置、天数留空表示不改，天数 0 为不过期。
+     * 先与库里的旧记录合并，再检查合并后的内容是否完整，免得清空图片或名称后留下一条前台不显示的广告。
      * @param int $uid 管理员 ID
      * @param int $time 服务器时间戳（重算 end_time 基准）
-     * @return void
+     * @return array {code, message}，含义同 create()
      */
-    public static function update(int $uid, int $time): void
+    public static function update(int $uid, int $time): array
     {
         self::verifyToken($uid);
 
         $id = admin_param_int('id');
+        $table = RepositoryFactory::table('ad', 'id');
+        $old = $id > 0 ? $table->findOne(array('id' => $id), array(), array('id', 'name', 'url', 'img_url')) : null;
+        if (!$old) return array('code' => -1, 'message' => '广告不存在或已被删除，请刷新列表');
+        $urls = self::validatedUrls();
+        if (isset($urls['code'])) return $urls;
+
         $update = array();
         $name = admin_param_text('name', '', 100);
-        list($url, $img_url) = self::validatedUrls(); // 列宽 255；图片允许本地 upload/ 相对路径
+        if (array_key_exists('name', $_POST) || $name !== '') {
+            $update['name'] = filter_all_html($name);
+        }
+        foreach ($urls as $field => $value) {
+            if (array_key_exists($field, $_POST) || $value !== '') $update[$field] = $value;
+        }
         $area = filter_all_html(admin_param_text('area', '', 32));
-        $days = param('days', '');
-        $name !== '' and $update['name'] = filter_all_html($name);
-        if (array_key_exists('url', $_POST) || $url !== '') {
-            $update['url'] = $url;
-        }
-        if (array_key_exists('img_url', $_POST) || $img_url !== '') {
-            $update['img_url'] = $img_url;
-        }
         if ($area !== '') {
-            if (!array_key_exists($area, self::AREA_OPTIONS)) {
-                message('area', lang('parameter_error'));
-            }
+            if (!array_key_exists($area, self::AREA_OPTIONS)) return array('code' => 'area', 'message' => lang('parameter_error'));
             $update['area'] = $area;
         }
+        $days = param('days', '');
         if ($days !== '') {
             $daysClamped = max(0, min(3650, intval($days)));
             $update['end_time'] = $daysClamped > 0 ? ($time + $daysClamped * 86400) : 0;
         }
-        empty($update) and message(1, lang('data_is_empty'));
-        ($id <= 0 || FALSE === \App\Repository\RepositoryFactory::table('ad', 'id')->update(array('id' => $id), $update)) and message(-1, lang('update_failed'));
+        if (!$update) return array('code' => 1, 'message' => lang('data_is_empty'));
+        if (null === AdService::present(array_merge($old, $update))) return self::incomplete();
+        if (FALSE === $table->update(array('id' => $id), $update)) return array('code' => -1, 'message' => lang('update_failed'));
 
         page_cache_bump();
         admin_audit_log('ad_update', array('id' => $id, 'fields' => array_keys($update)));
+        return array('code' => 0, 'message' => lang('update_successfully'));
+    }
+
+    /**
+     * 打开或关闭「主题没有广告位时自动插入」。编译指纹里带着这个开关，已编译的页面下次访问时自动重编，不用另外清编译缓存。
+     * @param int $uid 管理员 ID
+     * @return array {code, message}，含义同 create()
+     */
+    public static function toggleAutoInject(int $uid): array
+    {
+        self::verifyToken($uid);
+
+        if (AdInjectService::lockedByConfig()) return array('code' => -1, 'message' => '这个开关已由配置文件里的 ad_auto_inject 固定，请到配置文件中修改');
+        $enabled = admin_param_int('enabled', 0, 0, 1);
+        if (FALSE === setting_set('ad_auto_inject', $enabled)) return array('code' => -1, 'message' => lang('save_failed'));
+
+        page_cache_bump(true);
+        admin_audit_log('ad_auto_inject_toggle', array('enabled' => $enabled));
+        return array('code' => 0, 'message' => $enabled ? '已开启自动插入' : '已关闭自动插入');
     }
 
     /**
@@ -177,7 +244,7 @@ class AdManageService
 
         $id = admin_param_int('id');
         // delete() 返回受影响行数：0 表示这条广告已经不存在（别处删掉了或 id 不对），不能报「删除成功」
-        $deleted = $id > 0 ? \App\Repository\RepositoryFactory::table('ad', 'id')->delete(array('id' => $id)) : FALSE;
+        $deleted = $id > 0 ? RepositoryFactory::table('ad', 'id')->delete(array('id' => $id)) : FALSE;
         (FALSE === $deleted || 0 === intval($deleted)) and message(-1, FALSE === $deleted ? lang('delete_failed') : '广告不存在或已被删除，请刷新列表');
 
         page_cache_bump();
@@ -185,18 +252,24 @@ class AdManageService
     }
 
     /**
-     * 取并校验广告跳转链接与图片地址：填了但不合法时直接报错（此前静默存空，运营侧表现为「填了没生效」）。
-     * @return array{0:string,1:string} [url, img_url]
+     * 取并校验跳转链接与图片地址：填了但不合法要报错，不能悄悄存成空，否则表现为「填了没生效」。
+     * @return array{url:string,img_url:string}|array{code:string,message:string} 不合法时返回错误
      */
     private static function validatedUrls(): array
     {
-        $rawUrl = admin_param_text('url', '', 255);
+        $rawUrl = admin_param_text('url', '', 255); // 列宽 255
         $rawImg = admin_param_text('img_url', '', 255);
         $url = self::safeUrl($rawUrl);
         $img_url = self::safeImgUrl($rawImg);
-        '' !== $rawUrl && '' === $url and message('url', '广告链接必须以 http:// 或 https:// 开头');
-        '' !== $rawImg && '' === $img_url and message('img_url', '广告图片只支持 http(s) 地址或上传后的 upload/ 路径');
-        return array($url, $img_url);
+        if ('' !== $rawUrl && '' === $url) return array('code' => 'url', 'message' => '广告链接必须以 http:// 或 https:// 开头');
+        if ('' !== $rawImg && '' === $img_url) return array('code' => 'img_url', 'message' => '广告图片只支持 http(s) 地址或上传后的 upload/ 路径');
+        return array('url' => $url, 'img_url' => $img_url);
+    }
+
+    /** 内容不完整时的提示。是否完整由 AdService::present() 判断，与前台同一套规则。 */
+    private static function incomplete(): array
+    {
+        return array('code' => 'img_url', 'message' => '请填写图片地址，或同时填写名称和跳转链接');
     }
 
     // 链接仅允许 http/https（与 LinkManageService::normalizeUrl 同口径，防 javascript: 注入）

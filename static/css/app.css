@@ -814,6 +814,7 @@ html[data-theme="dark"] .nn-impact-item { background: var(--nn-bg-alt); }
 .nn-callout.safe { background: var(--nn-success-light); border-color: rgba(5, 150, 105, 0.22); color: #065f46; }
 html[data-theme="dark"] .nn-callout.warn { color: #fcd34d; border-color: rgba(251, 191, 36, 0.25); }
 html[data-theme="dark"] .nn-callout.safe { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.25); }
+.nn-admin-ad-thumb { display: block; max-width: min(180px, 100%); max-height: 64px; margin-bottom: 4px; border-radius: 6px; }
 .nn-backup-box { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 9px; background: var(--nn-bg); border: 1px solid var(--nn-border); font-family: "SF Mono", "Fira Code", monospace; font-size: 12.5px; color: var(--nn-text); word-break: break-all; }
 html[data-theme="dark"] .nn-backup-box { background: var(--nn-bg-alt); }
 .nn-kv-compare { display: grid; gap: 10px; margin-bottom: 12px; }

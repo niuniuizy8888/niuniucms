@@ -1,4 +1,4 @@
-/* 广告管理（ad.html）：新建、编辑、删除广告，上传图片 */
+/* 广告管理（ad.html）：新建、编辑、删除广告，上传图片，预览缩略图，自动插入开关 */
 (function ($) {
     var boot = JSON.parse(document.getElementById('nnPageBoot').textContent);
     var body = $('body');
@@ -133,6 +133,43 @@
             });
         });
         return false;
+    });
+
+    // 缩略图没加载出来：图片在外站可能是好的，这里只能说明当前浏览器的情况
+    function thumbFailed(img) {
+        if (!img.classList || !img.classList.contains('nn-admin-ad-thumb') || img.style.display === 'none') return;
+        img.style.display = 'none';
+        $('<small class="text-danger d-block"></small>').text('当前浏览器加载失败（图床异常或被广告拦截插件屏蔽）').insertAfter(img);
+    }
+    // 图片的 error 事件不冒泡，只能在捕获阶段监听
+    document.addEventListener('error', function (e) { thumbFailed(e.target); }, true);
+    // 脚本执行前就已经失败的图片在这里补处理
+    $('.nn-admin-ad-thumb').each(function () {
+        if (this.complete && !this.naturalWidth) thumbFailed(this);
+    });
+
+    // 已过期的外站图片不自动加载，点了才请求
+    body.on('click', '.ad-preview', function () {
+        var img = document.createElement('img');
+        img.className = 'nn-admin-ad-thumb';
+        img.alt = '';
+        img.referrerPolicy = 'no-referrer';
+        img.src = this.getAttribute('data-preview-src');
+        $(this).replaceWith(img);
+    });
+
+    body.on('change', '#adAutoInject', function () {
+        var box = this;
+        box.disabled = true;
+        $.xpost(xn.url('ad', '', true), {type:4,enabled:box.checked ? 1 : 0,safe_token:safeToken}, function (code, message) {
+            if (code == 0) {
+                window.location.reload();
+            } else {
+                box.checked = !box.checked;
+                box.disabled = false;
+                $.alert(message);
+            }
+        });
     });
 
     modal.on('hidden.bs.modal', function () {

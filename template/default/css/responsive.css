@@ -93,14 +93,8 @@
 .nn-empty-sub{font-size:13px;color:var(--text-tertiary);margin-top:6px}
 .nn-empty-btn{display:inline-block;margin-top:16px;padding:8px 22px;border-radius:999px;background:var(--color-primary);color:var(--bg-base);font-weight:600}
 
-/* 广告位 */
-.nn-ads{display:flex;flex-direction:column;gap:10px;padding-top:12px;padding-bottom:12px}
-/* 播放页、详情页的广告在左栏内，与栏内其他内容对齐 */
+/* 广告位的基本样式在 html/public/ad.html 里（各主题共用）。播放页、详情页的广告在左栏内，去掉左右留白，与栏内其他内容对齐 */
 .nn-ads-col .nn-ads{padding-left:0;padding-right:0}
-.nn-ad{position:relative;overflow:hidden;border-radius:10px;background:var(--bg-surface)}
-.nn-ad img{display:block;width:100%;height:auto;max-height:240px;object-fit:contain}
-.nn-ad-text{display:block;padding:12px 56px 12px 14px;color:var(--text-secondary);font-size:14px}
-.nn-ad-tag{position:absolute;right:6px;bottom:6px;padding:1px 6px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;line-height:1.5;pointer-events:none}
 
 /* style.css 里 lg（≥960px）媒体块排在 md（≥768px）之前，同优先级时后写的 md:grid-cols-4 覆盖了 lg:grid-cols-6，
    大屏海报列表只剩 4 列、卡片过大。本文件在 style.css 之后加载，这里按原断点补回 */

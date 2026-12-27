@@ -209,14 +209,18 @@
   // 页面切换动画改用 CSS @view-transition（responsive.css）：原先拦截所有站内链接点击、
   // 在 startViewTransition 回调里改 location，会先截屏再跳转，拖慢每次点击，也绕过了浏览器的正常导航。
 
-  // ---- 图片加载失败：海报换成占位图，广告整块隐藏，避免出现空白卡片或替代文字 ----
+  // ---- 图片加载失败：海报换成占位图，广告整条去掉，避免出现空白卡片或替代文字 ----
   var NOPIC = (document.querySelector('link[href*="css/style.css"]') || {}).href;
   NOPIC = NOPIC ? NOPIC.replace(/css\/style\.css.*$/, 'images/nopic.svg') : '';
   function imgFailed(img) {
     if (!img || img.tagName !== 'IMG' || img.dataset.nnFailed) return;
     img.dataset.nnFailed = '1';
-    var ad = img.closest('.nn-ad');
-    if (ad) { ad.style.display = 'none'; return; }
+    var ads = img.closest('.nn-ads'), ad = img.closest('.nn-ad') || (ads && img);
+    if (ad) {
+      ad.remove();
+      if (ads && !ads.querySelector('img, .nn-ad')) ads.remove(); // 一条都不剩，外框也去掉
+      return;
+    }
     if (NOPIC && img.src !== NOPIC) { img.classList.add('nn-img-failed'); img.src = NOPIC; }
   }
   document.addEventListener('error', function(e) { imgFailed(e.target); }, true);

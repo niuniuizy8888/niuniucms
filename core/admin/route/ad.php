@@ -23,17 +23,22 @@ if ('GET' == $method) {
 } elseif ('POST' == $method) {
     $type = param('type', 0);
     if (1 == $type) {
-        \App\Service\Admin\AdManageService::create(intval($uid), $time);
-        message(0, lang('create_successfully'));
+        $result = \App\Service\Admin\AdManageService::create(intval($uid), $time);
+        message($result['code'], $result['message']);
     } elseif (2 == $type) {
-        \App\Service\Admin\AdManageService::update(intval($uid), $time);
-        message(0, lang('update_successfully'));
+        $result = \App\Service\Admin\AdManageService::update(intval($uid), $time);
+        message($result['code'], $result['message']);
     } elseif (3 == $type) {
         $result = \App\Service\Admin\AdManageService::uploadImage(intval($uid), $time, $conf);
         message(0, array('url' => $result['url']));
-    } else {
+    } elseif (4 == $type) {
+        $result = \App\Service\Admin\AdManageService::toggleAutoInject(intval($uid));
+        message($result['code'], $result['message']);
+    } elseif (0 == $type) {
         \App\Service\Admin\AdManageService::delete(intval($uid));
         message(0, lang('delete_successfully'));
+    } else {
+        message(-1, lang('data_malformation')); // 不认识的操作不能落到删除上
     }
 }
 
