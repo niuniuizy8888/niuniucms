@@ -8,7 +8,8 @@
                         <div class="card-header border-bottom-0">
                             <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></div>
                             <h2 class="card-title"><?php echo lang('ad_manage');?></h2>
-                            <span class="ms-auto flex-wrap gap-2 "> 
+                            <span class="ms-auto d-flex flex-wrap gap-2">
+                                <button type="button" class="btn btn-outline-secondary ad-help-btn" command="show-modal" commandfor="ad_help">使用说明</button>
                                 <a href="#" class="btn btn-outline-primary ad-add">添加广告</a>
                             </span>
                         </div>
@@ -160,6 +161,73 @@
         </div>
     </div>
 </div>
+
+<dialog id="ad_help" class="nn-dialog nn-dialog-lg" closedby="any" aria-labelledby="ad_help_title">
+    <div class="nn-dialog-head">
+        <div class="nn-dialog-icon primary" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </div>
+        <div>
+            <h1 id="ad_help_title" class="nn-dialog-title">广告管理使用说明</h1>
+            <p class="nn-dialog-sub">快速上手投放、位置选择、主题适配与常见问题排查</p>
+        </div>
+        <button type="button" class="nn-dialog-close" command="close" commandfor="ad_help" data-dialog-close="ad_help" aria-label="关闭使用说明">✕</button>
+    </div>
+    <div class="nn-dialog-body nn-help-body">
+        <div class="nn-callout safe">
+            <div>添加并保存有效广告后即可在前台展示：若当前主题未内置广告位，系统默认会在编译时自动插入到内容页正文开头；没有生效广告时，前台零 HTML / 样式输出。</div>
+        </div>
+
+        <section class="nn-help-section">
+            <h2 class="nn-help-heading">一、快速添加广告</h2>
+            <ol class="nn-help-list">
+                <li>点击右上角<strong>「添加广告」</strong>，按类型填写内容：
+                    <ul>
+                        <li><strong>图片广告</strong>：填写 <code>http(s)://</code> 外链或点击<strong>「本地上传」</strong>（支持 JPG/PNG/GIF/WebP），跳转链接可选。</li>
+                        <li><strong>文字广告</strong>：不填图片地址时，<strong>名称</strong>与<strong>跳转链接</strong>必须同时填写，否则无法保存。</li>
+                    </ul>
+                </li>
+                <li>选择投放<strong>位置</strong>和<strong>结束天数</strong>（<code>0</code> 表示永不过期；编辑广告时天数留空则保持原到期时间不变）。</li>
+                <li>保存后会自动刷新站点页面缓存，直接刷新前台对应页面即可生效。</li>
+            </ol>
+        </section>
+
+        <section class="nn-help-section">
+            <h2 class="nn-help-heading">二、投放位置怎么选</h2>
+            <ul class="nn-help-list">
+                <li><strong>全站</strong>：所有 13 类内容页都会展示，适合通栏主推广告。</li>
+                <li><strong>分类/列表页 vs 频道页（顶层）</strong>：普通分类栏目页、筛选片库页请选<strong>「分类/列表页」</strong>；只有顶层频道总页才对应<strong>「频道页（顶层）」</strong>。</li>
+                <li><strong>单类页面</strong>：<strong>首页</strong>、<strong>详情页</strong>、<strong>播放页</strong>、<strong>搜索</strong>、<strong>标签</strong>、<strong>文章</strong>、<strong>文章详情页</strong> 仅在各自页面展示（会与「全站」广告一起出现）。</li>
+                <li><strong>不展示广告的页面</strong>：会员中心、404、消息提示页、弹幕页与公共子模板不会自动插入广告。</li>
+            </ul>
+        </section>
+
+        <section class="nn-help-section">
+            <h2 class="nn-help-heading">三、主题适配与自定义位置</h2>
+            <ul class="nn-help-list">
+                <li><strong>自动插入开关</strong>：顶部勾选<strong>「主题没有广告位时自动插入」</strong>（默认开启）后，系统会在首个 <code>&lt;main&gt;</code> 开头（无 <code>&lt;main&gt;</code> 时在首个 <code>&lt;/header&gt;</code> 后）自动注入；取消勾选即刻关闭。如在 <code>core/config/config.php</code> 设置了 <code>'ad_auto_inject' =&gt; 0</code>（或 <code>1</code>），则以配置文件为准。</li>
+                <li><strong>手动指定展示位置</strong>：想把广告放在轮播图下、播放器下等指定位置，只需在主题模板对应处写入一行：
+                    <pre class="nn-help-code"><code>{inc:public/ad.html}</code></pre>
+                    页面中已有 <code>$adlist</code> 或该引入后，系统会自动退让，不会重复展示。
+                </li>
+                <li><strong>自定义广告外观</strong>：在当前主题下新建 <code>html/public/ad.html</code> 即可覆盖默认样式（须输出 <code>$adlist</code> 并通过模板安全检查，否则自动回退默认模板）。</li>
+            </ul>
+        </section>
+
+        <section class="nn-help-section">
+            <h2 class="nn-help-heading">四、前台不显示怎么办</h2>
+            <ul class="nn-help-list mb-0">
+                <li><strong>先看「状态」列</strong>：确认显示为绿色<strong>「展示中」</strong>，而非「已过期」「未配置完整」或「本地图片缺失」。</li>
+                <li><strong>核对缩略图状态</strong>：若提示「当前浏览器加载失败」，请检查外链图床是否可访问，或浏览器是否开启了广告拦截插件（过期外链图默认需点击「点击预览」才加载）。</li>
+                <li><strong>查看页顶主题提示</strong>：若提示部分页面「无法自动插入」，说明该模板既无 <code>&lt;main&gt;</code> 也无 <code>&lt;/header&gt;</code>，按提示在模板正文加入 <code>{inc:public/ad.html}</code> 即可。</li>
+                <li><strong>代理/CDN 缓存</strong>：若站点前套了 Nginx 整页缓存或 CDN，新增/修改广告后请同步刷新对应缓存。</li>
+            </ul>
+        </section>
+    </div>
+    <form method="dialog" class="nn-dialog-foot">
+        <button type="submit" class="btn btn-primary" autofocus>我知道了</button>
+    </form>
+</dialog>
 
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
 <script id="nnPageBoot" type="application/json"><?php echo json_encode(['safe_token' => (string)($safe_token ?? '')], JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>

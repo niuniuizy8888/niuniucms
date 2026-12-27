@@ -175,4 +175,31 @@
     modal.on('hidden.bs.modal', function () {
         adResetForm();
     });
+
+    // 原生 <dialog> 使用说明弹窗：兼容不支持 Invoker Commands / closedby 的浏览器
+    var helpDialog = document.getElementById('ad_help');
+    if (helpDialog) {
+        if (!('commandForElement' in HTMLButtonElement.prototype)) {
+            body.on('click', '.ad-help-btn', function () {
+                if (!helpDialog.open) helpDialog.showModal();
+            });
+            helpDialog.addEventListener('click', function (e) {
+                if (e.target.closest('[data-dialog-close="ad_help"]')) helpDialog.close();
+            });
+        }
+        if (!('closedBy' in HTMLDialogElement.prototype)) {
+            var outsideDialog = function (e) {
+                var r = helpDialog.getBoundingClientRect();
+                return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+            };
+            var pressedOutside = false;
+            helpDialog.addEventListener('pointerdown', function (e) {
+                pressedOutside = outsideDialog(e);
+            });
+            helpDialog.addEventListener('pointerup', function (e) {
+                if (pressedOutside && outsideDialog(e)) helpDialog.close();
+                pressedOutside = false;
+            });
+        }
+    }
 })(jQuery);
