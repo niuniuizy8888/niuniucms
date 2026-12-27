@@ -87,11 +87,36 @@ switch ($action) {
     case 'upgrade':
         // 上线前审计 AUTH-03：升级包覆盖全站代码——仅超级管理员（与 authkey 同门禁）
         1 !== intval($gid) and message(1, '仅超级管理员可以执行系统升级');
-        if ('POST' == $method && 1 == admin_param_int('type')) {
-            $result = \App\Service\Admin\SetManageService::upgrade($uid, $cloud_version, $conf['cache_path']);
-            message($result['code'], $result['message']);
+        $_op = admin_param_text('op', '', 16);
+        if ('GET' == $method && in_array($_op, array('check', 'status'), true)) {
+            // 查商店最多要等十几秒、升级时每隔两秒查一次进度，都不该占着会话锁让其他后台页面排队
+            if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+            admin_json_out('check' === $_op
+                ? \App\Service\Admin\SetManageService::upgradeCheck(1 === admin_param_int('force'), (string)$version, $conf)
+                : \App\Service\Admin\SetManageService::upgradeStatus((string)$conf['cache_path']));
+        } elseif ('POST' == $method && 1 == admin_param_int('type')) {
+            $_answered = false;
+            $_status_url = url('set-upgrade', array('op' => 'status'), TRUE);
+            $result = \App\Service\Admin\SetManageService::upgrade($uid, (string)$conf['cache_path'], array(
+                'repair' => 1 === admin_param_int('repair'),
+                'confirm_migration' => 1 === admin_param_int('confirm_migration'),
+                // 拿到升级锁后先回复浏览器，下载和替换留在后台继续：php-fpm 的 request_terminate_timeout（面板常设 100 秒）
+                // 只管还没有回复的请求，不提前回复的话慢线路上会被强行结束，站点停在半新半旧。
+                // 没有 fastcgi_finish_request 的环境照旧等升级做完再回复
+                'on_locked' => static function () use (&$_answered, $_status_url): void {
+                    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+                    if (!function_exists('fastcgi_finish_request')) return;
+                    for ($_i = ob_get_level(); $_i > 0; $_i--) @ob_end_clean();
+                    header('Content-Type: application/json; charset=utf-8');
+                    echo json_encode(array('code' => 0, 'message' => '', 'started' => true, 'status_url' => $_status_url), JSON_UNESCAPED_SLASHES);
+                    $_answered = fastcgi_finish_request();
+                },
+            ));
+            // 已经回复过：结果在状态文件里，页面自己来查
+            if ($_answered) exit;
+            message($result['code'], $result['message'], $result['extra']);
         } else {
-            extract(\App\Service\Admin\SetManageService::upgradePage($uid, $cloud_version), EXTR_SKIP);
+            extract(\App\Service\Admin\SetManageService::upgradePage($uid, (string)$version, $conf), EXTR_SKIP);
             include _include(ADMIN_PATH . 'html/set_upgrade.html');
         }
         break;

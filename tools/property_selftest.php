@@ -3655,7 +3655,7 @@ $out['rep'] = array(
 foreach (array('oops', 'null', '1', '"x"', '') as $payload) $out['invalid'][] = $ask($payload, $soon, array('list_json' => $payload, 'list' => $evil));
 
 // 整站升级
-$up = static function (string $pkgVer, string $expected, array $more = array(), string $signedVer = '', string $url = 'https://store.invalid/x.zip') use (&$net, $pack, $sign, $site, $left): array {
+$up = static function (string $pkgVer, string $expected, array $more = array(), string $signedVer = '', string $url = 'https://store.invalid/x.zip', array $options = array()) use (&$net, $pack, $sign, $site, $left): array {
     $logRel = 'runtime/log/' . date('Ym') . '/upgrade_error.php';
     foreach (array('core/config/upgrade_deleted.php', 'pwned.txt', 'migrated.txt', $logRel) as $f) if (is_file($site . '/' . $f)) unlink($site . '/' . $f);
     file_put_contents($site . '/core/x.php', 'live');
@@ -3665,16 +3665,19 @@ $up = static function (string $pkgVer, string $expected, array $more = array(), 
     if ('' !== $pkgVer) $files['core/config/config.default.php'] = "<?php\nreturn array(\n  'version' => '" . $pkgVer . "',\n);\n";
     $net = array('body' => $pack($files), 'sig' => '', 'calls' => 0);
     $net['sig'] = $sign('cms|upgrade|' . ('' !== $signedVer ? $signedVer : $pkgVer) . '|' . hash('sha256', $net['body']));
-    $ok = Cloud::updateDown($url, $expected);
+    $ok = Cloud::updateDown($url, $expected, $options);
     return array('ok' => $ok, 'live' => file_get_contents($site . '/core/x.php'), 'version' => (include $site . '/data/config.php')['version'], 'old' => is_file($site . '/old.txt'),
         'pwned' => is_file($site . '/pwned.txt'), 'migrated' => is_file($site . '/migrated.txt'), 'left' => $left('upgrade_'), 'calls' => $net['calls'], 'logged' => is_file($site . '/' . $logRel));
 };
 $cipher = base64_encode((string)openssl_encrypt('https://store.invalid/x.zip', 'AES-256-CBC', hash('sha256', SECRET, true), OPENSSL_RAW_DATA, str_repeat("\0", 16)));
 $listOf = static fn(string $body): array => array('core/config/upgrade_deleted.php' => "<?php\n" . $body);
+$migration = array('runtime/upgrade_sql.php' => "<?php\nfile_put_contents(APP_PATH . 'migrated.txt', '1');\n");
 $out['up'] = array(
     'newer' => $up('1.0.6', '1.0.6', $listOf("/** 清单 */\nreturn array(\n    'old.txt',\n);\n")),
-    'same version' => $up('1.0.5', '1.0.5'),
-    'migration' => $up('1.0.6', '1.0.6', array('runtime/upgrade_sql.php' => "<?php\nfile_put_contents(APP_PATH . 'migrated.txt', '1');\n")),
+    'same version' => $up('1.0.5', '1.0.5', options: array('repair' => true)),
+    'same version, not a repair' => $up('1.0.5', '1.0.5'),
+    'migration' => $up('1.0.6', '1.0.6', $migration, options: array('confirm_migration' => true)),
+    'migration, not confirmed' => $up('1.0.6', '1.0.6', $migration),
     'older' => $up('1.0.4', '1.0.4'),
     'older than announced' => $up('1.0.4', '1.0.6'),
     'other than announced' => $up('1.0.7', '1.0.6'),
@@ -3725,9 +3728,9 @@ PHP, $site);
     propAssert($applied($res['up']['newer'], '1.0.6') && !$res['up']['newer']['old'], 'a normal upgrade broke: ' . json_encode($res['up']['newer']));
     propAssert($applied($res['up']['same version'], '1.0.5'), 'a same-version repair is refused: ' . json_encode($res['up']['same version']));
     propAssert($applied($res['up']['migration'], '1.0.6') && $res['up']['migration']['migrated'], 'the packaged migration did not run: ' . json_encode($res['up']['migration']));
-    foreach (array('older', 'older than announced', 'other than announced', 'signed for the announced version only', 'no version inside', 'code in the cleanup list', 'encrypted url') as $k) {
+    foreach (array('same version, not a repair', 'migration, not confirmed', 'older', 'older than announced', 'other than announced', 'signed for the announced version only', 'no version inside', 'code in the cleanup list', 'encrypted url') as $k) {
         $u = $res['up'][$k];
-        propAssert($u['ok'] === false && $u['live'] === 'live' && $u['version'] === '1.0.5' && $u['old'] && !$u['pwned'], "upgrade, {$k}: the site changed: " . json_encode($u));
+        propAssert($u['ok'] === false && $u['live'] === 'live' && $u['version'] === '1.0.5' && $u['old'] && !$u['pwned'] && !$u['migrated'], "upgrade, {$k}: the site changed: " . json_encode($u));
         propAssert($u['left'] === 0 && $u['logged'], "upgrade, {$k}: files left behind or nothing logged: " . json_encode($u));
     }
     propAssert($res['up']['encrypted url']['calls'] === 0, 'an encrypted address is still decoded and downloaded');
@@ -6099,35 +6102,28 @@ PHP, $site);
     }
 });
 
-// =========================================================================
-// P96: 改名入口随事务升级、升级锁与时限、清理清单预检、附件共用文件与上传期间的清理、采集查重与读写分离、未配置播放器的统计与预览、队列让位、详情页在选集面板外面的排序按钮和分段按钮条
-// =========================================================================
-runProperty('P96', 'Staged admin entry, exclusive upgrade lock, delete preflight, shared attachment files, master-routed import, write notifications, skipped videos, player URL checks, contended tasks and detail controls outside the episode panel', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot) {
-    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
-    $is = static function ($got, $want, string $what) use ($json): void {
-        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
-    };
-    $site = sys_get_temp_dir() . '/p96_' . getmypid() . '_' . bin2hex(random_bytes(4));
-    foreach (array('up', 'ci', 'pre', 'att', 'db') as $dir) mkdir($site . '/' . $dir, 0755, true);
-    // 走真实的 updateDown()：验签、解压、部署都是真的，只有网络、缓存和设置存储是桩
-    $upgradeBoot = <<<'PHP'
+// 接在 $runChildPhp 引导后面的升级桩（P96、P103）。走真实的 updateDown()：验签、解压、部署都是真的，只有网络、缓存和设置存储是桩
+$upgradeBoot = <<<'PHP'
 use App\Service\System\CloudOpsService as Cloud;
 define('APP_VERSION', '1.0.5');
 $kp = sodium_crypto_sign_keypair();
 define('NNCMS_STORE_SIGN_PUBKEY', base64_encode(sodium_crypto_sign_publickey($kp)));
 $net = array();
+// $net：body 包内容，sig 签名，seen 每次下载的时限，during 下载途中执行一次的回调，fail 给出时下载失败
 function http_download_to_file($url, $dest, $max = 0, $timeout = 60, $hops = 5, $magic = '', $total = 0) {
     global $net;
-    $net['seen'][] = array($total, ignore_user_abort(), (int)ini_get('max_execution_time'));
+    $net['seen'][] = array($timeout, $total, ignore_user_abort(), (int)ini_get('max_execution_time'));
     $during = $net['during'] ?? null;
     $net['during'] = null;
     if ($during) $during();
+    if (isset($net['fail'])) return $net['fail'] + array('ok' => false, 'bytes' => 0, 'sha256' => '', 'error' => 'transfer_failed', 'http_code' => 0);
     file_put_contents($dest, $net['body']);
     return array('ok' => true, 'bytes' => strlen($net['body']), 'sha256' => hash('sha256', $net['body']), 'error' => 'ok', 'http_code' => 200, 'store_sig' => '', 'store_manifest_sig' => $net['sig'], 'store_sig_exp' => 0);
 }
-function cache_get($k) { return null; }
-function cache_set($k, $v, $life = 0) { return true; }
-function cache_delete($k) { return true; }
+$cache = $ttl = array();
+function cache_get($k) { return $GLOBALS['cache'][$k] ?? null; }
+function cache_set($k, $v, $life = 0) { $GLOBALS['cache'][$k] = $v; $GLOBALS['ttl'][$k] = $life; return true; }
+function cache_delete($k) { unset($GLOBALS['cache'][$k]); return true; }
 function setting_get($k) { return null; }
 function setting_set($k, $v) { return true; }
 $config = array('version' => '1.0.5');
@@ -6135,6 +6131,20 @@ $setConf = static function (array $more) use ($site): void {
     $GLOBALS['conf'] = $_SERVER['conf'] = $more + array('cache_path' => $site . '/runtime/cache/', 'log_path' => $site . '/runtime/log/', 'cloud_api' => 'https://store.invalid/', 'version' => '1.0.5', 'auth_key' => str_repeat('ab', 32), 'compress' => 0);
     App::set('conf', $_SERVER['conf']);
 };
+
+PHP;
+
+// =========================================================================
+// P96: 改名入口随事务升级、升级锁与时限、清理清单预检、附件共用文件与上传期间的清理、采集查重与读写分离、未配置播放器的统计与预览、队列让位、详情页在选集面板外面的排序按钮和分段按钮条
+// =========================================================================
+runProperty('P96', 'Staged admin entry, exclusive upgrade lock, delete preflight, shared attachment files, master-routed import, write notifications, skipped videos, player URL checks, contended tasks and detail controls outside the episode panel', 1, static function (PropRng $r, int $t) use ($runChildPhp, $dbBoot, $upgradeBoot) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $site = sys_get_temp_dir() . '/p96_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    foreach (array('up', 'ci', 'pre', 'att', 'db') as $dir) mkdir($site . '/' . $dir, 0755, true);
+    $boot = $upgradeBoot . <<<'PHP'
 // 目录里的 PHP 文件（磁盘上的实际文件名）及其内容
 $entries = static function (string $dir): array {
     clearstatcache();
@@ -6142,7 +6152,7 @@ $entries = static function (string $dir): array {
     foreach (scandir($dir) as $f) if (preg_match('/\.php$/i', $f)) $out[$f] = (string)@file_get_contents($dir . '/' . $f);
     return $out;
 };
-// 重建站点并升级一次：[返回值, 站点根的 PHP 文件, core/x.php, 残留的临时文件数, 升级日志]
+// 重建站点并升级一次：[返回值, 站点根的 PHP 文件, core/x.php, 残留的临时文件数, 每份备份的 [状态, 里面的 core/x.php], 升级日志]
 $run = static function (string $entry, array $live, array $pkg = array('admin.php' => 'NEW'), ?callable $prepare = null, array $cfg = array()) use (&$net, $kp, $site, $setConf, $entries): array {
     foreach (array_diff(scandir($site), array('.', '..')) as $f) is_dir($site . '/' . $f) && !is_link($site . '/' . $f) ? rmdir_recusive($site . '/' . $f) : unlink($site . '/' . $f);
     foreach (array('core/config', 'data', 'plugins', 'template', 'runtime/cache') as $d) mkdir($site . '/' . $d, 0755, true);
@@ -6156,7 +6166,8 @@ $run = static function (string $entry, array $live, array $pkg = array('admin.ph
     if ($prepare) $prepare();
     $setConf(array('admin_entry' => $entry) + $cfg);
     $ok = Cloud::updateDown('https://store.invalid/x.zip', '1.0.6');
-    return array($ok, $entries($site), file_get_contents($site . '/core/x.php'), count(glob($site . '/runtime/cache/upgrade_*')) + count(glob($site . '/runtime/backup/*')),
+    $backups = array_map(static fn(string $dir): array => array(json_decode((string)file_get_contents($dir . '/tx.json'), true)['status'] ?? '', (string)@file_get_contents($dir . '/files/core/x.php')), glob($site . '/runtime/backup/*'));
+    return array($ok, $entries($site), file_get_contents($site . '/core/x.php'), count(glob($site . '/runtime/cache/upgrade_*')), $backups,
         implode('', array_map('file_get_contents', glob($site . '/runtime/log/*/upgrade_error.php'))));
 };
 
@@ -6164,7 +6175,7 @@ PHP;
     try {
         if (function_exists('sodium_crypto_sign_keypair') && class_exists('ZipArchive')) {
             // 1、2. 入口升级、锁与时限
-            $got = $runChildPhp($upgradeBoot . <<<'PHP'
+            $got = $runChildPhp($boot . <<<'PHP'
 $old = array('secret_adm.php' => 'OLD');
 $new = array('admin.php' => 'NEW');
 $out = array('up' => array());
@@ -6179,6 +6190,14 @@ $out['up']['name taken'] = $run('secret_adm.php', $old, $new + array('Secret_Adm
 $out['up']['preflight'] = $run('secret_adm.php', $old + array('blocked' => 'a file'), $new + array('blocked/a.txt' => 'x'));
 // 临时文件名比目标名长，241 + 4 个字符的目标名写不出临时文件：前面已替换的入口要还原
 $out['up']['rollback'] = $run('secret_adm.php', $old, $new + array(str_repeat('z', 241) . '.txt' => 'x'));
+$out['up']['older backups'] = $run('secret_adm.php', $old, $new, static function () use ($site) {
+    // 完整结束的只留最近一份；中断的、没能完整恢复的、读不出状态的，里面可能有唯一一份旧文件
+    foreach (array('1' => 'committed', '2' => 'applying', '3' => 'rollback_failed', '4' => '', '5' => 'committed') as $i => $status) {
+        mkdir($site . "/runtime/backup/upgrade_tx_2026010{$i}000000_0/files/core", 0755, true);
+        file_put_contents($site . "/runtime/backup/upgrade_tx_2026010{$i}000000_0/files/core/x.php", 'from backup ' . $i);
+        file_put_contents($site . "/runtime/backup/upgrade_tx_2026010{$i}000000_0/tx.json", $status === '' ? '{' : json_encode(array('status' => $status, 'time' => 1767225600 + 86400 * $i)));
+    }
+});
 $out['up']['invalid name'] = $run('../adm.php', $old);
 $out['up']['invalid name, default in use'] = $run('../adm.php', array('admin.php' => 'OLD'));
 $out['up']['no entry in the package'] = $run('secret_adm.php', $old, array('secret_adm.php' => 'PKG'));
@@ -6237,8 +6256,9 @@ $out['sync'] = array(
 );
 echo json_encode($out, JSON_UNESCAPED_UNICODE);
 PHP, $site . '/up');
-            $done = static fn(array $files): array => array(true, $files, 'new', 0);
-            $refused = static fn(array $files): array => array(false, $files, 'old', 0);
+            // 成功后留一份旧文件的备份；没动过文件，或已完整恢复的，不留
+            $done = static fn(array $files, array $older = array()): array => array(true, $files, 'new', 0, array_merge($older, array(array('committed', 'old'))));
+            $refused = static fn(array $files): array => array(false, $files, 'old', 0, array());
             $new = array('secret_adm.php' => 'NEW');
             $old = array('secret_adm.php' => 'OLD');
             foreach (array( // 期望结果；日志里应有的内容，空串表示不该有日志
@@ -6249,6 +6269,7 @@ PHP, $site . '/up');
                 'name taken' => array($refused($old), 'change admin_entry first'),
                 'preflight' => array($refused($old), '(preflight)'),
                 'rollback' => array($refused($old), '回滚异常 0 个'),
+                'older backups' => array($done($new, array(array('applying', 'from backup 2'), array('rollback_failed', 'from backup 3'), array('', 'from backup 4'))), ''),
                 'invalid name' => array($done($old), 'admin_entry invalid'),
                 'invalid name, default in use' => array($done(array('admin.php' => 'NEW')), 'admin_entry invalid'),
                 'no entry in the package' => array($done($old), ''),
@@ -6271,7 +6292,7 @@ PHP, $site . '/up');
             }
             $is($got['mode'], 0640, 'the permissions of the renamed admin entry');
             $is($got['link'], true, 'a symlinked admin entry must stay a link');
-            $is($got['seen'], array(array(120, 1, 300)), 'updateDown(): download time limit, ignore_user_abort, max_execution_time');
+            $is($got['seen'], array(array(120, 240, 1, 300)), 'updateDown(): time limit per hop and in total, ignore_user_abort, max_execution_time');
             $is($got['nested'], array(array(false, false), 1, true, false), 'a second upgrade during the first: [its result, the lock is free], downloads, lock free afterwards, temp lock used');
             $is($got['busy'], array('cache' => array(0, true), 'temp' => array(0, true)), 'an upgrade while another process holds the lock: downloads, still locked');
             $is($got['left'], array('cache' => array(1, true), 'temp' => array(1, true)), 'an upgrade with a leftover lock file: downloads, free afterwards');
@@ -6285,7 +6306,7 @@ PHP, $site . '/up');
             ), 'syncAdminEntry()');
 
             // 1. 不区分大小写的文件系统：升级代码按路径访问文件时，最后一段先换成磁盘上的实际写法。Windows 的 realpath() 返回磁盘上的写法，macOS 返回传入的写法
-            $got = $runChildPhp($upgradeBoot . <<<'PHP'
+            $got = $runChildPhp($boot . <<<'PHP'
 function on_disk(string $path): string {
     clearstatcache();
     if (@lstat($path) !== false) return $path;
@@ -9941,6 +9962,598 @@ PHP, $site);
     } finally {
         rmdir_recusive($site);
     }
+});
+
+// =========================================================================
+// P103: 后台一键升级：原因码与说明、先回复再执行、状态文件、中断识别、备份、站长自己的文件、最低 PHP、迁移确认、修复安装、更新检查、升级前检查、首页与侧栏
+// =========================================================================
+runProperty('P103', 'One-click upgrade: reason codes and texts, early response, status file, interrupted runs, backups, owner files, PHP floor, migration and repair gates, update checks, environment checks, dashboard and menu', 1, static function (PropRng $r, int $t) use ($runChildPhp, $upgradeBoot) {
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $cloud = \App\Service\System\CloudOpsService::class;
+    $status = \App\Service\System\UpgradeStatusService::class;
+    $deploy = \App\Service\System\UpgradeDeployService::class;
+    $root = rtrim(APP_PATH, '/\\');
+
+    // 1. 更新日志：只剩文字和换行，标签、属性、外链图片、脚本都不留
+    $raw = '<h3 class="t">v1.0.6</h3><p style="x">修复 &amp; 优化<br>第二行<BR/>第三行</p><ul><li>甲</li><li><b onclick="x()">乙</b></li></ul><img class="ad" src="https://evil.example/t.gif" onerror="x()">'
+        . '<script>alert(1)</script><style>p{}</style><table><tr><td>a</td><td>b</td></tr></table>' . "\r\n\r\n\r\n\r\n" . '<p>&lt;video&gt;&nbsp; 标签</p><script>x(';
+    $is($cloud::plainUpdateLog($raw), "v1.0.6\n修复 & 优化\n第二行\n第三行\n甲\n乙\nab\n\n<video> 标签", 'plainUpdateLog()');
+    $is($cloud::plainUpdateLog(str_repeat('更', 121), 120), str_repeat('更', 120) . '…', 'a log of 121 characters cut to 120');
+    $is($cloud::plainUpdateLog(str_repeat('更', 120), 120), str_repeat('更', 120), 'a log of exactly 120 characters');
+    for ($i = 0; $i < 40; $i++) {
+        $words = array();
+        $html = '';
+        for ($k = $r->range(1, 8); $k > 0; $k--) {
+            $tag = $r->pick(array('p', 'li', 'h2', 'div', 'span', 'a', 'b', 'td', 'font', 'iframe'));
+            $words[] = 'w' . $r->range(100, 999);
+            $html .= "<{$tag}" . $r->pick(array('', ' class="x"', " style='a'", ' onclick="y()"', ' href="https://evil.example/"', ' data-x=1')) . '>' . end($words)
+                . $r->pick(array('', '<br>', '<img src="https://evil.example/x.png" class="y">', '<svg onload=y()></svg>', '<!-- c -->')) . "</{$tag}>";
+        }
+        $plain = $cloud::plainUpdateLog($html);
+        preg_match_all('/w\d{3}/', $plain, $m);
+        propAssert($m[0] === $words && strpbrk($plain, '<>="') === false, 'plainUpdateLog() keeps markup or loses text: ' . $json(array($html, $plain)));
+    }
+
+    // 2. 原因码：一个不多一个不少，每个都有自己的说明；说明里没有日志名和绝对路径
+    $codes = array('config_unwritable', 'zip_ext_missing', 'sodium_missing', 'invalid_url', 'host_not_allowed', 'lock_busy', 'download_failed', 'sig_missing', 'sig_invalid', 'version_mismatch', 'already_latest', 'min_php_unsupported', 'zip_invalid',
+        'migration_confirm_required', 'preflight_blocked', 'disk_insufficient', 'apply_rolled_back', 'migration_failed', 'version_write_failed', 'store_unconfigured', 'down_path_missing');
+    $table = array_keys((new ReflectionClass($status))->getConstant('FAILURES'));
+    propAssert(array_diff($codes, $table) === array() && array_diff($table, $codes) === array(), 'the reason codes are ' . $json($table));
+    $texts = array_map(static fn(string $code): string => $status::failureText($code), $codes);
+    propAssert(count(array_unique($texts)) === count($codes) && preg_grep('/^升级没有完成|upgrade_error/u', $texts) === array(), 'a reason code has no text of its own: ' . $json($texts));
+
+    // 3. 可写性：环境检查和真正发布前的预检给出同样的结论
+    $site = sys_get_temp_dir() . '/p103_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    foreach (array('codes', 'flow', 'check', 'env', 'cache', 'route', 'same/live/dir', 'same/pkg') as $dir) mkdir($site . '/' . $dir, 0755, true);
+    try {
+        file_put_contents($site . '/same/live/file', 'x');
+        symlink($site . '/env', $site . '/same/live/link');
+        foreach (array('dir/new.txt' => '', 'a/b/new.txt' => '', 'file' => '', 'dir' => '目标为同名目录', 'file/new.txt' => '父路径与现有文件冲突', 'link/new.txt' => '目标含符号链接', 'link' => '目标含符号链接') as $rel => $want) {
+            $is($deploy::fileBlockReason($site . '/same/live', $rel), $want, "fileBlockReason({$rel})");
+            rmdir_recusive($site . '/same/pkg');
+            mkdir(dirname($site . '/same/pkg/' . $rel), 0755, true);
+            file_put_contents($site . '/same/pkg/' . $rel, 'x');
+            $res = $deploy::applyDirectory($site . '/same/pkg', $site . '/same/live');
+            $is(array($res['ok'], $res['blocked'] ?? array()), array($want === '', $want === '' ? array() : array("{$rel}（{$want}）")), "a deployment of {$rel}");
+        }
+        foreach (array('../x', '/x', 'a//b', 'a/./b', 'C:/x', "a\0b", 'a./b', '') as $rel) propAssert($deploy::fileBlockReason($site . '/same/live', $rel) !== '', 'an illegal path passes: ' . $json($rel));
+        $is(array($deploy::directoryBlockReason($site . '/same/live', ''), $deploy::directoryBlockReason($site . '/same/live', 'dir/not/there'), $deploy::directoryBlockReason($site . '/same/live', 'link'), $deploy::directoryBlockReason($site . '/same/live', 'file')),
+            array('', '', '目标含符号链接', '父路径与现有文件冲突'), 'directoryBlockReason()');
+        $is(array($deploy::diskState(null, 1), $deploy::diskState(99, 100), $deploy::diskState(100, 100)), array('unknown', 'fail', 'pass'), 'diskState()');
+
+        if (function_exists('sodium_crypto_sign_keypair') && class_exists('ZipArchive')) {
+            $boot = $upgradeBoot . <<<'PHP'
+use App\Service\Admin\SystemMaintenanceService as Maintenance;
+use App\Service\System\UpgradeStatusService as Status;
+// 这几个函数在升级代码的命名空间里换成可控的：结果不受跑测试的是不是 root、机器剩多少空间影响。
+// missing 假装没有的扩展类或函数，locked 假装不可写的目录，disk 剩余字节数，config=false 时写不了配置文件，store 商店 api.php 的响应，asked 问过商店几次
+$usual = $fake = array('missing' => '', 'locked' => '', 'disk' => null, 'config' => true, 'store' => '', 'asked' => 0);
+eval('namespace App\Service\System;' . <<<'CODE'
+function class_exists($name, ...$more) { return $name !== $GLOBALS['fake']['missing'] && \class_exists($name, ...$more); }
+function function_exists($name) { return $name !== $GLOBALS['fake']['missing'] && \function_exists($name); }
+function is_writable($path) { $locked = $GLOBALS['fake']['locked']; return ($locked === '' || !str_starts_with($path . '/', $locked . '/')) && \is_writable($path); }
+function disk_free_space($dir) { return $GLOBALS['fake']['disk'] ?? \disk_free_space($dir); }
+function file_replace_var(...$args) { return $GLOBALS['fake']['config'] && \file_replace_var(...$args); }
+function https_request($url, ...$more) { $GLOBALS['fake']['asked']++; return $GLOBALS['fake']['store']; }
+CODE);
+function kv_cache_get($key) { return null; }
+function kv_cache_set($key, $value) { return true; }
+$dir = $site . '/runtime/cache/';
+$file = Status::statusFile($dir);
+$put = static function (string $rel, string $body) use ($site): void {
+    if (!is_dir(dirname($site . '/' . $rel))) mkdir(dirname($site . '/' . $rel), 0755, true);
+    file_put_contents($site . '/' . $rel, $body);
+};
+// 重建当前版本为 1.0.5 的站点，升级一次，返回结果和站点现状。live 站点里另有的文件，pkg 升级包里另有的文件，ver 包内版本，says 商店公布的版本，min_php 包内声明，
+// net / fake 改网络和环境，prepare 升级前执行，keep=true 沿用现有站点，options 传给 updateDown()
+$up = static function (array $o = array()) use (&$net, &$fake, $usual, $kp, $site, $setConf, $dir, $file, $put): array {
+    $o += array('live' => array(), 'pkg' => array(), 'ver' => '1.0.6', 'says' => null, 'min_php' => '', 'url' => 'https://store.invalid/x.zip', 'net' => array(), 'fake' => array(), 'conf' => array(), 'prepare' => null, 'keep' => false, 'options' => array());
+    if (!$o['keep']) {
+        foreach (array_diff(scandir($site), array('.', '..')) as $f) is_dir($site . '/' . $f) ? rmdir_recusive($site . '/' . $f) : unlink($site . '/' . $f);
+        foreach (array('core/config', 'plugins', 'template', 'runtime/cache') as $d) mkdir($site . '/' . $d, 0755, true);
+        $o['live'] += array('core/x.php' => 'old', 'secret_adm.php' => 'old', 'data/config.php' => "<?php\nreturn array(\n  'version' => '1.0.5',\n);\n");
+    }
+    foreach ($o['live'] as $f => $body) $put($f, $body);
+    foreach (glob($site . '/runtime/log/*/upgrade_error.php') as $f) unlink($f);
+    $zip = new ZipArchive();
+    $zip->open($site . '/runtime/pkg.zip', ZipArchive::CREATE);
+    $minPhp = $o['min_php'] === '' ? '' : "  'min_php' => '" . $o['min_php'] . "',\n";
+    foreach ($o['pkg'] + array('admin.php' => 'new', 'core/x.php' => 'new', 'core/config/config.default.php' => "<?php\nreturn array(\n  'version' => '" . $o['ver'] . "',\n" . $minPhp . ");\n") as $f => $body) $zip->addFromString($f, $body);
+    $zip->close();
+    $body = $o['net']['body'] ?? (string)file_get_contents($site . '/runtime/pkg.zip');
+    unlink($site . '/runtime/pkg.zip');
+    $net = $o['net'] + array('body' => $body, 'seen' => array(), 'sig' => base64_encode(sodium_crypto_sign_detached('cms|upgrade|' . $o['ver'] . '|' . hash('sha256', $body), sodium_crypto_sign_secretkey($kp))));
+    $fake = $o['fake'] + $usual;
+    $setConf($o['conf'] + array('admin_entry' => 'secret_adm.php'));
+    if ($o['prepare']) $o['prepare']();
+    $ok = Cloud::updateDown($o['url'], $o['says'] ?? $o['ver'], $o['options']);
+    $fake = $usual;
+    clearstatcache();
+    $backups = array();
+    foreach (glob($site . '/runtime/backup/*') as $d) $backups[basename($d)] = (string)(json_decode((string)@file_get_contents($d . '/tx.json'), true)['status'] ?? '');
+    return array('ok' => $ok, 'code' => Cloud::upgradeFailureCode(), 'blocked' => Cloud::upgradeBlockedPaths(), 'text' => $ok ? '' : Maintenance::upgradeFailure(Cloud::upgradeFinishError())['msg'], 'status' => Status::read($file),
+        'x' => (string)@file_get_contents($site . '/core/x.php'), 'version' => is_file($site . '/data/config.php') ? (include $site . '/data/config.php')['version'] : '', 'downloads' => count($net['seen']),
+        'left' => array_map('basename', glob($dir . 'upgrade_*')), 'backups' => $backups, 'log' => implode('', array_map('file_get_contents', glob($site . '/runtime/log/*/upgrade_error.php'))));
+};
+$migration = array('runtime/upgrade_sql.php' => "<?php\nfile_put_contents(APP_PATH . 'migrated.txt', (string)@file_get_contents(APP_PATH . 'runtime/cache/.cms_upgrade_status.php'));\n");
+
+PHP;
+
+            // 4. 每个失败出口都走一遍真实的 updateDown()
+            $got = $runChildPhp($boot . <<<'PHP'
+function cache_truncate() { return true; }
+$audit = array();
+function admin_audit_log($action, $detail = array()) { $GLOBALS['audit'][] = array($action, $detail); }
+$other = null;
+$wrong = base64_encode(sodium_crypto_sign_detached('cms|upgrade|1.0.6|' . str_repeat('0', 64), sodium_crypto_sign_secretkey($kp)));
+$out = array(
+    'config_unwritable' => $up(array('prepare' => static fn() => unlink($site . '/data/config.php'))),
+    'zip_ext_missing' => $up(array('fake' => array('missing' => 'ZipArchive'))),
+    'sodium_missing' => $up(array('fake' => array('missing' => 'sodium_crypto_sign_verify_detached'))),
+    'store_unconfigured' => $up(array('conf' => array('cloud_api' => ''))),
+    'invalid_url' => $up(array('url' => 'ftp://store.invalid/x.zip')),
+    'host_not_allowed' => $up(array('url' => 'https://evil.invalid/x.zip')),
+    'already_latest' => $up(array('ver' => '1.0.5')),
+    'lock_busy' => $up(array('prepare' => static function () use (&$other, $dir) { $other = fopen($dir . '.cms_upgrade.lock', 'c'); flock($other, LOCK_EX); })),
+    'download_failed' => $up(array('net' => array('fail' => array('error' => 'http_error', 'http_code' => 503)))),
+    'sig_missing' => $up(array('net' => array('sig' => ''))),
+    'sig_invalid' => $up(array('net' => array('sig' => $wrong))),
+    'version_mismatch' => $up(array('ver' => '1.0.7', 'says' => '1.0.6')),
+    'min_php_unsupported' => $up(array('min_php' => '99.1')),
+    'zip_invalid' => $up(array('net' => array('body' => 'PK, but not a zip'))),
+    'migration_confirm_required' => $up(array('pkg' => $migration)),
+    'preflight_blocked' => $up(array('fake' => array('locked' => $site . '/core'))),
+    'disk_insufficient' => $up(array('fake' => array('disk' => 10.0))),
+    'apply_rolled_back' => $up(array('pkg' => array(str_repeat('z', 241) . '.txt' => 'x'))), // 临时文件名超长，写不出来
+    'migration_failed' => $up(array('pkg' => array('runtime/upgrade_sql.php' => '<?php return false;'), 'options' => array('confirm_migration' => true))),
+    'version_write_failed' => $up(array('fake' => array('config' => false))),
+);
+$out['conflict'] = $up(array('live' => array('blocked' => 'a file'), 'pkg' => array('blocked/a.txt' => 'x')));
+$out['many conflicts'] = $up(array('live' => array('blocked' => 'a file'), 'pkg' => array_combine(array_map(static fn(int $i): string => "blocked/{$i}.txt", range(1, 23)), array_fill(0, 23, 'x'))));
+$out['admin entry'] = $up(array('prepare' => static function () use ($site) { unlink($site . '/secret_adm.php'); symlink($site . '/core/x.php', $site . '/secret_adm.php'); }));
+// 经过 SystemMaintenanceService：没有下载地址；失败记审计，带原因码
+$setConf(array());
+$out['down_path_missing'] = Maintenance::upgrade('1.0.6', $dir, array('down_path' => ''));
+$out['audit'] = $audit;
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/codes');
+            foreach (array_diff($codes, array('down_path_missing')) as $code) {
+                $u = $got[$code];
+                $is(array($u['ok'], $u['code'], $u['left']), array(false, $code, array()), "upgrade, {$code}: result, reason code, files left in runtime/cache");
+                propAssert(str_contains($u['log'], "[{$code}]"), "upgrade, {$code}: not in the log: {$u['log']}");
+                // 给人看的说明：不带绝对路径、后台入口名、日志原文，只有权限问题才让人去改属主
+                propAssert(!preg_match('#' . preg_quote($site, '#') . '|secret_adm|update_down|ZipArchive error|\[' . $code . '\]#', $u['text'] . $json($u['blocked'])), "upgrade, {$code}: the text shows internals: {$u['text']}");
+                $is(str_contains($u['text'], 'chown -R www:www') && str_contains($u['text'], '网站防篡改'), in_array($code, array('config_unwritable', 'preflight_blocked', 'apply_rolled_back'), true), "upgrade, {$code}: the text asks to fix permissions");
+                if (in_array($code, array('migration_failed', 'version_write_failed'), true)) {
+                    $is(array($u['x'], $u['version'], array_values($u['backups'])), array('new', '1.0.5', array('committed')), "upgrade, {$code}: core/x.php, version, backups");
+                    propAssert(str_contains($u['text'], '把 runtime/backup/' . key($u['backups']) . '/files/ 里的内容复制回站点根目录'), "upgrade, {$code}: the text does not say where the old files are: {$u['text']}");
+                } else {
+                    $is(array($u['x'], $u['backups']), array('old', array()), "upgrade, {$code}: core/x.php, backups");
+                    propAssert(str_starts_with($u['text'], explode('。', $status::failureText($code))[0]), "upgrade, {$code}: shown as {$u['text']}");
+                }
+                // 拿到锁之后的失败写进状态文件，页面靠它显示结果；拿锁之前的由提交的响应直接返回
+                $early = in_array($code, array('config_unwritable', 'zip_ext_missing', 'sodium_missing', 'store_unconfigured', 'invalid_url', 'host_not_allowed', 'already_latest', 'lock_busy'), true);
+                $is(array($u['status']['stage'] ?? '', $u['status']['reason_code'] ?? '', $u['status']['message'] ?? ''), $early ? array('', '', '') : array('failed', $code, $u['text']), "upgrade, {$code}: the status file");
+                $is($u['downloads'], $early ? 0 : 1, "upgrade, {$code}: downloads");
+            }
+            propAssert(str_starts_with($got['lock_busy']['text'], '已有升级正在后台进行') && str_contains($got['already_latest']['text'], '同版本修复安装'), 'the texts for a busy lock and for the same version: ' . $got['lock_busy']['text'] . $got['already_latest']['text']);
+            propAssert(str_contains($got['download_failed']['text'], 'HTTP 503') && str_contains($got['min_php_unsupported']['text'], '需要 PHP 99.1 或更高，当前是 ' . PHP_VERSION), 'the texts leave out the details: ' . $got['download_failed']['text'] . $got['min_php_unsupported']['text']);
+            $blocked = $got['preflight_blocked'];
+            propAssert(in_array('core/x.php（文件及父目录不可写）', $blocked['blocked'], true) && $blocked['status']['blocked'] === $blocked['blocked'] && str_contains($blocked['text'], '· core/x.php（文件及父目录不可写）'), 'the paths that cannot be written are not listed: ' . $json($blocked));
+            $is(array($got['conflict']['code'], $got['conflict']['blocked'], str_contains($got['conflict']['text'], 'chown')), array('preflight_blocked', array('blocked/a.txt（父路径与现有文件冲突）'), false), 'a path conflict, which no chown can fix');
+            propAssert(count($got['many conflicts']['blocked']) === 20 && str_contains($got['many conflicts']['text'], '（共 23 处，只列出前 20 处）') && substr_count($got['many conflicts']['text'], "\n· ") === 20, '23 conflicts are shown as: ' . $got['many conflicts']['text']);
+            $is(array($got['admin entry']['code'], $got['admin entry']['blocked']), array('preflight_blocked', array('后台入口文件（目标含符号链接）')), 'a renamed admin entry that cannot be replaced');
+            $is(array($got['down_path_missing']['success'], $got['down_path_missing']['reason_code'], $got['audit']), array(false, 'down_path_missing', array(array('system_upgrade_failed', array('requested_version' => '1.0.6', 'reason_code' => 'down_path_missing')))), 'a store without a package: result, reason code, audit');
+
+            // 5. 先回复再执行、状态文件、站长自己的文件、迁移确认、修复安装、最低 PHP、中断识别与备份
+            $got = $runChildPhp($boot . <<<'PHP'
+function cache_truncate() { return true; }
+$out = $calls = array();
+$peek = static function () use ($file): array { $s = Status::read($file); return array($s['stage'] ?? '', $s['reason_code'] ?? '', $s['target_version'] ?? '', $s['applied_version'] ?? '', ($s['pid'] ?? 0) === getmypid(), ($s['started_at'] ?? 0) > 0 && ($s['updated_at'] ?? 0) >= $s['started_at']); };
+$locked = static function () use (&$calls, &$net, $dir, $peek): void { $calls[] = array(Status::running($dir), count($net['seen']), $peek()); };
+
+// 一次完整的升级。缓存目录里有上次崩溃留下的包和解压目录，还有不归升级管的文件
+$own = array('robots.txt' => 'pkg', 'favicon.ico' => 'pkg', 'static/logo.png' => 'pkg', 'template/default/a.html' => 'pkg');
+$out['full'] = $up(array(
+    'live' => array('robots.txt' => 'mine', 'static/logo.png' => 'mine', 'template/default/a.html' => 'mine', 'runtime/cache/upgrade_1.0.6_1_ab.zip' => 'x', 'runtime/cache/upgrade_1.0.6_1_ab.zip.0f.part' => 'x', 'runtime/cache/upgrade_tmp_1.0.6_1_ab/core/x.php' => 'x', 'runtime/cache/theme_a.zip' => 'x'),
+    'pkg' => $own + $migration, 'options' => array('confirm_migration' => true, 'on_locked' => $locked),
+    'net' => array('during' => static function () use (&$out, $peek, $dir) { $out['downloading'] = array($peek(), array_map('basename', glob($dir . '*'))); }),
+));
+$out['calls'] = $calls;
+$out['files'] = array_map(static fn(string $f): string => file_get_contents($site . '/' . $f), array_keys($own));
+$out['migrating'] = json_decode(explode("\n", file_get_contents($site . '/migrated.txt'))[1], true)['stage'];
+$out['raw'] = explode("\n", file_get_contents($file));
+$out['done'] = array($peek(), Status::running($dir), Status::overview($dir, $site));
+$out['no own files'] = $up(array('pkg' => $own));
+$out['no own files, after'] = array_map(static fn(string $f): string => file_get_contents($site . '/' . $f), array_keys($own));
+
+// 状态文件写不了时查不到进度：不提前回复，升级照常做完
+$calls = array();
+$out['no status'] = $up(array('options' => array('on_locked' => $locked, 'status_file' => $site . '/nope/status.php')));
+$out['no status calls'] = count($calls);
+$out['custom status'] = $up(array('options' => array('status_file' => $site . '/data/up.php')));
+$out['custom status file'] = Status::read($site . '/data/up.php')['stage'] ?? '';
+
+// 迁移要先确认；同版本要声明是修复安装，修复安装不执行也不留下迁移脚本
+$calls = array();
+$ran = static fn(): array => array(is_file($site . '/migrated.txt'), is_file($site . '/runtime/upgrade_sql.php'));
+$out['unconfirmed'] = array($up(array('pkg' => $migration)), $ran());
+$out['confirmed'] = array($up(array('pkg' => $migration, 'options' => array('confirm_migration' => true))), $ran());
+$out['same version'] = array($up(array('ver' => '1.0.5', 'pkg' => $migration, 'options' => array('confirm_migration' => true, 'on_locked' => $locked))), $ran());
+$out['older version'] = array($up(array('ver' => '1.0.4', 'options' => array('on_locked' => $locked))), $ran());
+$out['refused before the lock'] = count($calls);
+$out['repair'] = array($up(array('ver' => '1.0.5', 'pkg' => $migration, 'options' => array('repair' => true))), $ran());
+$out['repair with another version'] = array($up(array('pkg' => $migration, 'options' => array('repair' => true, 'confirm_migration' => true))), $ran());
+
+// 包内声明的最低 PHP
+foreach (array('' => 'not set', PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION => 'met', PHP_VERSION => 'exact', PHP_MAJOR_VERSION . '.' . (PHP_MINOR_VERSION + 1) => 'too new', 'abc' => 'not a version') as $min => $name) $out['php'][$name] = $up(array('min_php' => (string)$min))['ok'];
+
+// 中断：备份停在 applying，锁又空着
+$tx = static fn(string $id, string $status, int $ago): array => array("runtime/backup/upgrade_tx_{$id}/tx.json" => json_encode(array('status' => $status, 'time' => time() - $ago)), "runtime/backup/upgrade_tx_{$id}/files/core/x.php" => 'the only old copy ' . $id);
+$look = static function () use ($dir, $site): array { $o = Status::overview($dir, $site); return array($o['running'], $o['lock'], array_column($o['interrupted'], 'id'), implode("\n", $o['recovery'])); };
+$halfway = static fn(string $stage): array => array('runtime/cache/.cms_upgrade_status.php' => "<?php exit;?>\n" . json_encode(array('stage' => $stage, 'message' => 'x', 'target_version' => '1.0.6', 'started_at' => 5, 'updated_at' => 6)));
+$up();
+foreach ($halfway('applying') + $tx('2_b', 'applying', 50) + $tx('1_a', 'applying', 90) + $tx('0_z', 'committed', 200) as $f => $body) $put($f, $body);
+foreach (glob($site . '/runtime/backup/*') as $d) if (!preg_match('/_[abz]$/', $d)) rmdir_recusive($d);
+$out['interrupted'] = $look();
+$out['interrupted, lock busy'] = (static function () use ($dir, $look): array { $fp = fopen($dir . '.cms_upgrade.lock', 'c'); flock($fp, LOCK_EX); $seen = $look(); fclose($fp); return $seen; })();
+foreach (array('downloading', 'applying', 'migrating', 'finalizing') as $stage) { $put(key($halfway($stage)), current($halfway($stage))); $o = Status::overview($dir, $site); $out['died'][$stage] = array($o['died'], $o['stage'], $o['running'], $o['message']); }
+// 重新升级，这次迁移失败：要退回旧版本得先放第二次的备份，再放最早那次的；两份中断备份原样保留
+$out['again'] = $up(array('keep' => true, 'live' => array('core/x.php' => 'half new'), 'pkg' => array('runtime/upgrade_sql.php' => '<?php return false;'), 'options' => array('confirm_migration' => true)));
+$out['after again'] = $look();
+$out['once more'] = $up(array('keep' => true));
+foreach (array('1_a', '2_b') as $id) $out['kept'][$id] = array(json_decode(file_get_contents($site . "/runtime/backup/upgrade_tx_{$id}/tx.json"), true)['status'], file_get_contents($site . "/runtime/backup/upgrade_tx_{$id}/files/core/x.php"));
+
+// 清编译缓存不碰状态文件和锁；读状态不认链接、残缺内容和不认识的阶段
+$put('runtime/cache/core_x.php', '<?php');
+App\Service\System\AddonService::clearTmpDir($dir);
+$out['cleared'] = array(is_file($dir . 'core_x.php'), is_file($file), is_file($dir . '.cms_upgrade.lock'));
+foreach (array('<?php exit;?>', "<?php exit;?>\n{", "<?php exit;?>\n{\"stage\":\"nope\"}", "<?php exit;?>\n[]") as $body) { file_put_contents($file, $body); $out['unreadable'][] = Status::read($file); }
+unlink($file);
+symlink($site . '/data/config.php', $file);
+$out['link'] = array(Status::write($file, array('stage' => 'done')), Status::read($file), str_contains(file_get_contents($site . '/data/config.php'), 'version'));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/flow');
+            $full = $got['full'];
+            $is(array($full['ok'], $full['code'], $full['x'], $full['version'], $full['left'], array_values($full['backups']), $full['log']), array(true, '', 'new', '1.0.6', array(), array('committed'), ''), 'a full upgrade: result, reason code, core/x.php, version, leftovers, backups, log');
+            $is($got['calls'], array(array(true, 0, array('starting', '', '1.0.6', '', true, true))), 'on_locked: called once, with the lock held, nothing downloaded and the status written');
+            $is($got['downloading'], array(array('downloading', '', '1.0.6', '', true, true), array('theme_a.zip')), 'during the download: status, and leftovers of a crashed run are gone while other files stay');
+            $is($got['migrating'], 'migrating', 'the stage while the migration runs');
+            $is(array($got['raw'][0], count($got['raw']), json_decode($got['raw'][1], true)['applied_version']), array('<?php exit;?>', 2, '1.0.6'), 'the layout of the status file');
+            $is(array($got['done'][0], $got['done'][1], $got['done'][2]['stage'], $got['done'][2]['percent'], $got['done'][2]['interrupted'], $got['done'][2]['lock']), array(array('done', '', '1.0.6', '1.0.6', true, true), false, 'done', 100, array(), 'free'), 'after the upgrade: status, lock, overview');
+            $is($got['files'], array('mine', 'pkg', 'mine', 'pkg'), 'robots.txt, favicon.ico, static/logo.png, template/default/a.html: files of the owner stay, a missing one is released, the default theme is replaced');
+            $is(array($got['no own files']['ok'], $got['no own files, after']), array(true, array('pkg', 'pkg', 'pkg', 'pkg')), 'a site without these files gets all of them');
+            $is(array($got['no status']['ok'], $got['no status']['x'], $got['no status calls'], $got['no status']['status']), array(true, 'new', 0, array()), 'an upgrade whose status file cannot be written');
+            $is(array($got['custom status']['ok'], $got['custom status file'], $got['custom status']['status']), array(true, 'done', array()), 'the status_file option');
+            $gate = static fn(array $case): array => array($case[0]['ok'], $case[0]['code'], $case[0]['x'], $case[0]['downloads'], $case[1]);
+            $is($gate($got['unconfirmed']), array(false, 'migration_confirm_required', 'old', 1, array(false, false)), 'a migration nobody confirmed: result, code, core/x.php, downloads, [migrated, script left]');
+            $is($gate($got['confirmed']), array(true, '', 'new', 1, array(true, false)), 'a confirmed migration');
+            $is($gate($got['same version']), array(false, 'already_latest', 'old', 0, array(false, false)), 'the same version without repair');
+            $is($gate($got['older version']), array(false, 'already_latest', 'old', 0, array(false, false)), 'an older version');
+            $is($got['refused before the lock'], 0, 'on_locked must not run for a request that is refused right away');
+            $is($gate($got['repair']), array(true, '', 'new', 1, array(false, false)), 'a repair with the same version: the migration is skipped');
+            $is(array($got['repair'][0]['version'], $got['repair'][0]['status']['repair']), array('1.0.5', true), 'a repair: version, status');
+            $is($gate($got['repair with another version']), array(false, 'version_mismatch', 'old', 0, array(false, false)), 'a repair with another version');
+            $is($got['php'], array('not set' => true, 'met' => true, 'exact' => true, 'too new' => false, 'not a version' => true), 'min_php in the package');
+            $ids = array('upgrade_tx_2_b', 'upgrade_tx_1_a');
+            $is(array_slice($got['interrupted'], 0, 3), array(false, 'free', $ids), 'interrupted upgrades: running, lock, backups from new to old');
+            propAssert(preg_match('#依次把 runtime/backup/upgrade_tx_2_b/files/、runtime/backup/upgrade_tx_1_a/files/ 里的内容复制回站点根目录#', $got['interrupted'][3]) === 1 && str_contains($got['interrupted'][3], '重新升级一次'), 'the recovery steps: ' . $got['interrupted'][3]);
+            $is($got['interrupted, lock busy'], array(true, 'busy', array(), ''), 'while an upgrade runs its own backup is not an interruption');
+            foreach (array('downloading' => '站点文件没有改动', 'applying' => '可能有一部分程序文件已经替换', 'migrating' => '数据库迁移没有完成', 'finalizing' => '版本号还没有写入') as $stage => $text) {
+                $is(array_slice($got['died'][$stage], 0, 3), array(true, 'failed', false), "a run that died while {$stage}");
+                propAssert(str_contains($got['died'][$stage][3], $text), "a run that died while {$stage}: {$got['died'][$stage][3]}");
+            }
+            $new = array_values(array_diff(array_keys($got['again']['backups']), array('upgrade_tx_0_z', 'upgrade_tx_1_a', 'upgrade_tx_2_b')));
+            $is(array($got['again']['code'], count($new), $got['after again'][2]), array('migration_failed', 1, array()), 'a second attempt that fails in the migration: code, new backups, interruptions still shown');
+            propAssert(str_contains($got['again']['text'], "依次把 runtime/backup/{$new[0]}/files/、runtime/backup/upgrade_tx_2_b/files/、runtime/backup/upgrade_tx_1_a/files/ 里的内容复制回站点根目录"), 'going back to the old version needs every backup, the first one last: ' . $got['again']['text']);
+            $is(array($got['once more']['ok'], count($got['once more']['backups']), array_count_values($got['once more']['backups'])), array(true, 3, array('applying' => 2, 'committed' => 1)), 'after a successful upgrade: result, backups, their states');
+            $is($got['kept'], array('1_a' => array('applying', 'the only old copy 1_a'), '2_b' => array('applying', 'the only old copy 2_b')), 'the backups of interrupted upgrades');
+            $is($got['cleared'], array(false, true, true), 'clearTmpDir(): compiled file, status file, lock file');
+            $is($got['unreadable'], array(array(), array(), array(), array()), 'broken status files');
+            $is($got['link'], array(false, array(), true), 'a status file that is a symlink');
+
+            // 6. 检查更新：结果单独存放，不动采集和海报共用的 code 缓存；商店连不上时保留已知的版本
+            $got = $runChildPhp($boot . <<<'PHP'
+$store = array('cloud_version' => '1.0.6', 'update_log' => '<p>修复<b class="x">一</b></p><p>二</p>', 'down_path' => '/?api=cms', 'cms_sha256' => str_repeat('a', 64), 'cms_size' => 5 * 1048576, 'cms_sig' => 's',
+    'cms_release_level' => 'security', 'cms_min_php' => '8.1.0', 'cms_has_db_migration' => true, 'cms_published_at' => 1767225600);
+$ask = static function (?array $answer, bool $force = false) use (&$fake, &$ttl): array {
+    $fake['store'] = null === $answer ? false : json_encode($answer);
+    $fake['asked'] = 0;
+    $info = Cloud::checkUpdate($force);
+    return array($info, $fake['asked'], $ttl['cms_update_info'] ?? null);
+};
+$setConf(array());
+$view = static fn(string $version = '1.0.5'): array => Cloud::updateView(Cloud::updateInfo(), $version);
+$out['never'] = array(Cloud::updateInfo(), $view());
+$cache['code'] = json_encode(array('cloud_version' => '1.0.6', 'list' => array('shared')));
+$out['from the shared cache'] = $view();
+$out['first'] = $ask($store);
+$out['views'] = array('1.0.5' => $view('1.0.5'), '1.0.6' => $view('1.0.6'), '1.0.10' => $view('1.0.10'));
+$out['again'] = $ask($store);
+$out['forced'] = $ask(array('cloud_version' => '1.0.7') + $store, true);
+$cache['cms_update_info']['checked_at'] = time() - 21601;
+$out['expired'] = $ask($store);
+$out['down'] = $ask(null, true);
+$out['down view'] = $view();
+$out['down again'] = $ask($store);
+$cache['cms_update_info']['checked_at'] = time() - 601;
+$out['down, later'] = $ask($store);
+$empty = array('update_log' => '', 'down_path' => '/?api=cms', 'cms_sha256' => '', 'cms_size' => 0, 'cms_sig' => '', 'cms_release_level' => null, 'cms_min_php' => null, 'cms_has_db_migration' => null, 'cms_published_at' => null);
+$out['no package'] = array($ask($empty, true)[0], $view());
+$bad = array('cloud_version' => '1.0.9"><script>x()</script>', 'update_log' => array('x'), 'down_path' => 5, 'cms_sha256' => 'zz', 'cms_size' => -3, 'cms_release_level' => 'huge', 'cms_min_php' => '8; rm', 'cms_has_db_migration' => 'yes', 'cms_published_at' => 'soon');
+$out['malformed'] = $ask($bad, true)[0];
+$out['shared'] = $cache['code'];
+
+// cloudVersionFresh()：拿到新数据才覆写 code，连不上时原样留着
+$before = $cache['cms_update_info'];
+$fresh = static function ($answer) use (&$fake, &$cache): array { $fake['store'] = $answer; $fake['asked'] = 0; return array(Cloud::cloudVersionFresh(), $cache['code'] ?? null, $fake['asked']); };
+$out['fresh'] = array('down' => $fresh(false), 'not json' => $fresh('<html>'), 'no package' => $fresh(json_encode($empty)), 'newer' => $fresh(json_encode(array('cloud_version' => '1.0.8'))));
+$out['fresh ttl'] = $ttl['code'];
+$out['untouched'] = $cache['cms_update_info'] === $before;
+unset($cache['code']);
+$out['fresh']['down, nothing cached'] = $fresh(false);
+$setConf(array('cloud_api' => ''));
+$out['no store'] = array(Cloud::cloudVersionFresh(), $view()['note'], $view()['stale']);
+echo json_encode($out, JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
+PHP, $site . '/check');
+            $none = array('cloud_version' => '', 'update_log_plain' => '', 'cms_size' => 0, 'cms_sha256' => '', 'cms_release_level' => null, 'cms_min_php' => null, 'cms_has_db_migration' => null, 'cms_published_at' => null);
+            $is($got['never'][0], array('checked_at' => 0, 'ok' => false) + $none + array('down_path' => ''), 'updateInfo() before the first check');
+            $is(array($got['never'][1]['state'], $got['never'][1]['title'], $got['never'][1]['stale'], $got['never'][1]['checked']), array('unknown', '尚未检查更新', true, '从未'), 'the view before the first check');
+            $is(array($got['from the shared cache']['title'], $got['from the shared cache']['stale']), array('发现新版本 v1.0.6', true), 'the view taken from the shared cache');
+            list($info, $asked, $ttl) = $got['first'];
+            propAssert(abs(time() - $info['checked_at']) < 30, 'checked_at is ' . $info['checked_at']);
+            unset($info['checked_at']);
+            $is(array($info, $asked, $ttl), array(array('ok' => true, 'cloud_version' => '1.0.6', 'update_log_plain' => "修复一\n二", 'cms_size' => 5242880, 'cms_sha256' => str_repeat('a', 64), 'cms_release_level' => 'security', 'cms_min_php' => '8.1.0', 'cms_has_db_migration' => true, 'cms_published_at' => 1767225600, 'down_path' => '/?api=cms'), 1, 21600), 'the first check: info, requests, lifetime');
+            $is(array_column($got['views'], 'title'), array('发现新版本 v1.0.6', '当前已是最新版本', '当前已是最新版本'), 'the titles for an older, the same and a newer site');
+            $view = $got['views']['1.0.5'];
+            $is(array($view['level'], $view['min_php'], $view['size'], $view['migration'], $view['stale'], $view['summary'], $view['note']), array('安全更新', '8.1.0', '5.00M', '有，升级前需要备份数据库', false, "修复一\n二", ''), 'the package details');
+            $is(array($got['again'][1], $got['forced'][1], $got['forced'][0]['cloud_version'], $got['expired'][1]), array(0, 1, '1.0.7', 1), 'requests: result still valid, forced check and its version, result expired');
+            $is(array($got['down'][0]['ok'], $got['down'][0]['cloud_version'], $got['down'][2], $got['down view']['title'], $got['down view']['note']), array(false, '1.0.6', 600, '发现新版本 v1.0.6', '商店暂时连不上，显示的是之前查到的结果。'), 'the store is down: ok, version kept, lifetime, title, note');
+            $is(array($got['down again'][1], $got['down, later'][1], $got['down, later'][0]['ok']), array(0, 1, true), 'after a failure: requests within ten minutes, requests later, result');
+            $is(array($got['no package'][0]['ok'], $got['no package'][0]['cloud_version'], $got['no package'][1]['title'], $got['no package'][1]['note']), array(true, '', '当前已是最新版本', '商店目前没有可用的升级包。'), 'a store without a verified package leaves cloud_version out');
+            unset($got['malformed']['checked_at'], $got['malformed']['ok']);
+            $is($got['malformed'], $none + array('down_path' => ''), 'malformed fields count as missing');
+            $old = $json(array('cloud_version' => '1.0.6', 'list' => array('shared')));
+            $is($got['shared'], $old, 'the shared cache after all these checks');
+            $noPackage = $got['fresh']['no package'];
+            $is(array($got['fresh']['down'], $got['fresh']['not json'], $noPackage[0], $got['fresh']['newer'], $got['fresh']['down, nothing cached'], $got['fresh ttl'], $got['untouched']),
+                array(array('1.0.6', $old, 1), array('1.0.6', $old, 1), null, array('1.0.8', '{"cloud_version":"1.0.8"}', 1), array(null, null, 1), 600, true), 'cloudVersionFresh(): store down, not JSON, no package, newer version, nothing cached, lifetime, cms_update_info untouched');
+            $is($got['no store'], array(null, '没有配置商店地址（cloud_api），无法检查更新。', false), 'a site without a store');
+
+            // 7. 升级前检查：查不到的如实显示未检测；Docker 只认镜像里写明的标记
+            $got = $runChildPhp($boot . <<<'PHP'
+foreach (array('core/config/config.php' => '<?php return array();', 'data/config.php' => '<?php return array();', 'secret_adm.php' => 'x', 'core/app/a.php' => 'x', 'core/vendor/a.php' => 'x', 'upload/a' => 'x', 'runtime/cache/a' => 'x', 'runtime/log/deep/a' => 'x', '.git/a' => 'x', 'node_modules/a' => 'x', 'plugins/p/a' => 'x') as $f => $body) $put($f, $body);
+$check = static function (array $change = array(), array $info = array()) use (&$fake, $usual): array {
+    $fake = $change + $usual;
+    $rows = Status::environment($GLOBALS['conf'], $info + Cloud::updateInfo());
+    $fake = $usual;
+    return array_combine(array_column($rows, 'key'), array_map(static fn(array $row): array => array($row['state'], $row['detail'], $row['items']), $rows));
+};
+$setConf(array('admin_entry' => 'secret_adm.php'));
+$out = array('good' => $check(array('disk' => 1e12)), 'scan' => Status::scanDirectories($site), 'few' => Status::scanDirectories($site, 2));
+$out['locked'] = $check(array('locked' => $site . '/core/app'));
+$out['all locked'] = $check(array('locked' => rtrim($site, '/')));
+$out['no sodium'] = $check(array('missing' => 'sodium_crypto_sign_verify_detached'))['ext'];
+$out['no zip'] = $check(array('missing' => 'ZipArchive'))['ext'];
+$out['php'] = array($check(array(), array('cms_min_php' => '99.1'))['php'], $check(array(), array('cms_min_php' => PHP_VERSION))['php'][0]);
+$out['disk'] = array('full' => $check(array('disk' => 1048576.0))['disk'], 'enough' => $check(array('disk' => 200 * 1048576.0))['disk'][0], 'big package' => $check(array('disk' => 200 * 1048576.0), array('cms_size' => 20 * 1048576))['disk'][0],
+    'no function' => $check(array('missing' => 'disk_free_space'))['disk'], 'no answer' => $check(array('disk' => false))['disk'][0]);
+putenv('NNCMS_DEPLOY=docker');
+$out['docker'] = array(Status::dockerDeploy(), $check()['deploy']);
+putenv('NNCMS_DEPLOY=bare');
+$out['other marker'] = Status::dockerDeploy();
+putenv('NNCMS_DEPLOY');
+$out['no marker'] = Status::dockerDeploy();
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $site . '/env');
+            $is(array_map(static fn(array $row): string => $row[0], $got['good']), array('php' => 'pass', 'ext' => 'pass', 'write' => 'pass', 'disk' => 'pass', 'deploy' => 'pass'), 'the environment of a healthy site');
+            // 站点根、core、core/app、core/config、plugins、plugins/p、runtime；运行数据、站长数据、点目录和依赖目录不查
+            $is($got['scan'], array('dirs' => 7, 'blocked' => array(), 'complete' => true), 'scanDirectories()');
+            $is(array($got['few']['dirs'], $got['few']['complete']), array(2, false), 'scanDirectories() with too many directories');
+            $is(array($got['locked']['write'][0], $got['locked']['write'][2]), array('fail', array('core/app/（目录不可写）')), 'a directory that cannot be written');
+            propAssert(str_contains($got['locked']['write'][1], 'chown -R www:www') && !str_contains($json($got), $site) && !str_contains($json($got), 'secret_adm'), 'the environment table gives no advice, or shows an absolute path or the admin entry: ' . $json($got['all locked']['write']));
+            propAssert(array_diff(array('data/config.php（站点配置文件不存在或不可写）', '后台入口文件（文件及父目录不可写）', 'runtime/backup/（目录不可写）', '站点根目录（目录不可写）'), $got['all locked']['write'][2]) === array(), 'config, admin entry or backup directory are not checked: ' . $json($got['all locked']['write'][2]));
+            propAssert($got['no sodium'][0] === 'fail' && str_contains($got['no sodium'][1], 'sodium') && $got['no zip'][0] === 'fail' && str_contains($got['no zip'][1], 'zip'), 'missing extensions: ' . $json(array($got['no sodium'], $got['no zip'])));
+            propAssert($got['php'][0][0] === 'fail' && str_contains($got['php'][0][1], '99.1') && $got['php'][1] === 'pass', 'the PHP version check: ' . $json($got['php']));
+            $is(array($got['disk']['full'][0], $got['disk']['enough'], $got['disk']['big package'], $got['disk']['no function'][0], $got['disk']['no answer']), array('fail', 'pass', 'fail', 'unknown', 'unknown'), 'disk space: 1 MB, 200 MB, 200 MB for a 20 MB package, disk_free_space() disabled, no answer');
+            propAssert(str_starts_with($got['disk']['no function'][1], '未检测'), 'an unknown disk state is shown as ' . $got['disk']['no function'][1]);
+            $is(array($got['docker'], $got['other marker'], $got['no marker']), array(array(true, array('fail', '当前为 Docker 镜像部署，核心目录只读，请通过重建/拉取新镜像升级', array())), false, false), 'the Docker marker');
+
+            // 8. 路由：先回复再执行、没有 fastcgi_finish_request 时等结果、状态与检查接口、权限与令牌、Docker 部署
+            $route = $boot . <<<'PHP'
+foreach (array('core/func/security.php', 'core/func/url.php', 'core/func/param.php', 'core/func/form.php', 'core/lib/encrypt.php') as $f) require_once $root . '/' . $f;
+define('IN_ADMIN', true);
+define('ADMIN_PATH', $root . '/core/admin/');
+function cache_truncate() { $GLOBALS['cache'] = array(); return true; }
+function group_access($gid, $access) { return true; }
+function user_read($uid) { return array('uid' => $uid, 'gid' => 1, 'password' => 'p'); }
+function _include($file) { file_put_contents($GLOBALS['site'] . '/blank.html', ''); return str_ends_with($file, '/set_upgrade.html') ? $GLOBALS['site'] . '/page.html' : $GLOBALS['site'] . '/blank.html'; }
+$_SESSION = array();
+$_SERVER = array('HTTP_HOST' => 'site.example.com', 'REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest', 'lang' => include $root . '/core/lang/zh_cn.php') + $_SERVER;
+$up(array('says' => '0.0.1', 'pkg' => array('robots.txt' => 'pkg'))); // 只为搭好站点和升级包，不会真的升级
+$setConf($base = array('admin_entry' => 'secret_adm.php', 'path' => './', 'sitename' => 's', 'url_rewrite_on' => 0));
+App::set('time', time());
+require $root . '/core/admin/admin.func.php';
+list($uid, $gid, $version, $cloud_version, $method, $request) = array(1, 1, '1.0.5', '1.0.6', 'GET', array());
+$fake['store'] = json_encode(array('cloud_version' => '1.0.6', 'update_log' => '<p>x</p>', 'down_path' => '/?api=cms'));
+$send = static function (string $method, array $request) use ($root): void {
+    extract($GLOBALS, EXTR_SKIP);
+    $_REQUEST = $request + array('0' => 'set', '1' => 'upgrade');
+    include $root . '/core/admin/route/set.php';
+};
+$token = static fn(): array => array('type' => '1', 'safe_token' => bull_token_set(1, 'admin_set_upgrade'));
+
+PHP;
+            $request = static function (string $code) use ($runChildPhp, $route, $site): array {
+                $answer = $runChildPhp($route . $code, $site . '/route');
+                clearstatcache();
+                return array($answer, (string)file_get_contents($site . '/route/core/x.php'), json_decode(explode("\n", (string)@file_get_contents($site . '/route/runtime/cache/.cms_upgrade_status.php'))[1] ?? 'null', true)['stage'] ?? '');
+            };
+            // 回复发出时还没有开始下载；之后不再输出任何内容（否则子进程的输出不是一段合法的 JSON）
+            $fpm = "function fastcgi_finish_request(): bool { file_put_contents(\$GLOBALS['site'] . '/answered', json_encode(array(count(\$GLOBALS['net']['seen']), ob_get_level()))); return true; }\nob_start(); ob_start(); echo 'noise';\n";
+            list($answer, $x, $stage) = $request($fpm . "\$send('POST', \$token());");
+            $is(array($answer['code'], $answer['started'], $x, $stage, json_decode((string)file_get_contents($site . '/route/answered'), true)), array(0, true, 'new', 'done', array(0, 0)), 'POST under php-fpm: code, started, core/x.php, stage, [downloads, output buffers] when the answer was sent');
+            propAssert(preg_match('/[?&]0=set&1=upgrade&op=status$/', $answer['status_url']) === 1, 'the status address is ' . $answer['status_url']);
+            $after = "register_shutdown_function(static function () { file_put_contents(\$GLOBALS['site'] . '/after', Cloud::updateView(Cloud::updateInfo(), '1.0.6')['title']); });\n";
+            list($answer, $x, $stage) = $request($after . "\$send('POST', \$token());");
+            $is(array($answer['code'], $answer['message'], isset($answer['started']), $x, $stage), array(0, '更新版本成功', false, 'new', 'done'), 'POST without fastcgi_finish_request(): code, message, started, core/x.php, stage');
+            $is((string)file_get_contents($site . '/route/after'), '当前已是最新版本', 'the upgrade clears the caches, the page opened next says');
+            foreach (array( // 名称 => array(请求, 期望的原因码)；都在回复浏览器之前就有结果
+                'a repair of another version' => array("\$send('POST', \$token() + array('repair' => '1'));", 'version_mismatch'),
+                'no new version' => array("\$fake['store'] = json_encode(array('cloud_version' => '1.0.5', 'down_path' => '/?api=cms')); \$send('POST', \$token());", 'already_latest'),
+                'a store without a package' => array("\$fake['store'] = json_encode(array('update_log' => '')); \$send('POST', \$token());", 'down_path_missing'),
+                'an unreachable store' => array("\$fake['store'] = false; \$send('POST', \$token());", 'download_failed'),
+                'no store' => array("\$setConf(array('cloud_api' => '') + \$base); \$send('POST', \$token());", 'store_unconfigured'),
+                'a Docker deployment' => array("putenv('NNCMS_DEPLOY=docker'); \$send('POST', \$token());", 'preflight_blocked'),
+                'a busy lock' => array("\$other = fopen(\$dir . '.cms_upgrade.lock', 'c'); flock(\$other, LOCK_EX); \$send('POST', \$token());", 'lock_busy'),
+            ) as $name => list($code, $reason)) {
+                list($answer, $x, $stage) = $request($fpm . $code);
+                $is(array($answer['code'], $answer['reason_code'], isset($answer['started']), $x, $stage), array(-1, $reason, false, 'old', ''), "POST, {$name}: code, reason, started, core/x.php, stage");
+            }
+            propAssert(str_starts_with($request("putenv('NNCMS_DEPLOY=docker'); \$send('POST', \$token());")[0]['message'], '当前为 Docker 镜像部署，核心目录只读，请通过重建/拉取新镜像升级'), 'a Docker deployment gets another text');
+            foreach (array('a wrong token' => "\$send('POST', array('type' => '1', 'safe_token' => 'x'));", 'no token' => "\$send('POST', array('type' => '1'));", 'another admin' => "\$gid = 2; \$send('POST', \$token());", 'another admin asking for the status' => "\$gid = 2; \$send('GET', array('op' => 'status'));", 'another admin checking' => "\$gid = 2; \$send('GET', array('op' => 'check'));") as $name => $code) {
+                list($answer, $x, $stage) = $request($fpm . $code);
+                $is(array($answer['code'] === 0, isset($answer['started']) || isset($answer['update']) || isset($answer['running']), $x, $stage), array(false, false, 'old', ''), "{$name}: accepted, data, core/x.php, stage");
+            }
+            $answer = $request("\$send('GET', array('op' => 'status'));")[0];
+            $is(array($answer['code'], $answer['running'], $answer['lock'], $answer['interrupted'], $answer['recovery']), array(0, false, 'free', array(), array()), 'GET op=status');
+            $asked = "register_shutdown_function(static function () { file_put_contents(\$GLOBALS['site'] . '/asked', \$GLOBALS['fake']['asked']); });\n";
+            foreach (array('' => 0, "'force' => '1'" => 1) as $force => $requests) {
+                $answer = $request($asked . "Cloud::checkUpdate(); \$fake['asked'] = 0; \$send('GET', array('op' => 'check', {$force}));")[0];
+                $is(array($answer['code'], $answer['update']['title'], $answer['update']['log'], array_column($answer['env'], 'key'), (int)file_get_contents($site . '/route/asked'), isset($answer['update']['down_path'])), array(0, '发现新版本 v1.0.6', 'x', array('php', 'ext', 'write', 'disk', 'deploy'), $requests, false), "GET op=check, {$force}: requests to the store with a valid result");
+            }
+            // 打开页面本身不联网，哪怕从没检查过
+            $page = "ob_start(); register_shutdown_function(static function () { \$html = ob_get_clean(); echo json_encode(array(\$html, \$GLOBALS['fake']['asked'])); });\nfile_put_contents(\$site . '/page.html', '<?php echo \$header[\"title\"], \"|\", \$upgrade[\"view\"][\"title\"], \"|\", count(\$upgrade[\"env\"]), \"|\", \$upgrade[\"docker\"] ? 1 : 0, \"|\", \$upgrade[\"status\"][\"lock\"];');\n\$send('GET', array());";
+            $is($request($page)[0], array('系统升级|尚未检查更新|5|0|free', 0), 'GET: page data, requests to the store');
+        }
+
+        // 9. 清数据缓存、清编译缓存都不动状态文件和升级锁
+        $dir = $site . '/cache/';
+        $file = $status::statusFile($dir);
+        propAssert($status::write($file, array('stage' => 'applying', 'message' => '<?php x(); ?></script>')) && !str_contains(substr((string)file_get_contents($file), 13), '<'), 'the status file can carry PHP or markup');
+        file_put_contents($dir . '.cms_upgrade.lock', '');
+        file_put_contents($dir . 'core_x.php', '<?php');
+        cache_set('p103_probe', 'x', 60);
+        cache_truncate();
+        \App\Service\System\AddonService::clearTmpDir($dir);
+        $is(array(cache_get('p103_probe'), is_file($dir . 'core_x.php'), $status::read($file)['stage'] ?? '', is_file($dir . '.cms_upgrade.lock')), array(null, false, 'applying', true), 'after clearing the caches: cached value, compiled file, status, lock');
+
+        // 10. 首页、升级页、侧栏：三种状态说清楚，只有版本更新才提示；商店给的内容不会变成标签；其他管理员看不到升级入口
+        file_put_contents($site . '/blank.html', '');
+        $got = $runChildPhp('$blank = ' . var_export($site . '/blank.html', true) . ";\n" . <<<'PHP'
+use App\Service\System\CloudOpsService as Cloud;
+use App\Service\System\UpgradeStatusService as Status;
+foreach (array('core/func/security.php', 'core/func/url.php', 'core/func/param.php', 'core/func/form.php', 'core/lib/encrypt.php') as $f) require_once $root . '/' . $f;
+define('ADMIN_PATH', $root . '/core/admin/');
+define('ADMIN_URL', '/admin.php');
+define('APP_NAME', 'nncms');
+function cache_get($key) { return $GLOBALS['info']; }
+function group_access($gid, $access) { return true; }
+function user_read($uid) { return array('uid' => $uid, 'gid' => 1, 'password' => 'p'); }
+function _include($file) { return preg_match('#/html/(?:index|set_upgrade)\.html$#', $file) ? $file : $GLOBALS['blank']; }
+$_SESSION = $nnzs = array();
+$_SERVER['HTTP_HOST'] = 'site.example.com';
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+$_SERVER['lang'] = include $root . '/core/lang/zh_cn.php';
+$_SERVER['conf'] = $conf = array('cloud_api' => 'https://store.invalid/', 'auth_key' => str_repeat('k', 64), 'path' => './', 'url_rewrite_on' => 0, 'admin_entry' => 'admin.php', 'fast_api' => 1);
+App::set('conf', $conf);
+App::set('time', time());
+$known = static fn(string $cloud, array $more = array()): array => $more + array('checked_at' => time(), 'ok' => true, 'cloud_version' => $cloud, 'update_log_plain' => "修复 <img src=x onerror=alert(1)>\n第二行</script><script>x()</script>" . str_repeat('长', 200));
+$render = static function (string $page, int $gid, array $upgrade = array()) use ($root, $conf, $nnzs): string {
+    $version = '1.0.5';
+    $view = Cloud::updateView(Cloud::updateInfo(), $version);
+    $cms_update = $view;
+    $cloud_version = $view['cloud_version'] ?: $version;
+    $input = array('safe_token' => form_hidden('safe_token', 't'));
+    $upgrade += array('view' => $view, 'env' => array(array('key' => 'write', 'name' => '目录', 'state' => 'unknown', 'detail' => '<i>d</i>', 'items' => array('a/', 'b/'))), 'docker' => false,
+        'status' => array('running' => false, 'stage' => '', 'stage_text' => '', 'percent' => 0, 'reason_code' => '', 'message' => '', 'target_version' => '', 'repair' => false, 'started_at' => 0, 'updated_at' => 0, 'recovery' => array()));
+    ob_start();
+    include $root . "/core/admin/html/{$page}.html";
+    return (string)ob_get_clean();
+};
+$state = static fn(array $more): array => array('status' => $more + array('running' => false, 'stage' => 'failed', 'stage_text' => '升级失败', 'percent' => 100, 'reason_code' => 'download_failed', 'message' => "<b>第一行</b>\n第二行", 'target_version' => '1.0.6', 'repair' => false, 'started_at' => 1, 'updated_at' => 1, 'recovery' => array()));
+$out = array();
+foreach (array('never' => null, 'same' => $known('1.0.5'), 'newer' => $known('1.0.6'), 'older' => $known('1.0.4'), 'ten' => $known('1.0.10'), 'no package' => $known(''), 'migration' => $known('1.0.6', array('cms_has_db_migration' => true)), 'expired' => $known('1.0.6', array('checked_at' => time() - 21601))) as $name => $info) {
+    foreach (array('index', 'set_upgrade') as $page) $out[$page][$name] = $render($page, 1);
+    $out['sub'][$name] = $render('index', 2);
+    foreach (array(1, 2) as $gid) {
+        $GLOBALS['gid'] = $gid;
+        $items = App\Service\Admin\AdminMenuService::items('index', '', $conf, '1.0.5', Cloud::updateInfo()['cloud_version'] ?: '1.0.5', array(), 1);
+        $item = array_values(array_filter($items, static fn(array $it): bool => str_contains($it['anchor_open'] ?? '', '1=upgrade"')));
+        $out['menu'][$gid][$name] = array(count($item), $item[0]['visible'], str_contains($item[0]['badge'], ' d-none'), str_contains(App\Service\Admin\AdminMenuService::render($items, 'index', ''), 'data-upgrade-new'));
+    }
+}
+$info = $known('1.0.6');
+$out['page'] = array('failed' => $render('set_upgrade', 1, $state(array())), 'failed, updated since' => $render('set_upgrade', 1, $state(array('target_version' => '1.0.5'))), 'failed repair' => $render('set_upgrade', 1, $state(array('target_version' => '1.0.5', 'repair' => true))),
+    'running' => $render('set_upgrade', 1, $state(array('running' => true, 'stage' => 'applying', 'stage_text' => '正在替换程序文件', 'percent' => 70))), 'interrupted' => $render('set_upgrade', 1, $state(array('recovery' => array('1. 第一步', '2. 第二步')))), 'docker' => $render('set_upgrade', 1, array('docker' => true)));
+$out['fields'] = array_keys(Cloud::updateView(Cloud::updateInfo(), '1.0.5'));
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+PHP, $root);
+        // 元素的可见性看 class 里有没有 d-none；$tag 取出带某个属性的开标签
+        $tag = static function (string $html, string $attr): string { return preg_match('/<[a-z]+\b[^<>]*\s' . preg_quote($attr, '/') . '[^<>]*>/', $html, $m) === 1 ? $m[0] : ''; };
+        $shown = static function (string $html, string $attr) use ($tag): bool { propAssert($tag($html, $attr) !== '', "no element with {$attr}"); return !str_contains($tag($html, $attr), 'd-none'); };
+        $enabled = static fn(string $html, string $id): bool => !str_contains($tag($html, "id=\"{$id}\""), ' disabled');
+        $titles = array('never' => '尚未检查更新', 'same' => '当前已是最新版本', 'newer' => '发现新版本 v1.0.6', 'older' => '当前已是最新版本', 'ten' => '发现新版本 v1.0.10', 'no package' => '当前已是最新版本', 'migration' => '发现新版本 v1.0.6', 'expired' => '发现新版本 v1.0.6');
+        foreach ($titles as $name => $title) {
+            $new = str_starts_with($title, '发现');
+            foreach (array($got['index'][$name], $got['sub'][$name], $got['set_upgrade'][$name]) as $html) propAssert(str_contains($html, 'data-upgrade="title">' . $title . '<'), "{$name}: a page does not say {$title}");
+            $is(array(substr_count($got['index'][$name], 'data-upgrade-new'), $shown($got['index'][$name], 'data-upgrade-new'), $enabled($got['set_upgrade'][$name], 'upgradeStart')), array(2, $new, $new), "{$name}: upgrade hints on the dashboard, shown, upgrade button enabled");
+            $is(array($got['menu'][1][$name], $got['menu'][2][$name]), array(array(1, true, !$new, true), array(1, false, !$new, false)), "{$name}: the menu item of the super admin and of another admin: count, visible, badge hidden, rendered");
+            $is(array(str_contains($got['sub'][$name], 'data-upgrade-new'), str_contains($got['sub'][$name], '<script')), array(false, false), "{$name}: another admin gets an upgrade link or checks for updates");
+            $is($shown($got['set_upgrade'][$name], 'id="upgradeMigration"'), $name === 'migration', "{$name}: the migration has to be confirmed");
+            $is($enabled($got['set_upgrade'][$name], 'confirmRepair'), $name === 'same', "{$name}: a repair can be chosen");
+            foreach (array($got['index'][$name], $got['set_upgrade'][$name]) as $html) {
+                propAssert(preg_match('#<script id="nnUpgradeBoot" type="application/json">(.*?)</script>#s', $html, $m) === 1 && is_array($data = json_decode($m[1], true)), "{$name}: no data block");
+                $is($data['stale'], in_array($name, array('never', 'expired'), true), "{$name}: the browser is asked to check again");
+            }
+        }
+        foreach (array_merge($got['index'], $got['sub'], $got['set_upgrade'], $got['page']) as $html) {
+            preg_match_all('/<script\b([^>]*)>(.*?)<\/script>/s', $html, $m, PREG_SET_ORDER);
+            foreach ($m as $s) propAssert(str_contains($s[1], ' src="/static/js/') ? $s[2] === '' : str_contains($s[1], 'type="application/json"'), 'an inline script: ' . substr($s[0], 0, 200));
+            propAssert(!preg_match('/<img src=x|<[a-z][^<>]*\son[a-z]+\s*=|<i>d|<b>第一行/i', $html), 'text from the store or from a message became markup');
+        }
+        preg_match('/data-upgrade="summary">(.*?)<\/div>/s', $got['index']['newer'], $m);
+        $is(mb_strlen(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'UTF-8'), 121, 'the length of the summary on the dashboard');
+        propAssert(str_contains($got['set_upgrade']['newer'], str_repeat('长', 200)) && str_contains($tag($got['set_upgrade']['newer'], 'data-upgrade="log"'), 'white-space:pre-wrap'), 'the upgrade page cuts the log or loses its line breaks');
+        $page = $got['page'];
+        $is(array_map(static fn(string $html): array => array($shown($html, 'id="upgradeResult"'), $shown($html, 'id="upgradeProgress"'), $shown($html, 'id="upgradeInterrupted"'), $enabled($html, 'upgradeStart')), $page), array(
+            'failed' => array(true, false, false, true), 'failed, updated since' => array(false, false, false, true), 'failed repair' => array(true, false, false, true),
+            'running' => array(false, true, false, false), 'interrupted' => array(true, false, true, true), 'docker' => array(false, false, false, false),
+        ), 'the upgrade page: last failure, progress, interruption, upgrade button enabled');
+        propAssert(str_contains($page['failed'], '&lt;b&gt;第一行&lt;/b&gt;' . "\n第二行") && str_contains($page['interrupted'], "1. 第一步\n2. 第二步") && str_contains($page['interrupted'], '检测到上次升级中途中断') && str_contains($page['docker'], $status::DOCKER_NOTICE) && str_contains($page['failed'], '请先备份数据库') && str_contains($page['failed'], '>未检测<'), 'a message is missing on the upgrade page');
+    } finally {
+        rmdir_recusive($site);
+    }
+
+    // 11. 页面与脚本的约定：数据块的键、元素 id 和字段名两边一致；脚本只写文字，失败原因不用会自动消失的提示；商店的更新日志不解析成 HTML
+    $src = static fn(string $rel): string => (string)file_get_contents(APP_PATH . $rel);
+    list($checkJs, $upgradeJs) = array($src('static/js/admin/upgrade-check.js'), $src('static/js/admin/set-upgrade.js'));
+    foreach (array('index' => $checkJs, 'set_upgrade' => $checkJs . $upgradeJs) as $name => $js) {
+        $html = $src("core/admin/html/{$name}.html");
+        preg_match('#<script id="nnUpgradeBoot".*?</script>#s', $html, $m);
+        preg_match_all("/^    '(\w+)' => /m", $m[0], $keys);
+        preg_match_all('/\bboot\.(\w+)/', $js, $used);
+        list($keys, $used) = array($keys[1], array_values(array_unique($used[1])));
+        sort($keys);
+        sort($used);
+        $is($keys, $used, "{$name}.html: values in the data block and values the scripts read");
+        preg_match_all('/data-upgrade="(\w+)"/', $html, $m);
+        propAssert($m[1] !== array() && array_diff($m[1], $got['fields']) === array(), "{$name}.html shows fields that do not exist: " . $json($m[1]));
+        propAssert(strpos($html, 'upgrade-check.js?v=') > strpos($html, 'id="nnUpgradeBoot"') && !str_contains($html, 'xn_html_safe'), "{$name}.html loads the script before its data, or prints HTML from the store");
+    }
+    $html = $src('core/admin/html/set_upgrade.html');
+    preg_match_all("/\\$\\('#(\w+)'\\)/", $upgradeJs, $m);
+    propAssert(count(array_unique($m[1])) > 8, 'the element scan is broken');
+    foreach (array_unique($m[1]) as $id) $is(substr_count($html, "id=\"{$id}\""), 1, "elements with the id {$id}");
+    propAssert(!preg_match('/\.html\(|innerHTML|insertAdjacentHTML|document\.write|\beval\(|\.append\(|\$\.alert|showToast/', $checkJs . $upgradeJs), 'the upgrade scripts write HTML, or report failures in a popup that closes by itself');
+    foreach (array('core/admin/html/index.html' => 2, 'core/app/Service/Admin/AdminMenuService.php' => 1) as $rel => $count) $is(preg_match_all('/version_compare\((?:\(string\))?\$cloud_version, (?:\(string\))?\$version, \'>\'\)/', $src($rel)), $count, "version comparisons in {$rel}");
+    foreach (array_merge(glob(APP_PATH . 'core/admin/html/*.html'), glob(APP_PATH . 'core/admin/route/*.php'), glob(APP_PATH . 'core/app/Service/Admin/*.php')) as $f) {
+        propAssert(!preg_match('/\$cloud_version\s*!=|!=\s*\$cloud_version/', (string)file_get_contents($f)), basename($f) . ' takes any other version for a new one');
+    }
+    propAssert(preg_match('/^env\[NNCMS_DEPLOY\] = docker$/m', $src('docker/www.conf')) === 1 && !str_contains($src('core/app/Service/System/UpgradeStatusService.php'), '.dockerenv'), 'the image does not say that it is a Docker deployment');
 });
 
 echo "\n";

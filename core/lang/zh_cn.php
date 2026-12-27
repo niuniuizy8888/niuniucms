@@ -351,7 +351,7 @@ return array(
     'api_rep' => 'API替换',
     'token_err' => 'Token错误',
     'upgrading' => '正在升级，请勿刷新页面&nbsp;&nbsp;<i class="icon icon-refresh icon-spin"></i>',
-    'online_upgrade' => '在线升级',
+    'online_upgrade' => '系统升级',
     'upgrade_failed' => '升级失败',
     'current_version' => '当前版本',
     'official_version' => '官方版本',

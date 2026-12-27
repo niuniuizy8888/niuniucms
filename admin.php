@@ -67,9 +67,8 @@ if (!$isLoginEntry && 'login' !== param(1, '')) {
 $cacheOnly = TRUE;
 $nnzs=\App\Service\System\CloudOpsService::niuniuzsCodes($cacheOnly);
 $version=$conf['version'];
-$rescode=\App\Service\System\CloudOpsService::codes($cacheOnly);
-$cloud_version=is_array($rescode) ? ($rescode['cloud_version']??$version) : $version;
-$update_log=is_array($rescode) ? ($rescode['update_log']??'') : '';
+// 有没有新版本只看上次检查的结果（只读缓存，这里同样绝不出网）；结果过期时由首页和「系统升级」页在浏览器里异步刷新
+$cloud_version=\App\Service\System\CloudOpsService::updateInfo()['cloud_version'] ?: $version;
 $route = param(0, 'index');
 $route_map = array(
     'index' => 'index.php',

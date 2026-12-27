@@ -154,7 +154,7 @@
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>上传限制</span><span class="info-val"><?php echo xn_h($info['upload_max_filesize'] ?? ''); ?></span></div>
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>内存限制</span><span class="info-val"><?php echo xn_h($info['memory_limit'] ?? ''); ?></span></div>
                             <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>磁盘可用</span><span class="info-val"><?php echo xn_h($stat['disk_free_space'] ?? ''); ?></span></div>
-                            <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>系统版本</span><span class="info-val">v<?php echo xn_h($version);?><?php if(1 === intval($gid) && isset($cloud_version) && $cloud_version != $version){ ?> <span class="badge bg-warning">v<?php echo xn_h($cloud_version);?> 可升级</span><?php } ?></span></div>
+                            <div class="info-row"><span class="info-key"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>系统版本</span><span class="info-val">v<?php echo xn_h($version);?><?php if (1 === intval($gid)) { ?> <a href="<?php echo url('set-upgrade', '', TRUE);?>" class="badge bg-warning<?php echo version_compare($cloud_version, $version, '>') ? '' : ' d-none';?>" data-upgrade-new>v<span data-upgrade="cloud_version"><?php echo xn_h($cloud_version);?></span> 可升级</a><?php } ?></span></div>
                         </div>
                     </div>
                 </div>
@@ -253,10 +253,12 @@
                         <?php } } ?>
                         <div class="notice-item">
                             <div class="notice-icon info"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></div>
-                            <div>
-                                <div class="notice-title">系统版本 v<?php echo xn_h($version);?><?php if (isset($cloud_version) && $cloud_version != $version) { ?> · 云端 v<?php echo xn_h($cloud_version);?><?php } ?></div>
-                                <div class="notice-desc"><?php echo !empty($update_log) ? htmlspecialchars((string)$update_log, ENT_QUOTES, 'UTF-8') : '当前为最新稳定版本，可前往「系统升级」查看云端动态。'; ?></div>
+                            <div style="min-width:0;">
+                                <div class="notice-title">系统版本 v<?php echo xn_h($version);?> · <span data-upgrade="title"><?php echo xn_h($cms_update['title']);?></span></div>
+                                <div class="notice-desc" data-upgrade="note"><?php echo xn_h($cms_update['note']);?></div>
+                                <div class="notice-desc" data-upgrade="summary"><?php echo xn_h($cms_update['summary']);?></div>
                             </div>
+                            <?php if (1 === intval($gid)) { ?><a href="<?php echo url('set-upgrade', '', TRUE);?>" class="btn btn-sm btn-outline-primary ms-auto flex-shrink-0<?php echo version_compare($cloud_version, $version, '>') ? '' : ' d-none';?>" data-upgrade-new>去升级</a><?php } ?>
                         </div>
                     </div>
                 </div>
@@ -266,3 +268,10 @@
     </div>
 </div>
 <?php include _include(ADMIN_PATH.'html/foot.html');?>
+<?php if (1 === intval($gid)) { ?>
+<script id="nnUpgradeBoot" type="application/json"><?php echo json_encode(array(
+    'stale' => $cms_update['stale'],
+    'check_url' => url('set-upgrade', array('op' => 'check'), TRUE),
+), JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_UNESCAPED_UNICODE); ?></script>
+<script src="/static/js/admin/upgrade-check.js?v=<?php echo filemtime(APP_PATH.'static/js/admin/upgrade-check.js');?>"></script>
+<?php } ?>

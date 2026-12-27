@@ -47,7 +47,7 @@ class AdminMenuService
     /**
      * 构建菜单项（active/visible 在此解析为终值；经事件过滤后返回）
      */
-    public static function items($route, $action, $conf, $version, $cloud_version, $nnzs, $uid)
+    public static function items($route, $action, $conf, $version, $cloud_version, $nnzs, $uid): array
     {
         $items = array();
 
@@ -258,17 +258,20 @@ class AdminMenuService
             'visible' => ($conf['fast_api'] == 0),
         );
 
-        // 在线升级（条件显示：$version != $cloud_version）
+        // 在线升级：超级管理员一直看得到（其他管理员由 filterItemsByAccess 隐藏），有新版本时亮起徽标。
+        // 徽标没亮也输出、只是藏着：upgrade-check.js 查到新版本后直接点亮，不用刷新页面
+        $hasUpgrade = version_compare((string)$cloud_version, (string)$version, '>');
         $items[] = array(
             'blank' => true,
-            'comment' => '<!-- 在线升级（条件显示）-->',
+            'comment' => '<!-- 在线升级 -->',
             'li_class' => 'slide',
             'anchor_open' => '<a class="side-menu__item has-link" href="' . url('set-upgrade', '', TRUE) . '" data-label="' . lang('online_upgrade') . '">',
             'icon' => '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
             'label' => lang('online_upgrade'),
+            'badge' => '<span class="badge bg-danger side-badge' . ($hasUpgrade ? '' : ' d-none') . '" data-upgrade-new>新</span>',
             'li_pre' => '            ',
             'tail_ws' => '            ',
-            'visible' => ($version != $cloud_version),
+            'visible' => true,
         );
 
         // 替换信息（条件显示：$nnzs['replist'] 计数 > 0，带徽标）

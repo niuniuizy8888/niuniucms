@@ -1408,6 +1408,10 @@ html[data-theme="dark"] .api-slim-bar { background: #1c2534; }
 .btn-outline-primary:hover { background: var(--nn-primary); color: #fff; border-color: var(--nn-primary); }
 .bg-light { background: var(--nn-bg-alt) !important; color: var(--nn-text-secondary); }
 html[data-theme="dark"] .bg-light { background: #1a2231 !important; }
+html[data-theme="dark"] .alert-success { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.25); }
+html[data-theme="dark"] .alert-danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.3); }
+html[data-theme="dark"] .alert-warning { color: #fcd34d; border-color: rgba(251, 191, 36, 0.25); }
+html[data-theme="dark"] .alert-info { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.25); }
 html[data-theme="dark"] .alert-light { background: #1a2231 !important; color: var(--nn-text-secondary) !important; border-color: var(--nn-border) !important; }
 .clickable { cursor: pointer; }
 .checkall { cursor: pointer; }

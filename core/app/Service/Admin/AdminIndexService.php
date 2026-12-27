@@ -159,7 +159,7 @@ class AdminIndexService
      *
      * @param object $db      数据库驱动（PdoDriver），仅取 ->version() 展示
      * @param array  $runtime runtime_init() 的全局计数（读 users 键，缺省 0）
-     * @return array {header, recent, trend, partial_failed, info(环境项), stat(站点计数)}
+     * @return array {header, cms_update(有没有新版本，只读缓存), recent, trend, partial_failed, info(环境项), stat(站点计数)}
      */
     public static function dashboardPage($db, array $runtime): array
     {
@@ -184,6 +184,7 @@ class AdminIndexService
             'header' => array(
                 'title' => lang('admin_page'),
             ),
+            'cms_update' => \App\Service\System\CloudOpsService::updateView(\App\Service\System\CloudOpsService::updateInfo(), (string)(_SERVER('conf')['version'] ?? '')),
             'recent' => $recent,
             'trend' => $trend,
             'partial_failed' => ($trendPartial || $recentPartial),

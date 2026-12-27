@@ -143,54 +143,84 @@ class SetManageService
     }
 
     /**
-     * 「设置 → 系统升级」页数据装配（GET）：版本显示值现查商店（CloudOpsService::cloudVersionFresh 忽略 600s 缓存），
-     * 取不到（商店不可达 / cloud_api 未配置 = null）才沿用路由传入的 $cloudVersion。
-     * 原因见方法内注释：缓存冷时路由层会拿本站版本兜底，直接把本站版本当「云端版本」显示并写回线上 config。
-     * @param int    $uid           当前管理员 uid（签发场景令牌 admin_set_upgrade）
-     * @param string $cloudVersion  路由层带来的云端版本号（兜底展示值）
-     * @return array {header:{title:'系统升级'}, input:{safe_token: form_hidden HTML, upgrade: form_radio HTML}}
+     * 「设置 → 系统升级」页数据装配（GET）。只读缓存和本地文件，不联网：商店连不上时页面一样能马上打开，
+     * 检查结果过期时由 upgrade-check.js 在页面打开后异步刷新（见 upgradeCheck）。
+     * @param int    $uid     当前管理员 uid（签发场景令牌 admin_set_upgrade）
+     * @param string $version 当前版本
+     * @param array  $conf    站点配置
+     * @return array {header:{title}, input:{safe_token: form_hidden HTML}, upgrade:{view, env, status, docker}}
      */
-    public static function upgradePage(int $uid, string $cloudVersion): array
+    public static function upgradePage(int $uid, string $version, array $conf): array
     {
-        // 升级页显示的"云端版本"必须以商店**当下自陈**为准：入口只读 600s 缓存（F-01 加固），
-        // 缓存冷时 route 层会拿本站当前版本兜底 ⇒ 页面会显示"升级到云端版本 <本站版本>"
-        // 并把该值写回线上 config（升级后版本不前进）。取不到（商店不可达）则沿用原值。
-        $fresh = \App\Service\System\CloudOpsService::cloudVersionFresh();
-        if (is_string($fresh) && '' !== $fresh) $cloudVersion = $fresh;
+        $info = \App\Service\System\CloudOpsService::updateInfo();
         return array(
             'header' => array(
                 'title' => '系统升级',
             ),
             'input' => array(
                 'safe_token' => form_hidden('safe_token', bull_token_set($uid, 'admin_set_upgrade')),
-                'upgrade' => form_radio('type', array('1' => '升级到云端版本 ' . $cloudVersion), 1),
+            ),
+            'upgrade' => array(
+                'view' => \App\Service\System\CloudOpsService::updateView($info, $version),
+                'env' => \App\Service\System\UpgradeStatusService::environment($conf, $info),
+                'status' => \App\Service\System\UpgradeStatusService::overview((string)$conf['cache_path'], APP_PATH),
+                'docker' => \App\Service\System\UpgradeStatusService::dockerDeploy(),
             ),
         );
     }
 
     /**
-     * 执行系统升级（POST）：verifyToken(admin_set_upgrade) → 版本再次现查商店 → SystemMaintenanceService::upgrade()。
-     * 失败口径：底层 success=false 时 `message(-1, msg)` 直接输出提示页并 exit（本方法不返回）；
-     * 成功返回 jump() 生成的「3 秒后跳回升级页」消息（外链会先经 UrlSafetyService 确认页）。
-     * ⚠ 实际升级由 CloudOpsService::updateDown 落盘（下载 + copy_recusive 覆盖 + 版本号写入），属高危写操作，
-     *   权限位 manageset 在路由层把守（本层只有 CSRF 场景令牌这一道）。
-     * @param int    $uid           当前管理员 uid
-     * @param string $cloudVersion  期望升级到的版本号（本层会用现查结果覆盖）
-     * @param string $cachePath     编译产物目录（升级后强制清理）
-     * @return array {code: 0, message: string} 仅在成功路径到达
+     * 检查有没有新版本（GET set-upgrade&op=check）。上次的结果没过期时直接返回它，$force=true 时一定问一次商店。
+     * @return array {code:0, message, update: CloudOpsService::updateView(), env: UpgradeStatusService::environment()}
      */
-    public static function upgrade(int $uid, string $cloudVersion, string $cachePath): array
+    public static function upgradeCheck(bool $force, string $version, array $conf): array
+    {
+        $info = \App\Service\System\CloudOpsService::checkUpdate($force);
+        return array(
+            'code' => 0,
+            'message' => '',
+            'update' => \App\Service\System\CloudOpsService::updateView($info, $version),
+            'env' => \App\Service\System\UpgradeStatusService::environment($conf, $info),
+        );
+    }
+
+    /** 升级进度、锁和中断状态（GET set-upgrade&op=status）。@return array {code:0} + UpgradeStatusService::overview() */
+    public static function upgradeStatus(string $cachePath): array
+    {
+        return array('code' => 0) + \App\Service\System\UpgradeStatusService::overview($cachePath, APP_PATH);
+    }
+
+    /**
+     * 执行系统升级（POST）：校验场景令牌 → 向商店确认当下的版本和下载地址 → SystemMaintenanceService::upgrade()。
+     * 仅超级管理员可执行，由路由层把守。覆盖全站程序文件，属高危写操作。
+     * @param int    $uid       当前管理员 uid
+     * @param string $cachePath 编译产物目录（升级后强制清理）
+     * @param array  $options   repair / confirm_migration / on_locked，含义见 CloudOpsService::updateDown()
+     * @return array {code, message, extra:{reason_code, blocked}} code=0 成功；失败时 message 是可直接展示的多行说明
+     */
+    public static function upgrade(int $uid, string $cachePath, array $options = array()): array
     {
         self::verifyToken($uid, 'admin_set_upgrade');
-        // 同 upgradePage：POST 路径也要先向商店确认版本，避免把缓存里的旧版本/本站版本
-        // 当成"要升级到的版本"写进审计与配置（updateDown 内另有"按包内自陈版本记录"的第二道闸）
-        $fresh = \App\Service\System\CloudOpsService::cloudVersionFresh();
-        if (is_string($fresh) && '' !== $fresh) $cloudVersion = $fresh;
-        $result = SystemMaintenanceService::upgrade($cloudVersion, $cachePath);
-        if (empty($result['success'])) {
-            return array('code' => -1, 'message' => $result['msg']);
+        $refused = null;
+        if (\App\Service\System\UpgradeStatusService::dockerDeploy()) {
+            $refused = array('success' => false, 'msg' => \App\Service\System\UpgradeStatusService::DOCKER_NOTICE . '。站点文件没有改动。', 'reason_code' => 'preflight_blocked', 'blocked' => array());
+        } elseif ('' === \App\Service\System\CloudOpsService::storeBase()) {
+            $refused = SystemMaintenanceService::upgradeFailure('', 'store_unconfigured', array());
+        } else {
+            // 页面上的版本可能是几小时前查到的：升级到哪个版本、从哪里下载，一律以商店此刻的回答为准
+            $info = \App\Service\System\CloudOpsService::checkUpdate(true);
+            if (!$info['ok']) {
+                $refused = SystemMaintenanceService::upgradeFailure('', 'download_failed', array(), '商店暂时连不上');
+            } elseif ('' === $info['cloud_version'] || '' === $info['down_path']) {
+                $refused = SystemMaintenanceService::upgradeFailure('', 'down_path_missing', array());
+            }
         }
-        return array('code' => 0, 'message' => jump($result['msg'], url('set-upgrade', array(), TRUE), 3));
+        $result = $refused ?? SystemMaintenanceService::upgrade($info['cloud_version'], $cachePath, array('down_path' => $info['down_path']) + $options);
+        $extra = array('reason_code' => $result['reason_code'], 'blocked' => $result['blocked']);
+        if (empty($result['success'])) {
+            return array('code' => -1, 'message' => $result['msg'], 'extra' => $extra);
+        }
+        return array('code' => 0, 'message' => jump($result['msg'], url('set-upgrade', array(), TRUE), 3), 'extra' => $extra);
     }
 
     /**

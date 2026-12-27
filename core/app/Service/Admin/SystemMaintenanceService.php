@@ -44,53 +44,59 @@ class SystemMaintenanceService
     }
 
     /**
-     * 升级失败的返回值。$finishError 非空 = 新程序文件已就位、只是收尾没完成：须清数据与整页缓存，避免新代码读旧缓存；
-     * 空串 = 部署前中止或已回滚，缓存仍与现有程序匹配，不动。
-     * @return array{success:bool, msg:string}
+     * 升级失败的返回值。$finishError 非空 = 站点文件已经改动、只是没有完整收尾：须清数据与整页缓存，避免新代码读旧缓存；
+     * 空串 = 部署前中止或已回滚，缓存仍与现有程序匹配，不动，说明文字由原因码得出（不读、也不回显 upgrade_error 日志）。
+     * @param ?string $reasonCode 原因码；null = 取 CloudOpsService 记录的最近一次升级失败
+     * @param ?array  $blocked    有问题的相对路径；null 同上
+     * @param string  $detail     给了 $reasonCode 时的补充说明，如「商店连不上」
+     * @return array{success:bool, msg:string, reason_code:string, blocked:array}
      */
-    public static function upgradeFailure(string $finishError): array
+    public static function upgradeFailure(string $finishError, ?string $reasonCode = null, ?array $blocked = null, string $detail = ''): array
     {
+        if (null === $reasonCode) $detail = \App\Service\System\CloudOpsService::upgradeFailureDetail();
+        $reasonCode = $reasonCode ?? \App\Service\System\CloudOpsService::upgradeFailureCode();
+        $blocked = $blocked ?? \App\Service\System\CloudOpsService::upgradeBlockedPaths();
         if ('' !== $finishError) {
-            cache_truncate();
-            function_exists('page_cache_bump') and page_cache_bump(TRUE);
-            return array('success' => false, 'msg' => $finishError);
+            self::clearCachesAfterUpgrade();
+        } else {
+            $finishError = \App\Service\System\UpgradeStatusService::failureText($reasonCode, $blocked, $detail);
         }
-        // 注：失败原因不止"下载/解压"——站点内存在非 www 属主/不可写文件时，
-        // 升级会**预检中止或覆盖不完整**（旧实现静默跳过＝升级假成功）。文案里给出排查方向，
-        // 细节见 runtime/log 的 upgrade_error（xn_log 恒落盘通道）。
-        return array('success' => false, 'msg' => '升级失败：更新包下载/解压失败，或站点内有文件不可写（属主/权限）导致覆盖不完整'
-            . '——详见 runtime/log 下的 upgrade_error，可执行 chown -R www:www 站点根后重试');
+        return array('success' => false, 'msg' => $finishError, 'reason_code' => $reasonCode, 'blocked' => $blocked);
+    }
+
+    /** 清掉全部缓存，只留下刚查到的版本信息：没有它，升级后的页面会先显示「尚未检查更新」 */
+    private static function clearCachesAfterUpgrade(): void
+    {
+        $checked = \App\Service\System\CloudOpsService::updateInfo();
+        cache_truncate();
+        \App\Service\System\CloudOpsService::storeUpdateInfo($checked);
+        function_exists('page_cache_bump') and page_cache_bump(TRUE);
     }
 
     /**
-     * 系统升级执行体（门禁在 SetManageService::upgrade：CSRF 场景 'admin_set_upgrade' + manageset；
-     * 版本由该层以 cloudVersionFresh() 现查后传入）。
-     * 升级包地址只认云端 down_path 并经 cloudUrl() 归一（旧键名不再兜底）；cloud_api 未配置 =
-     * fail-closed message(-1)。成功路径：CloudOpsService::updateDown → 全套缓存清理（同 clearCache 语义）
-     * → 审计记「config.php 实际回读版本」（updateDown 以包内自陈版本落盘，与传入值可能不同）。
+     * 系统升级执行体（门禁在 SetManageService::upgrade：CSRF 场景 'admin_set_upgrade' + 仅超级管理员）。
+     * 升级包地址只认商店 api.php 给的 down_path 并经 cloudUrl() 归一；没有配置商店或商店没有可用的包时直接失败。
+     * 成功路径：CloudOpsService::updateDown → 全套缓存清理（同 clearCache 语义）
+     * → 审计记「config.php 实际回读版本」（updateDown 以包内自陈版本落盘）；失败也记审计，带原因码。
      * @param string $cloud_version 期望升级到的版本号（调用层已现查刷新）
      * @param string $cache_path 编译产物目录（升级后强制清理）
-     * @return array{success:bool, msg:string} success=false 附排查方向（权限/属主不可写是常见根因，细节在 upgrade_error 日志）
+     * @param array $options down_path (string) 调用层现查到的升级包地址，不给则取 code 缓存里的；其余原样传给 updateDown()
+     * @return array{success:bool, msg:string, reason_code:string, blocked:array} 失败时 msg 是由原因码得来的说明，细节在 upgrade_error 日志
      */
-    public static function upgrade(string $cloud_version, string $cache_path): array
+    public static function upgrade(string $cloud_version, string $cache_path, array $options = array()): array
     {
         global $runtime;
-        $down_meta = \App\Service\System\CloudOpsService::codes();
-        if (!is_array($down_meta)) {
-            return array('success' => false, 'msg' => '未配置云端地址（cloud_api），无法获取升级包');
+        $failed = static function (array $result) use ($cloud_version): array {
+            admin_audit_log('system_upgrade_failed', array('requested_version' => $cloud_version, 'reason_code' => $result['reason_code']));
+            return $result;
+        };
+        if ('' === \App\Service\System\CloudOpsService::storeBase()) return $failed(self::upgradeFailure('', 'store_unconfigured', array()));
+        $down_path = \App\Service\System\CloudOpsService::cloudUrl($options['down_path'] ?? (\App\Service\System\CloudOpsService::cloudPayload()['down_path'] ?? ''));
+        if ('' === $down_path) return $failed(self::upgradeFailure('', 'down_path_missing', array()));
+        if (!\App\Service\System\CloudOpsService::updateDown($down_path, $cloud_version, $options)) {
+            return $failed(self::upgradeFailure(\App\Service\System\CloudOpsService::upgradeFinishError()));
         }
-        $down_path = (!empty($down_meta['down_path']) && is_string($down_meta['down_path']))
-            ? \App\Service\System\CloudOpsService::cloudUrl($down_meta['down_path'])
-            : '';
-        if ('' === $down_path) {
-            return array('success' => false, 'msg' => '未获取到升级包地址（商店 api.php 未提供 down_path）');
-        }
-        $r = \App\Service\System\CloudOpsService::updateDown($down_path, $cloud_version);
-        if (false === $r) {
-            return self::upgradeFailure(\App\Service\System\CloudOpsService::upgradeFinishError());
-        }
-        cache_truncate();
-        function_exists('page_cache_bump') and page_cache_bump(TRUE);
+        self::clearCachesAfterUpgrade();
         $runtime = NULL;
         $g_website = kv_cache_get('website');
         if (!is_array($g_website)) $g_website = array();
@@ -107,8 +113,8 @@ class SystemMaintenanceService
                 $applied = $mV[1];
             }
         }
-        admin_audit_log('system_upgrade', array('version' => $applied, 'requested_version' => $cloud_version));
-        return array('success' => true, 'msg' => '更新版本成功');
+        admin_audit_log('system_upgrade', array('version' => $applied, 'requested_version' => $cloud_version, 'repair' => intval(!empty($options['repair']))));
+        return array('success' => true, 'msg' => '更新版本成功', 'reason_code' => '', 'blocked' => array());
     }
 
     /**

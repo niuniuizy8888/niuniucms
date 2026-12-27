@@ -19,11 +19,13 @@ class UpgradeDeployService
      *  - backup_dir (string): 自定义备份目录；默认落在 $destRoot/runtime/backup/upgrade_tx_<ts>_<hex>
      *  - exclude_prefixes (string[]): 跳过的相对前缀（如 data/、upload/、runtime/cache/）
      *  - exclude_files (string[]): 跳过的相对文件路径（大小写不敏感）
-     *  - keep_backup (bool): 提交后是否保留备份目录，默认 false
+     *  - keep_backup (bool): 提交后是否保留备份目录，默认 false；中途失败但已完整回滚时站点与发布前一致，备份照样删除
      *  - min_free_multiplier (float): 磁盘剩余空间倍数阈值，默认 2.0（<=0 关闭检查）
      *  - before_write (?callable): 每文件写入前回调 function(string $rel, int $index): void（供测试注入故障）
      *
-     * @return array{ok:bool,stage:string,files?:int,created_dirs?:int,applied?:int,rolled_back?:int,rollback_errors?:array,blocked?:array,blocked_count?:int,backup_dir?:string,error?:string}
+     * 失败时 blocked 是有问题的相对路径；预检失败另有 disk：true = 磁盘空间不足。
+     *
+     * @return array{ok:bool,stage:string,files?:int,created_dirs?:int,applied?:int,rolled_back?:int,rollback_errors?:array,blocked?:array,blocked_count?:int,disk?:bool,backup_dir?:string,error?:string}
      */
     public static function applyDirectory(string $stageDir, string $destRoot, array $options = array()): array
     {
@@ -85,6 +87,7 @@ class UpgradeDeployService
                 'error' => (string)$pre['error'],
                 'blocked' => (array)($pre['blocked'] ?? array()),
                 'blocked_count' => (int)($pre['blocked_count'] ?? 0),
+                'disk' => !empty($pre['disk']),
             );
         }
 
@@ -98,9 +101,10 @@ class UpgradeDeployService
         $createdDirSet = array();
         self::writeJournal($backupDir, 'applying', $files, $applied);
 
+        $current = '';
         try {
             foreach ($files as $idx => $item) {
-                $rel = (string)$item['rel'];
+                $rel = $current = (string)$item['rel'];
                 $src = (string)$item['src'];
                 $srcSize = (int)$item['size'];
                 $target = $destReal . '/' . $rel;
@@ -147,6 +151,7 @@ class UpgradeDeployService
             }
 
             foreach ($deleteFiles as $dIdx => $delRel) {
+                $current = $delRel;
                 $target = $destReal . '/' . $delRel;
                 if (!is_file($target)) continue;
                 if ($beforeWrite !== null) {
@@ -187,15 +192,16 @@ class UpgradeDeployService
                 }
             }
         } catch (\Throwable $e) {
-            $rb = self::rollback($applied, $createdDirs, $backupDir, $keepBackup);
+            $rb = self::rollback($applied, $createdDirs, $backupDir);
             return array(
                 'ok' => false,
                 'stage' => 'apply',
                 'error' => $e->getMessage(),
+                'blocked' => $current === '' ? array() : array($current),
                 'applied' => count($applied),
                 'rolled_back' => (int)$rb['rolled_back'],
                 'rollback_errors' => (array)$rb['errors'],
-                'backup_dir' => (empty($rb['errors']) && !$keepBackup) ? '' : $backupDir,
+                'backup_dir' => empty($rb['errors']) ? '' : $backupDir,
             );
         }
 
@@ -321,101 +327,90 @@ class UpgradeDeployService
     }
 
     /**
+     * 单个文件能不能写入（或删除）。发布前的预检和「系统升级」页的环境检查共用这一套判定，两处结论不会不同。
+     *
+     * @param string $destRoot 站点根目录
+     * @param string $rel      相对站点根的文件路径
+     * @param bool   $delete   true = 检查能否删除
+     * @return string 空串 = 可以；否则为原因
+     */
+    public static function fileBlockReason(string $destRoot, string $rel, bool $delete = false): string
+    {
+        if ($rel === '' || $rel[0] === '/' || str_contains($rel, ':') || str_contains($rel, "\0")) {
+            return $delete ? '删除路径非法' : '路径非法';
+        }
+        $cursor = rtrim(str_replace('\\', '/', $destRoot), '/');
+        $segments = explode('/', $rel);
+        foreach ($segments as $i => $seg) {
+            if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) return '非法路径段';
+            $cursor .= '/' . $seg;
+            if (is_link($cursor)) return $delete ? '待删目标含符号链接' : '目标含符号链接';
+            if (!$delete && $i < count($segments) - 1 && is_file($cursor)) return '父路径与现有文件冲突';
+        }
+        if ($delete) {
+            // Linux / macOS 上能不能删文件只看所在目录可不可写，与文件自身权限无关；Windows 上只读文件会先改权限再删
+            $locked = is_file($cursor) && !is_writable(dirname($cursor)) && (DIRECTORY_SEPARATOR !== '\\' || !is_writable($cursor));
+            return $locked ? '待删文件所在目录不可写' : '';
+        }
+        if (is_dir($cursor)) return '目标为同名目录';
+        if (is_file($cursor)) {
+            return (is_writable(dirname($cursor)) || is_writable($cursor)) ? '' : '文件及父目录不可写';
+        }
+        return self::directoryBlockReason($destRoot, dirname($rel) === '.' ? '' : dirname($rel)) === '' ? '' : '目标目录不可写';
+    }
+
+    /**
+     * 目录里能不能新建文件；目录还不存在时看最近的已有上级。
+     *
+     * @param string $destRoot 站点根目录
+     * @param string $rel      相对站点根的目录；空串 = 站点根
+     * @return string 空串 = 可以；否则为原因
+     */
+    public static function directoryBlockReason(string $destRoot, string $rel): string
+    {
+        $destRoot = rtrim(str_replace('\\', '/', $destRoot), '/');
+        $cursor = $destRoot;
+        foreach (array_filter(explode('/', $rel), 'strlen') as $seg) {
+            $cursor .= '/' . $seg;
+            if (is_link($cursor)) return '目标含符号链接';
+            if (is_file($cursor)) return '父路径与现有文件冲突';
+        }
+        $dir = self::nearestExistingDir($destRoot, $cursor);
+        return ($dir !== '' && is_writable($dir)) ? '' : '目录不可写';
+    }
+
+    /** 目录所在磁盘的剩余字节数；查不到（主机禁用了 disk_free_space 等）时为 null */
+    public static function diskFree(string $dir): ?float
+    {
+        if (!function_exists('disk_free_space')) return null;
+        $free = @disk_free_space($dir);
+        return $free === false ? null : (float)$free;
+    }
+
+    /** 剩余空间够不够。@return string pass 够 / fail 不够 / unknown 查不到剩余空间 */
+    public static function diskState(?float $free, float $need): string
+    {
+        if ($free === null) return 'unknown';
+        return $free < $need ? 'fail' : 'pass';
+    }
+
+    /**
      * 全量发布前预检：路径归属、目标路径无符号链接、全量可写性、剩余磁盘空间、备份目录可写。
      *
-     * @return array{ok:bool,error?:string,blocked?:array,blocked_count?:int}
+     * @return array{ok:bool,error?:string,blocked?:array,blocked_count?:int,disk?:bool}
      */
     private static function preflight(string $destReal, array $files, int $totalBytes, string $backupDir, float $freeMultiplier, array $deleteFiles = array()): array
     {
         $blocked = array();
         $blockedCount = 0;
-
-        foreach ($files as $item) {
-            $rel = (string)$item['rel'];
-            if ($rel === '' || $rel[0] === '/' || str_contains($rel, ':') || str_contains($rel, "\0")) {
-                $blockedCount++;
-                if (count($blocked) < 20) $blocked[] = $rel . '（路径非法）';
-                continue;
-            }
-            $segments = explode('/', $rel);
-            $cursor = $destReal;
-            $segFailed = false;
-            foreach ($segments as $i => $seg) {
-                if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $rel . '（非法路径段）';
-                    $segFailed = true;
-                    break;
-                }
-                $cursor .= '/' . $seg;
-                if (is_link($cursor)) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $rel . '（目标含符号链接）';
-                    $segFailed = true;
-                    break;
-                }
-                $isLast = ($i === count($segments) - 1);
-                if (!$isLast && is_file($cursor)) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $rel . '（父路径与现有文件冲突）';
-                    $segFailed = true;
-                    break;
-                }
-            }
-            if ($segFailed) continue;
-
-            $target = $destReal . '/' . $rel;
-            if (is_dir($target)) {
-                $blockedCount++;
-                if (count($blocked) < 20) $blocked[] = $rel . '（目标为同名目录）';
-                continue;
-            }
-            $parentDir = dirname($target);
-            if (is_file($target)) {
-                if (!is_writable($parentDir) && !is_writable($target)) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $rel . '（文件及父目录不可写）';
-                }
-            } else {
-                $ancestor = self::nearestExistingDir($destReal, $parentDir);
-                if ($ancestor === '' || !is_writable($ancestor)) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $rel . '（目标目录不可写）';
-                }
-            }
-        }
-
-        foreach ($deleteFiles as $delRel) {
-            if ($delRel === '' || $delRel[0] === '/' || str_contains($delRel, ':') || str_contains($delRel, "\0")) {
-                $blockedCount++;
-                if (count($blocked) < 20) $blocked[] = $delRel . '（删除路径非法）';
-                continue;
-            }
-            $segments = explode('/', $delRel);
-            $cursor = $destReal;
-            $segFailed = false;
-            foreach ($segments as $seg) {
-                if ($seg === '' || $seg === '.' || $seg === '..' || rtrim($seg, '. ') !== $seg) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $delRel . '（非法路径段）';
-                    $segFailed = true;
-                    break;
-                }
-                $cursor .= '/' . $seg;
-                if (is_link($cursor)) {
-                    $blockedCount++;
-                    if (count($blocked) < 20) $blocked[] = $delRel . '（待删目标含符号链接）';
-                    $segFailed = true;
-                    break;
-                }
-            }
-            if ($segFailed) continue;
-            $delTarget = $destReal . '/' . $delRel;
-            // Linux / macOS 上能不能删文件只看所在目录可不可写，与文件自身权限无关；Windows 上只读文件会先改权限再删
-            if (is_file($delTarget) && (DIRECTORY_SEPARATOR !== '\\' ? !is_writable(dirname($delTarget)) : (!is_writable(dirname($delTarget)) && !is_writable($delTarget)))) {
-                $blockedCount++;
-                if (count($blocked) < 20) $blocked[] = $delRel . '（待删文件所在目录不可写）';
-            }
+        $paths = array();
+        foreach ($files as $item) $paths[] = array((string)$item['rel'], false);
+        foreach ($deleteFiles as $delRel) $paths[] = array((string)$delRel, true);
+        foreach ($paths as list($rel, $delete)) {
+            $reason = self::fileBlockReason($destReal, $rel, $delete);
+            if ($reason === '') continue;
+            $blockedCount++;
+            if (count($blocked) < 20) $blocked[] = $rel . '（' . $reason . '）';
         }
 
         if ($blockedCount > 0) {
@@ -427,33 +422,75 @@ class UpgradeDeployService
             );
         }
 
-        if ($freeMultiplier > 0 && $totalBytes > 0 && function_exists('disk_free_space')) {
-            $free = @disk_free_space($destReal);
+        if ($freeMultiplier > 0 && $totalBytes > 0) {
+            $free = self::diskFree($destReal);
             $need = (int)ceil($totalBytes * $freeMultiplier);
-            if ($free !== false && (float)$free < (float)$need) {
+            if (self::diskState($free, $need) === 'fail') {
                 return array(
                     'ok' => false,
                     'error' => sprintf('磁盘可用空间不足（需约 %d 字节，当前可用 %d 字节）', $need, (int)$free),
-                    'blocked' => array(),
-                    'blocked_count' => 0,
+                    'disk' => true,
                 );
             }
         }
 
+        // 提示里只写相对路径：这段文字会显示在后台
+        $backupRel = str_starts_with($backupDir, $destReal . '/') ? substr($backupDir, strlen($destReal) + 1) : basename($backupDir);
         $createdHere = false;
         if (!is_dir($backupDir)) {
             if (!@mkdir($backupDir, 0755, true)) {
-                return array('ok' => false, 'error' => '无法创建升级事务备份目录：' . $backupDir, 'blocked' => array(), 'blocked_count' => 0);
+                return array('ok' => false, 'error' => '无法创建升级事务备份目录：' . $backupRel, 'blocked' => array(dirname($backupRel) . '（无法创建备份目录）'), 'blocked_count' => 1);
             }
             $createdHere = true;
         }
         $probe = $backupDir . '/.probe';
         if (@file_put_contents($probe, 'ok', LOCK_EX) === false) {
             if ($createdHere) self::removeTree($backupDir);
-            return array('ok' => false, 'error' => '升级事务备份目录不可写：' . $backupDir, 'blocked' => array(), 'blocked_count' => 0);
+            return array('ok' => false, 'error' => '升级事务备份目录不可写：' . $backupRel, 'blocked' => array($backupRel . '（备份目录不可写）'), 'blocked_count' => 1);
         }
         @unlink($probe);
         return array('ok' => true);
+    }
+
+    /**
+     * 列出升级备份（upgrade_tx_*），从新到旧。
+     *
+     * @param string $backupRoot 备份根目录（runtime/backup）
+     * @return array<int, array{id:string,status:string,time:int}> status 为空串 = 没有可读的 tx.json
+     */
+    public static function transactions(string $backupRoot): array
+    {
+        $backupRoot = rtrim(str_replace('\\', '/', $backupRoot), '/');
+        $out = array();
+        foreach (is_dir($backupRoot) ? (array)@scandir($backupRoot) : array() as $id) {
+            $dir = $backupRoot . '/' . $id;
+            if (!is_string($id) || !str_starts_with($id, 'upgrade_tx_') || is_link($dir) || !is_dir($dir)) continue;
+            $tx = is_file($dir . '/tx.json') ? json_decode((string)@file_get_contents($dir . '/tx.json'), true) : null;
+            $out[] = array(
+                'id' => $id,
+                'status' => is_array($tx) && is_string($tx['status'] ?? null) ? $tx['status'] : '',
+                'time' => is_array($tx) ? (int)($tx['time'] ?? 0) : 0,
+            );
+        }
+        usort($out, static fn(array $a, array $b): int => array($b['time'], $b['id']) <=> array($a['time'], $a['id']));
+        return $out;
+    }
+
+    /**
+     * 升级全部成功后只留最近一份备份：删掉 $keepId 以外「已完成」的那些。
+     * 中断的、没能完整回滚的、读不出状态的都不删：里面可能有站点唯一一份旧文件。
+     *
+     * @return int 删掉的份数
+     */
+    public static function pruneBackups(string $backupRoot, string $keepId): int
+    {
+        $removed = 0;
+        foreach (self::transactions($backupRoot) as $tx) {
+            if ($tx['status'] !== 'committed' || $tx['id'] === $keepId) continue;
+            self::removeTree(rtrim($backupRoot, '/\\') . '/' . $tx['id']);
+            $removed++;
+        }
+        return $removed;
     }
 
     /**
@@ -657,7 +694,12 @@ class UpgradeDeployService
             'applied_files' => count($applied),
             'errors' => $errors,
         );
-        @file_put_contents($backupDir . '/tx.json', json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT), LOCK_EX);
+        // 先写临时文件再改名：进程随时可能被结束，半份日志会让人看不出升级停在哪一步
+        $json = (string)json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE);
+        $tmp = $backupDir . '/tx.json.tmp';
+        if (@file_put_contents($tmp, $json) === strlen($json) && @rename($tmp, $backupDir . '/tx.json')) return;
+        @unlink($tmp);
+        @file_put_contents($backupDir . '/tx.json', $json, LOCK_EX);
     }
 
     private static function removeTree(string $dir): void
