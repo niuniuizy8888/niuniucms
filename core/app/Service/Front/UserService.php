@@ -65,7 +65,7 @@ class UserService
         FALSE === $nextToken and message(-1, lang('illegal_operation'));
         $tokExtra = array('safe_token' => (string)$nextToken);
         $ipBucket = ip_rate_bucket();
-        list($rateMax, $rateWindow) = login_rate_limits(5, 300); // 「限速设置」登录次数，未配置沿用 5/300
+        list($rateMax, $rateWindow) = login_rate_limits(); // 「限速设置」登录次数
         login_rate_check($ipBucket, $rateMax, $rateWindow) or message(-1, lang('login_too_frequent'), $tokExtra);
 
         $email = filter_all_html(param('email'));
@@ -159,12 +159,11 @@ class UserService
      */
     public static function handleCreate($conf, $longip, $time)
     {
-        // 注册限流：从配置读取，防批量注册
+        // 注册限流，防批量注册：throttle.php 没写的键用出厂默认值
         $throttleFile = \nncms_runtime_path('throttle.php');
         $throttle = is_file($throttleFile) ? include $throttleFile : array();
-        $regMax = is_array($throttle) ? intval($throttle['register_max'] ?? 10) : 10;
-        $regWindow = is_array($throttle) ? intval($throttle['register_window'] ?? 3600) : 3600;
-        if (!\App\Service\System\ThrottleService::check('register', ip_rate_bucket(), $regMax, $regWindow)) {
+        $throttle = array_merge(\App\Middleware\ThrottleMiddleware::defaults(), is_array($throttle) ? $throttle : array());
+        if (!\App\Service\System\ThrottleService::check('register', ip_rate_bucket(), intval($throttle['register_max']), intval($throttle['register_window']))) {
             message(-1, lang('login_too_frequent'));
         }
         $safe_token = param('safe_token');

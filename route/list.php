@@ -4,7 +4,12 @@
 // hook route_list_start.php
 
 $cid = intval(param(1, 0));
-empty($cid) and message(1, lang('data_malformation'));
+if (empty($cid)) {
+    http_response_code(404);
+    if ($json) message(-1, lang('data_malformation'));
+    include _include(APP_PATH . '404.html');
+    return;
+}
 $page = intval(param(2, 1));
 // 发布前检查修复（C-3）：深分页钳制——合法最大页码恒=listsize（$num 封顶=pagesize*listsize），
 // 消除超大 OFFSET 索引行走与无界分页缓存键空间

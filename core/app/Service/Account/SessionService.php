@@ -987,9 +987,15 @@ class SessionService
         if (empty($cfg)) { self::$redisFailedAt = time(); return null; }
         try {
             $r = new \Redis();
+            // 读超时（秒）：Redis 假死时尽快回落 MySQL，不按 default_socket_timeout 等一分钟。
+            // 取值范围，以及为什么建连时和建连后各设一次，都与 RedisPool 相同
+            $readTimeout = max(0.2, min(30.0, (float)($cfg['read_timeout'] ?? 1.5)));
             $pid = self::redisPersistentId($cfg);
-            if (true !== $r->pconnect($cfg['host'] ?? '127.0.0.1', (int)($cfg['port'] ?? 6379), 1, $pid)) {
+            if (true !== $r->pconnect($cfg['host'] ?? '127.0.0.1', (int)($cfg['port'] ?? 6379), 1, $pid, 0, $readTimeout)) {
                 throw new \RuntimeException('Redis pconnect failed');
+            }
+            if (defined('Redis::OPT_READ_TIMEOUT')) {
+                $r->setOption(\Redis::OPT_READ_TIMEOUT, $readTimeout);
             }
             if (!empty($cfg['auth']) && true !== $r->auth($cfg['auth'])) {
                 throw new \RuntimeException('Redis auth failed');

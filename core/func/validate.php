@@ -64,7 +64,7 @@ function is_password($password, &$err = '')
         $err = lang('password_is_empty');
         return FALSE;
     } elseif (preg_match('/^[a-f0-9]{32}$/i', $password)) {
-        $err = lang('password_length_incorrect');
+        $err = lang('password_is_digest');
         return FALSE;
     }
     return TRUE;

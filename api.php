@@ -14,8 +14,8 @@
  *        算出的 `count` 是全量页数 ⇒ 「总页数/剩余页」按全量显示、每页却只拉 24h 窗口
  *        （实测 wsym3u8 全量 6288 页 vs 24h 仅 7 页），任务必然长期空跑且剩余页失真。
  *        现改为**空值即空值**（老 worker 显式传 h=24 时行为不变）。
- *   2. **本地地址替换执行器**：GET/POST api.php?route=replace，使用 replace 专用令牌
- *        &old_domain=old.com&new_domain=new.com&type=play|pic&timeout=300
+ *   2. **本地地址替换执行器**：POST api.php?route=replace，使用 replace 专用令牌
+ *        参数放在 POST 正文：old_domain=old.com&new_domain=new.com&type=play|pic&timeout=300
  *      把本站 `play_url`（type=play）或 `pic`（type=pic）里的老域名就地替换为新域名，
  *      回 JSON `{code:0,updated:N,…}`。**这是"替换"的唯一执行口径**：后台「设置→地址替换」
  *      的「执行替换」/「从商店拉取并应用」都调用同一个 `DomainReplaceService`（后台不 HTTP 回环

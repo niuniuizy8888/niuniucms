@@ -61,6 +61,7 @@ return array(
         // ⚠ apcu 只在 FPM 侧生效：php.ini 载 apcu.so，php-cli.ini 未载 ⇒ CLI 跑
         // plugin.php / 任务队列时 apcu 层恒 miss，靠 static→redis→memcached→mysql 兜底，属预期不是故障；
         // CLI 删除缓存后会改写共享键 local_epoch，网页进程据此清空自己的 apcu，不会继续读旧值。
+        // redis 层可加 'read_timeout' => 1.5（秒，0.2～30）：Redis 假死时等多久算失败，缓存和会话共用。
         array('driver' => 'static'),
         array('driver' => 'apcu',      'config' => array('cachepre' => 'nncms_')),
         array('driver' => 'redis',     'config' => array('host' => '127.0.0.1', 'port' => 6379, 'cachepre' => 'nncms_')),

@@ -16,7 +16,7 @@ namespace App\Service\Content;
  * **直接调用同一个服务方法**：代码路径完全相同，且不引入回环、DNS 依赖与双份超时预算。
  *
  * 安全口径（与接收链 `api.php?route=store_push` 逐字一致）：
- *   · 列名硬编码白名单（play → `play_url`，pic → `pic`），不接受外部传入列名；
+ *   · 列名硬编码白名单（play → `play_url`，pic/img → `pic`），不接受外部传入列名；其他 type 直接拒绝，只有留空按 play；
  *   · 域名格式闸 `^[A-Za-z0-9.-]+(:\d+)?$`（只允许域名与可选端口）；
  *   · old === new 直接拒绝；全部走预编译绑定参数（REPLACE/LIKE 均绑定值）；
  *   · 每次调用 `set_time_limit()` 单独放宽执行时限（大表 REPLACE 可能很慢），
@@ -172,17 +172,22 @@ class DomainReplaceService
     /**
      * 执行一条替换
      *
-     * @param array $p old_domain / new_domain / type(play|pic) / timeout(秒，选填)
+     * @param array $p old_domain / new_domain / type(play|pic|img，留空为 play) / timeout(秒，选填)
      * @return array {code:0|−1, msg:string, updated:int, col:string, old:string, new:string, timeout:int}
      */
     public static function run(array $p): array
     {
-        $rawType = strtolower(trim((string)($p['type'] ?? 'play')));
-        $type = in_array($rawType, array('pic', 'img'), true) ? 'pic' : 'play';
+        $rawType = $p['type'] ?? '';
+        $rawType = is_scalar($rawType) ? strtolower(trim((string)$rawType)) : 'invalid';
+        $type = array('' => 'play', 'play' => 'play', 'pic' => 'pic', 'img' => 'pic')[$rawType] ?? '';
         $old = isset($p['old_domain']) ? trim((string)$p['old_domain']) : '';
         $new = isset($p['new_domain']) ? trim((string)$p['new_domain']) : '';
         $timeout = self::normalizeTimeout($p['timeout'] ?? 0);
 
+        if ('' === $type) {
+            return array('code' => -1, 'msg' => '替换类型无效（仅支持 play、pic、img）',
+                'updated' => 0, 'col' => '', 'old' => $old, 'new' => $new, 'timeout' => $timeout);
+        }
         if (!self::validDomain($old) || !self::validDomain($new)) {
             return array('code' => -1, 'msg' => '域名格式非法（只允许字母数字点横线，可带端口；不含 http:// 与路径）',
                 'updated' => 0, 'col' => '', 'old' => $old, 'new' => $new, 'timeout' => $timeout);

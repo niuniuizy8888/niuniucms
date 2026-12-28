@@ -74,7 +74,7 @@ class AdminIndexService
 
         // 限流键 IPv6 按 /64 归并；跨 IP 单账号上限仅统计**失败**尝试，并对管理员上次成功登录的同 /24 常用网段豁免全局锁死（仍受单 IP 10/300s 约束）
         $ipBucket = ip_rate_bucket();
-        list($rateMax, $rateWindow) = login_rate_limits(10, 300);
+        list($rateMax, $rateWindow) = login_rate_limits();
         if (!login_rate_check('admin|' . $ipBucket, $rateMax, $rateWindow)) {
             message(-1, '登录尝试过于频繁，请' . max(1, (int)ceil($rateWindow / 60)) . '分钟后再试');
         }

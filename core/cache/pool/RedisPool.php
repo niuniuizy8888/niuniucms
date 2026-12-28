@@ -4,7 +4,8 @@
  * 支持：
  * - FPM 环境下数组栈管理空闲连接
  * - 消极心跳检测（空闲 >60s 时 ping() 校验）
- * - 按 host+port+db+persistent_id+maxSize 的 MD5 分桶隔离
+ * - 按 host+port+db+persistent_id+maxSize+readTimeout 的 MD5 分桶隔离
+ * - 读超时 read_timeout（秒，默认 1.5，限制在 0.2～30）：Redis 假死时尽快失败
  * - 持久连接支持
  */
 class RedisPool
@@ -24,8 +25,10 @@ class RedisPool
     private $persistentId;
     /** @var int */
     private $maxSize;
-    /** @var int */
+    /** @var float 建连超时（秒） */
     private $timeout;
+    /** @var float 读超时（秒） */
+    private $readTimeout;
     /** @var string */
     private $auth;
     /** @var string */
@@ -39,9 +42,10 @@ class RedisPool
         $this->persistentId = $persistentId;
         $this->maxSize      = (int)($config['pool_max'] ?? 10);
         $this->timeout      = (float)($config['timeout'] ?? 1.0);
+        $this->readTimeout  = max(0.2, min(30.0, (float)($config['read_timeout'] ?? 1.5)));
         $this->auth         = $config['auth'] ?? '';
         // 分桶 key
-        $this->bucketKey = md5("{$this->host}:{$this->port}:{$this->db}:{$this->persistentId}:{$this->maxSize}");
+        $this->bucketKey = md5("{$this->host}:{$this->port}:{$this->db}:{$this->persistentId}:{$this->maxSize}:{$this->readTimeout}");
     }
 
     /**
@@ -100,12 +104,19 @@ class RedisPool
     {
         try {
             $redis = new Redis();
+            // 读超时不设时按 default_socket_timeout（60 秒）等：Redis 假死、端口还能连上时，一次 ping 就卡一分钟。
+            // 建连时就要传：pconnect() 探测池里的旧连接失败会抛异常，走不到下面的 setOption()，
+            // 它新建的连接却已经进了持久连接池，下次取用时照样卡一分钟
             $connected = $this->persistentId
-                ? $redis->pconnect($this->host, $this->port, $this->timeout, $this->persistentId)
-                : $redis->connect($this->host, $this->port, $this->timeout);
+                ? $redis->pconnect($this->host, $this->port, $this->timeout, $this->persistentId, 0, $this->readTimeout)
+                : $redis->connect($this->host, $this->port, $this->timeout, null, 0, $this->readTimeout);
             if (true !== $connected) {
                 $this->discard($redis);
                 return null;
+            }
+            // 复用的旧连接保留着上次的读超时，按本次的配置重设
+            if (defined('Redis::OPT_READ_TIMEOUT')) {
+                $redis->setOption(\Redis::OPT_READ_TIMEOUT, $this->readTimeout);
             }
             if ($this->auth !== '' && true !== $redis->auth($this->auth)) {
                 $this->discard($redis);

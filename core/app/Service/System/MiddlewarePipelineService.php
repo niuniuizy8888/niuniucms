@@ -143,18 +143,15 @@ class MiddlewarePipelineService
     }
     
     /**
-     * 加载配置文件
+     * 加载配置文件。限流以出厂默认值打底，throttle.php 只覆盖它写明的键：没有这个文件的新装站照样开启限流
      */
     private static function loadConfig(string $name): array
     {
         $file = function_exists('nncms_runtime_path')
             ? nncms_runtime_path($name . '.php')
             : (APP_PATH . 'core/config/' . $name . '.php');
-        if (!is_file($file)) {
-            return [];
-        }
-        
-        $config = include $file;
-        return is_array($config) ? $config : [];
+        $config = is_file($file) ? include $file : [];
+        $config = is_array($config) ? $config : [];
+        return 'throttle' === $name ? array_merge(\App\Middleware\ThrottleMiddleware::defaults(), $config) : $config;
     }
 }

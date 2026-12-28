@@ -19,7 +19,7 @@ use Psr\Http\Server\RequestHandlerInterface;
  * 渐进式兼容：
  * - 不强制返回 ResponseInterface（兼容 echo/exit）
  * - 通过 $_SERVER 传递限流状态
- * - 可配置开关（config/throttle.php）
+ * - 可配置开关（运行时 throttle.php，没写的键用出厂默认值，见 defaults()）
  *
  * 修复轮（用户实测「刷新十几次后浏览器显示 HTTP ERROR 429」）：
  * ① 429 响应此前只调 xn_error()（该函数仅写 $errno/$errstr 全局，从不渲染），
@@ -41,32 +41,50 @@ use Psr\Http\Server\RequestHandlerInterface;
  */
 class ThrottleMiddleware implements MiddlewareInterface
 {
+    /** 出厂默认值的内置副本，core/config/throttle.default.php 缺失时使用；两处必须一致，各键的含义见那个文件 */
+    private const FACTORY_DEFAULTS = [
+        'enable' => true,
+        'session_limit' => 90,
+        'session_window' => 60,
+        'ip_limit' => 300,
+        'ip_window' => 60,
+        'penalty_base' => 60,
+        'penalty_max' => 300,
+        'api_token_exempt' => true,
+        'api_limit' => 30,
+        'api_window' => 600,
+        'login_max' => 10,
+        'login_window' => 300,
+        'register_max' => 10,
+        'register_window' => 3600,
+        'verify_blacklist' => true,
+        'verify_robot' => false,
+        'bot_list' => ['Googlebot', 'Baiduspider', 'bingbot', 'YandexBot', 'Sogou', '360Spider', 'DuckDuckBot'],
+    ];
+
     /** @var array */
     private $config;
     
     /** @var array 爬虫验证关键词，默认是 verifyBotDns() 登记了反查域的 7 个 */
-    private $botList = ['Googlebot', 'Baiduspider', 'bingbot', 'YandexBot', 'Sogou', '360Spider', 'DuckDuckBot'];
+    private $botList = self::FACTORY_DEFAULTS['bot_list'];
     
     /** @var bool 是否启用爬虫验证 */
     private $verifyRobot = false;
 
+    /**
+     * 限流的出厂默认值：读 core/config/throttle.default.php，文件缺失或缺键时用内置副本。
+     * 发行包和升级包都不带 throttle.php，读取运行时配置的地方要把它覆盖在这份默认值上，新装站的限流才会默认开启。
+     */
+    public static function defaults(): array
+    {
+        $file = dirname(__DIR__, 2) . '/config/throttle.default.php';
+        $defaults = is_file($file) ? include $file : [];
+        return array_merge(self::FACTORY_DEFAULTS, is_array($defaults) ? $defaults : []);
+    }
+
     public function __construct(array $config = [])
     {
-        $this->config = array_merge([
-            'enable' => false,              // 总开关
-            'session_limit' => 30,          // 单 Session 每分钟最大请求数
-            'session_window' => 60,         // Session 时间窗口（秒）
-            'ip_limit' => 10,               // 单 IP 每分钟最大请求数
-            'ip_window' => 600,             // IP 时间窗口（秒）
-            'api_limit' => 30,              // /api.php 未持有效令牌时的洪水窗口：请求数
-            'api_window' => 600,            // /api.php 未持有效令牌时的洪水窗口：秒
-            'api_token_exempt' => true,     // 持有效 wire 令牌的机器流量（cron/异步采集回调/商店推送）不限流
-            'penalty_base' => 60,           // 阶梯惩罚基数（秒）：首次违规封禁时长
-            'penalty_max' => 300,           // 阶梯惩罚上限（秒）：6^n 增长封顶，防「194 天 Retry-After」
-            'verify_blacklist' => true,     // 启用黑名单检查
-            'verify_robot' => false,        // 启用爬虫验证（一定做 DNS 核验；旧配置里的 verify_dns 不再读取）
-            'bot_list' => [],               // 爬虫验证关键词，留空用上面内置的
-        ], $config);
+        $this->config = array_merge(self::defaults(), $config);
         
         if (!empty($this->config['bot_list'])) {
             $this->botList = $this->config['bot_list'];

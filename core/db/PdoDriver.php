@@ -740,7 +740,7 @@ class PdoDriver
             try {
                 $stmt = $link->prepare($sql);
                 $stmt->execute($params);
-                $this->txAborted = false; // 同 exec()
+                $this->txAborted = false; // 同 ->exec()
                 // 写后粘滞：非只读语句成功执行即开启写后窗口（读你的写）
                 if (!$isReadOnly) $this->markWrite();
                 return $stmt;

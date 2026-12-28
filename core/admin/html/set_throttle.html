@@ -12,7 +12,7 @@
                 <form action="<?php echo url('set-throttle', '', TRUE);?>" method="post" id="form">
                     <input type="hidden" name="safe_token" value="<?php echo $safe_token??'';?>">
 
-                    <?php /* ：默认关闭；开启时的红色风险提示（用户要求"红色字体显示"） */ ?>
+                    <?php /* 开启时用红色显示风险提示 */ ?>
                     <?php if (array_value($throttle, 'enable', 0)) { ?>
                     <div class="alert alert-danger" role="alert">
                         <b>⚠️ 限流当前处于「开启」状态</b>：可能影响<b>异步采集</b>——商店 rsync-task worker 会<b>逐页回调</b>本站
@@ -23,7 +23,7 @@
                     </div>
                     <?php } else { ?>
                     <div class="alert alert-warning" role="alert">
-                        <b>限流当前「关闭」</b>（出厂默认）：所有请求不做频率限制。开启前请先读下方红色提示——
+                        <b>限流当前「关闭」</b>（出厂默认是开启）：所有请求不做频率限制。开启前请先读下方红色提示——
                         <b>开限流有可能影响异步采集</b>。
                     </div>
                     <?php } ?>
@@ -61,7 +61,7 @@
                         <div class="col-md-6">
                             <label class="form-label">时间窗口（秒）</label>
                             <?php echo $input['ip_window']; ?>
-                            <small class="text-muted">计数器重置周期，默认 600 秒</small>
+                            <small class="text-muted">计数器重置周期，默认 60 秒</small>
                         </div>
                     </div>
 

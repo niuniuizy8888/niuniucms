@@ -2845,6 +2845,16 @@ function propRoute(string $file, array $vars, array $request): PropSignal
     return $signal;
 }
 
+/** 没装 ext-redis 时补一个最小的 Redis 类，供用例里的替身继承。 */
+function propRedisStub(): void
+{
+    class_exists('Redis') || eval('class Redis {
+        const OPT_READ_TIMEOUT = 3;
+        public function close(): bool { return true; }
+        public function setOption($name, $value): bool { return true; }
+    }');
+}
+
 /** 在独立进程执行一段 PHP 并返回标准输出（$copies 个进程同时跑，输出依次拼接）：用于须在加载核心之前定义的常量、并发，和会读写 APP_PATH 的安装器函数。 */
 function propRunPhp(string $code, array $ini = array(), int $copies = 1): string
 {
@@ -3399,8 +3409,8 @@ runProperty('P76', 'Rate limits hold across an IPv6 /64, without storage and und
 // ---------- P78~P81 公用工具 ----------
 // 在子进程里跑一段 PHP，用于必须换签名公钥常量、要定义 IN_ADMIN，或被测函数会 exit 的用例。
 // $code 接在公用引导之后执行，可用 $root（仓库根）与 $site（一次性站点目录，即子进程的 APP_PATH）；
-// 须在标准输出打印一个 JSON，返回其解码结果。子进程有任何多余输出都会解码失败，并连同原文一起报出。
-$runChildPhp = static function (string $code, string $site): array {
+// 须在标准输出打印一个 JSON，返回其解码结果。子进程有任何多余输出都会解码失败，并连同原文一起报出。$flags 是 PHP 的启动参数。
+$runChildPhp = static function (string $code, string $site, array $flags = array()): array {
     $boot = <<<'PHP'
 <?php
 error_reporting(E_ALL);
@@ -3421,7 +3431,7 @@ PHP;
     $file = tempnam(sys_get_temp_dir(), 'pchild_');
     file_put_contents($file, $boot . $code);
     try {
-        $proc = proc_open(array(PHP_BINARY, $file, rtrim(APP_PATH, '/\\'), $site), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes);
+        $proc = proc_open(array_merge(array(PHP_BINARY), $flags, array($file, rtrim(APP_PATH, '/\\'), $site)), array(1 => array('pipe', 'w'), 2 => array('redirect', 1)), $pipes);
         propAssert(is_resource($proc), 'cannot start a child PHP process');
         $out = (string)stream_get_contents($pipes[1]);
         fclose($pipes[1]);
@@ -5088,7 +5098,7 @@ runProperty('P92', 'Like keys, hot words, shared-Redis sessions, redirects, inst
 
     // 4. 多站共用一个 Redis 库：会话读写、删除、在线统计、按用户踢下线、清缓存都只动本站的键
     $sess = \App\Service\Account\SessionService::class;
-    class_exists('Redis') || eval('class Redis {}'); // 没装扩展时只借用类名
+    propRedisStub();
     $redis = new class extends \Redis {
         public array $store = array();
         public array $expire = array();
@@ -5171,7 +5181,7 @@ runProperty('P92', 'Like keys, hot words, shared-Redis sessions, redirects, inst
                 foreach (array(0, 2, 3) as $n) $ids[] = $pid->invoke(null, array('db' => $n));
             }
             propAssert(count(array_unique($ids)) === 6 && preg_grep('/^nncms_sess_[0-9a-f]{12}$/', $ids) === $ids, 'sites or databases share a persistent connection: ' . implode(',', $ids));
-            propAssert(preg_match('/\$pid = self::redisPersistentId\(\$cfg\);\s*if \(true !== \$r->pconnect\([^;]*, \$pid\)\)/', (string)file_get_contents(APP_PATH . 'core/app/Service/Account/SessionService.php')) === 1, 'SessionService::redis() does not connect with the derived persistent id');
+            propAssert(preg_match('/\$pid = self::redisPersistentId\(\$cfg\);\s*if \(true !== \$r->pconnect\([^;]*, \$pid, 0, \$readTimeout\)\)/', (string)file_get_contents(APP_PATH . 'core/app/Service/Account/SessionService.php')) === 1, 'SessionService::redis() does not connect with the derived persistent id');
 
             // 清缓存：同库时会话留下，本站缓存全清，别站的键不动
             require_once CORE_PATH . 'cache/pool/RedisPool.php';
@@ -5530,7 +5540,7 @@ runProperty('P94', 'Attachment forms, literal cache prefixes, disabled layers, p
     propAssert(!preg_match('/addEventListener\(\s*[\'"]submit/', $js), 'attachment.js relies on a native submit listener, which jQuery trigger() never calls');
 
     // 2. 清缓存：前缀里的 * ? [ \ 按字面匹配，只删本站的缓存键；本站会话、邻站的缓存和会话都留下
-    class_exists('Redis') || eval('class Redis {}'); // 没装扩展时只借用类名
+    propRedisStub();
     require_once CORE_PATH . 'cache/pool/RedisPool.php';
     require_once CORE_PATH . 'cache/RedisDriver.php';
     $redis = new class extends \Redis {
@@ -9726,7 +9736,8 @@ runProperty('P102', 'Crawler checks for visitors, forged and genuine crawlers, a
         );
         foreach (array('127.0.0.1', '10.1.2.3', '172.16.5.5', '192.168.1.9', '::1', 'fd00::5') as $ip) $cases["Googlebot from {$ip}"] = array($ip, $google, array(), array('passed'), array());
         // 出厂列表里的每个关键词都登记了反查域，对得上的都放行
-        $builtin = (include "{$root}/core/config/throttle.php")['bot_list'];
+        $defaults = "{$root}/core/config/throttle.default.php";
+        $builtin = (include is_file($defaults) ? $defaults : "{$root}/core/config/throttle.php")['bot_list'];
         $names = array('Googlebot' => 'crawl-5.googlebot.com', 'Baiduspider' => 'baiduspider-5.crawl.baidu.com', 'bingbot' => 'msnbot-5.search.msn.com', 'YandexBot' => 'spider-5.yandex.com', 'Sogou' => 'sogouspider-5.crawl.sogou.com', '360Spider' => 'spider-5.so.com', 'DuckDuckBot' => 'crawl-5.duckduckgo.com');
         $is($builtin, array_keys($names), 'built-in keywords');
         $n = 40;
@@ -10554,6 +10565,374 @@ PHP, $root);
         propAssert(!preg_match('/\$cloud_version\s*!=|!=\s*\$cloud_version/', (string)file_get_contents($f)), basename($f) . ' takes any other version for a new one');
     }
     propAssert(preg_match('/^env\[NNCMS_DEPLOY\] = docker$/m', $src('docker/www.conf')) === 1 && !str_contains($src('core/app/Service/System/UpgradeStatusService.php'), '.dockerenv'), 'the image does not say that it is a Docker deployment');
+});
+
+// =========================================================================
+// P105: 没有 throttle.php / domain.php 的新装站（限流默认开启、设置页、登录注册次数、站群保存）；Redis 假死时的读超时；
+//       地址替换只认 play / pic / img；列表页无效 cid 返回 404；密码长度提示；发行包的内容与自检
+// =========================================================================
+runProperty('P105', 'Throttling and site groups without throttle.php and domain.php, Redis read timeouts, replacement types, lists without a category, password hints and release packages', 1, static function (PropRng $r, int $t) use ($runChildPhp) {
+    $root = rtrim(APP_PATH, '/\\');
+    $json = static fn($v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $is = static function ($got, $want, string $what) use ($json): void {
+        propAssert($got === $want, $what . ': got ' . $json($got) . ', expected ' . $json($want));
+    };
+    $tmp = sys_get_temp_dir() . '/p105_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($tmp, 0755);
+    try {
+        // 1. 限流的出厂默认值：默认文件、中间件内置的副本、仓库里的 throttle.php 三处一致
+        $factory = array('enable' => true, 'session_limit' => 90, 'session_window' => 60, 'ip_limit' => 300, 'ip_window' => 60, 'penalty_base' => 60, 'penalty_max' => 300,
+            'api_token_exempt' => true, 'api_limit' => 30, 'api_window' => 600, 'login_max' => 10, 'login_window' => 300, 'register_max' => 10, 'register_window' => 3600,
+            'verify_blacklist' => true, 'verify_robot' => false, 'bot_list' => array('Googlebot', 'Baiduspider', 'bingbot', 'YandexBot', 'Sogou', '360Spider', 'DuckDuckBot'));
+        $is(include "{$root}/core/config/throttle.default.php", $factory, 'core/config/throttle.default.php');
+        $is(include "{$root}/core/config/throttle.php", $factory, 'core/config/throttle.php in the repository');
+        $is((new \ReflectionClassConstant(\App\Middleware\ThrottleMiddleware::class, 'FACTORY_DEFAULTS'))->getValue(), $factory, 'the copy built into ThrottleMiddleware');
+        $psr = <<<'PHP'
+spl_autoload_register(static function ($class) use ($root) {
+    if (str_starts_with($class, 'Psr\\')) require_once "$root/core/psr/" . str_replace('\\', '/', substr($class, 4)) . '.php';
+});
+
+PHP;
+        mkdir("{$tmp}/bare/core/app/Middleware", 0755, true);
+        mkdir("{$tmp}/bare/core/config", 0755);
+        copy("{$root}/core/app/Middleware/ThrottleMiddleware.php", "{$tmp}/bare/core/app/Middleware/ThrottleMiddleware.php");
+        $got = $runChildPhp($psr . <<<'PHP'
+require "$site/core/app/Middleware/ThrottleMiddleware.php";
+$out = array('missing' => App\Middleware\ThrottleMiddleware::defaults());
+foreach (array('partial' => "<?php return array('ip_limit' => 5);", 'damaged' => '<?php return 1;') as $name => $body) {
+    file_put_contents("$site/core/config/throttle.default.php", $body);
+    $out[$name] = App\Middleware\ThrottleMiddleware::defaults();
+}
+echo json_encode($out);
+PHP, "{$tmp}/bare");
+        $is($got, array('missing' => $factory, 'partial' => array_replace($factory, array('ip_limit' => 5)), 'damaged' => $factory), 'defaults() without a usable default file');
+
+        // 2. 五种站点各走一遍：中间件管道、真实的设置页、保存、登录与注册次数、批量添加站群。读配置时有任何警告，子进程的输出都不是合法的 JSON
+        $code = $psr . <<<'PHP'
+use App\Service\Admin\SetManageService as Settings;
+use App\Service\Front\UserService as Users;
+use App\Service\System\MiddlewarePipelineService as Pipeline;
+define('ADMIN_PATH', "$root/core/admin/");
+$conf = array('cdn_on' => 0, 'log_path' => "$site/log/", 'path' => './', 'url_rewrite_on' => 0);
+foreach (array('func/security', 'func/http', 'func/url', 'func/param', 'func/form', 'func/file', 'lib/encrypt', 'cache/CacheInterface', 'cache/StaticCache', 'cache/MultiLayerCache', 'cache/cache', 'admin/admin.func') as $f) require_once "$root/core/$f.php";
+function user_read($uid) { return array('uid' => $uid, 'gid' => 1, 'password' => 'p'); }
+function _include($file) { return $GLOBALS['site'] . '/blank.html'; }
+// 限流中间件在命令行下整体放行：在它的命名空间内换成 Web 环境；注册走到令牌校验就停
+eval('namespace App\Middleware { const PHP_SAPI = "fpm-fcgi"; function header($line) {} function http_response_code($code) {} }
+namespace App\Service\Front { function message($code, $message, $extra = array()) { throw new \DomainException($message); } }');
+foreach (array('data', 'static/js/admin', 'runtime/cache') as $dir) is_dir("$site/$dir") || mkdir("$site/$dir", 0755, true);
+foreach (array('blank.html', 'static/js/admin/set-throttle.js') as $file) touch("$site/$file");
+$g_multi_cache = new MultiLayerCache(array(array('driver' => 'static')));
+App\Service\System\ThrottleService::$storeDir = "$site/throttle";
+App::set('conf', $conf);
+App::set('time', $now = time()); // 整个进程用同一个时间，计数不会跨过窗口
+$_SERVER = array('HTTP_USER_AGENT' => 'Mozilla/5.0 (X11; Linux x86_64)', 'SCRIPT_FILENAME' => "$site/index.php", 'HTTP_HOST' => 'site.example.com', 'REQUEST_METHOD' => 'POST') + $_SERVER;
+$_SESSION = array();
+$visits = static function (string $ip, int $max, bool $newSession): int { // 被拦下之前放行了几次，最多访问 $max 次
+    $_SERVER['REMOTE_ADDR'] = $_SERVER['ip'] = $ip;
+    for ($n = 0; $n < $max; $n++) {
+        session_id('p105' . substr(md5($ip), 0, 8) . ($newSession ? $n : ''));
+        ob_start();
+        $passed = Pipeline::run();
+        ob_end_clean();
+        if (!$passed) break;
+    }
+    return $n;
+};
+$form = static function () use ($root): array { // 渲染设置页，按浏览器提交表单的方式取出每一项
+    extract(Settings::throttlePage(1));
+    ob_start();
+    include "$root/core/admin/html/set_throttle.html";
+    $dom = new DOMDocument();
+    @$dom->loadHTML('<?xml encoding="UTF-8">' . ob_get_clean());
+    $fields = array();
+    foreach ((new DOMXPath($dom))->query('//form//input|//form//textarea') as $e) {
+        if ($e->getAttribute('type') !== 'radio' || $e->hasAttribute('checked')) $fields[$e->getAttribute('name')] = $e->nodeName === 'textarea' ? $e->textContent : $e->getAttribute('value');
+    }
+    return $fields;
+};
+$save = static function (array $fields) use ($site) { // 提交表单，返回写进 data/throttle.php 的内容
+    $_REQUEST = $fields;
+    $result = Settings::saveThrottle(1);
+    return 0 === $result['code'] ? include "$site/data/throttle.php" : $result['message'];
+};
+$out = array(
+    'config' => Closure::bind(static fn() => Pipeline::loadConfig('throttle'), null, Pipeline::class)(),
+    'session' => $visits('203.0.113.1', 95, false),
+    'ip' => $visits('203.0.113.2', 305, true),
+    'login' => login_rate_limits(),
+);
+$_SERVER['REMOTE_ADDR'] = $_SERVER['ip'] = '203.0.113.3';
+$answers = array();
+for ($i = 0; $i < 11; $i++) try { Users::handleCreate($conf, 0, $now); } catch (DomainException $e) { $answers[] = $e->getMessage(); }
+$out['register'] = array_search(lang('login_too_frequent'), $answers, true);
+$out['form'] = $fields = $form();
+$out['saved'] = $save($fields);
+$out['empty'] = $save(array('safe_token' => $fields['safe_token']));
+$out['off'] = array($save(array('enable' => '0') + $form()), $form()['enable'], $visits('203.0.113.4', 95, false));
+$add = static fn(string $lines): array => array(App\Service\System\CloudOpsService::siteBatchAdd($lines), array_keys((include "$site/data/domain.php")['site']));
+$out['sites'] = array($add("a.example.com|A\nb.example.com|B"), $add("b.example.com|B\nc.example.com|C"));
+echo json_encode($out);
+PHP;
+        $template = array('core/config/throttle.php' => file_get_contents("{$root}/core/config/throttle.php"), 'core/config/throttle.default.php' => file_get_contents("{$root}/core/config/throttle.default.php"));
+        $custom = array('session_limit' => 3, 'ip_limit' => 5, 'login_max' => 7, 'login_window' => 120, 'register_max' => 2);
+        $off = array('enable' => false);
+        $php = static fn(array $config): string => '<?php return ' . var_export($config, true) . ';';
+        foreach (array( // 名称 => array(站点里的文件, 在出厂默认值之上生效的设置)
+            'a site installed from a release package' => array(array(), array()),
+            'a site running from the repository' => array($template, array()),
+            'a site with the template copied to data/' => array(array('data/throttle.php' => $template['core/config/throttle.php']) + $template, array()),
+            'a site with throttling switched off' => array(array('data/throttle.php' => $php($off)), $off),
+            'a site with a few settings of its own' => array(array('core/config/throttle.php' => $php($custom)), $custom),
+            'a site with a damaged throttle.php' => array(array('data/throttle.php' => '<?php return 1;'), array()),
+        ) as $name => list($files, $own)) {
+            $site = $tmp . '/site' . substr(md5($name), 0, 6);
+            foreach ($files + array('index.php' => '') as $rel => $body) {
+                is_dir(dirname("{$site}/{$rel}")) || mkdir(dirname("{$site}/{$rel}"), 0755, true);
+                file_put_contents("{$site}/{$rel}", $body);
+            }
+            $got = $runChildPhp($code, $site);
+            $want = array_replace($factory, $own);
+            $is($got['config'], $want, "{$name}: settings of the middleware");
+            $is(array($got['session'], $got['ip']), $want['enable'] ? array($want['session_limit'], $want['ip_limit']) : array(95, 305), "{$name}: requests let through in one session, and from one address");
+            $is($got['login'], array($want['login_max'], $want['login_window']), "{$name}: login attempts and window");
+            $is($got['register'], $want['register_max'], "{$name}: registrations let through");
+            $fields = array('safe_token' => $got['form']['safe_token']);
+            foreach ($want as $key => $value) if ($key !== 'penalty_base' && $key !== 'penalty_max') $fields[$key] = is_array($value) ? implode("\n", $value) : (string)(int)$value;
+            propAssert(strlen($fields['safe_token']) > 20 && $fields == $got['form'], "{$name}: the settings page shows " . $json($got['form']) . ', expected ' . $json($fields));
+            $is($got['saved'], $want, "{$name}: saving the page unchanged");
+            $is($got['empty'], $factory, "{$name}: saving a form without any field");
+            $is($got['off'], array(array_replace($factory, $off), '0', 95), "{$name}: switching throttling off on the page");
+            $is($got['sites'], array(array('批量添加完成，共添加 2 条记录', array('a.example.com', 'b.example.com')), array('批量添加完成，共添加 1 条记录；已存在跳过 1 条（b.example.com）', array('a.example.com', 'b.example.com', 'c.example.com'))), "{$name}: adding site groups");
+        }
+        // 发行包不带这两个文件，直接 include 会报警告
+        $read = 0;
+        foreach (new \RecursiveIteratorIterator(new \RecursiveCallbackFilterIterator(new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS), static fn($f): bool => !in_array($f->getFilename(), array('.git', 'data', 'runtime', 'upload', 'tools', 'vendor', 'node_modules'), true))) as $f) {
+            if ($f->getExtension() !== 'php') continue;
+            foreach (preg_grep('/\b(?:include|require)(?:_once)?\b[^;]*nncms_runtime_path\(\s*[\'"](?:domain|throttle)\.php/', file($f->getPathname())) as $n => $line) {
+                $read++;
+                propAssert(str_contains($line, 'is_file('), $f->getFilename() . ':' . ($n + 1) . ' includes domain.php or throttle.php without checking that it exists');
+            }
+        }
+        propAssert($read > 0, 'the scan for unguarded includes is broken');
+
+        // 3. Redis 读超时。先用记下调用的替身核对顺序和取值：建连时就带上，建连后、认证和选库之前再设一次
+        $got = $runChildPhp(<<<'PHP'
+class Redis
+{
+    const OPT_READ_TIMEOUT = 3;
+    public static array $calls = array();
+    public function __call($name, $args) { self::$calls[] = array_merge(array($name), $args); return true; }
+}
+foreach (array('cache/CacheInterface', 'cache/pool/RedisPool', 'cache/RedisDriver') as $f) require_once "$root/core/$f.php";
+use App\Service\Account\SessionService as Session;
+$set = Closure::bind(static function () { Session::$redisInstance = null; Session::$redisFailedAt = 0; }, null, Session::class);
+$out = array();
+foreach (array('unset' => null, 'zero' => 0, 'negative' => -3, 'tiny' => 0.05, 'text' => '3.5', 'junk' => 'x', 'huge' => 99) as $name => $value) {
+    foreach (array('connect' => '', 'pconnect' => 'pp') as $how => $pid) {
+        $config = array('host' => 'h', 'port' => 7, 'timeout' => 2, 'auth' => 'pw', 'db' => 4, 'persistent_id' => $pid) + (null === $value ? array() : array('read_timeout' => $value));
+        Redis::$calls = array();
+        Closure::bind(static function () { RedisPool::$pools = array(); }, null, RedisPool::class)();
+        (new RedisDriver($config))->get('k');
+        $out[$name][$how] = array_slice(Redis::$calls, 0, 4);
+    }
+    App::set('conf', array('cookie_pre' => 'ck_', 'cache_path' => "$site/cache/", 'cache' => array('type' => 'redis', 'redis' => $config)));
+    Redis::$calls = array();
+    $set();
+    Session::redis();
+    $out[$name]['session'] = Redis::$calls;
+}
+echo json_encode($out, JSON_PRESERVE_ZERO_FRACTION);
+PHP, $tmp, array('-n')); // -n：不载入 ini 里的 redis 扩展，才能定义同名的类
+        foreach (array('unset' => 1.5, 'zero' => 0.2, 'negative' => 0.2, 'tiny' => 0.2, 'text' => 3.5, 'junk' => 0.2, 'huge' => 30.0) as $name => $seconds) {
+            $after = array(array('setOption', 3, $seconds), array('auth', 'pw'), array('select', 4));
+            $is($got[$name]['connect'], array_merge(array(array('connect', 'h', 7, 2.0, null, 0, $seconds)), $after), "RedisPool, read_timeout {$name}");
+            $is($got[$name]['pconnect'], array_merge(array(array('pconnect', 'h', 7, 2.0, 'pp', 0, $seconds)), $after), "RedisPool with a persistent connection, read_timeout {$name}");
+            $is($got[$name]['session'], array_merge(array(array('pconnect', 'h', 7, 1, 'pp_sess', 0, $seconds)), $after), "SessionService, read_timeout {$name}");
+        }
+        // 再连一个只接受连接、从不回应的端口（相当于 Redis 假死），连续几个请求都要很快失败。扩展的持久连接池里先放一条上个请求留下的好连接：
+        // 第一次取用时探测失败，扩展会把新建的连接留在池里，所以第二次才看得出建连时有没有带上读超时。
+        // 没带上就按 default_socket_timeout 等，这里设成 5 秒，不让用例卡一分钟
+        if (extension_loaded('redis')) {
+            $got = $runChildPhp(<<<'PHP'
+foreach (array('func/file', 'cache/CacheInterface', 'cache/pool/RedisPool', 'cache/RedisDriver') as $f) require_once "$root/core/$f.php";
+use App\Service\Account\SessionService as Session;
+$server = stream_socket_server('tcp://127.0.0.1:0');
+$config = array('host' => '127.0.0.1', 'port' => (int)substr((string)strrchr(stream_socket_get_name($server, false), ':'), 1), 'read_timeout' => 0.2);
+App::set('conf', array('cookie_pre' => 'ck_', 'cache_path' => "$site/cache/", 'log_path' => "$site/log/", 'cache' => array('type' => 'redis', 'redis' => $config)));
+$next = Closure::bind(static function () { // 换到下一个请求，熔断已过期
+    Session::$redisInstance = null;
+    Session::$redisFailedAt = 0;
+    if (is_file($breaker = Session::redisBreakerFile())) unlink($breaker);
+}, null, Session::class);
+$out = array();
+foreach (array(
+    'session' => static fn() => Session::redis(),
+    'cache' => static fn() => (new RedisDriver($config))->get('k'),
+    'persistent cache' => static fn() => (new RedisDriver($config + array('persistent_id' => 'pp')))->get('k'),
+) as $name => $open) {
+    (new RedisPool($config, 'pp'))->get();
+    for ($i = 0; $i < 3; $i++) {
+        $next();
+        $start = microtime(true);
+        $result = $open();
+        $out[$name][] = array(round(microtime(true) - $start, 2), $result);
+    }
+}
+echo json_encode($out);
+PHP, $tmp, array('-d', 'default_socket_timeout=5'));
+            foreach ($got as $name => $requests) {
+                propAssert(array_column($requests, 1) === array(null, null, null) && max(array_column($requests, 0)) < 3, "a Redis that stopped answering holds up the {$name}: [seconds, result] of three requests " . $json($requests));
+            }
+        }
+
+        // 4. 地址替换：留空按 play，img 与 pic 相同；其他类型一条 SQL 都不发，直接拒绝
+        $replace = \App\Service\Content\DomainReplaceService::class;
+        $db = new class(array('type' => 'sqlite', 'master' => array('tablepre' => 'nn_'))) extends PdoDriver {
+            public array $queries = array();
+            public function connect(): ?\PDO { return null; }
+            public function prepare_execute(string $sql, array $params = array())
+            {
+                $this->queries[] = $sql;
+                return new class { public function fetchAll($mode = null): array { return array(); } };
+            }
+        };
+        propSandbox($db, array(), array(), static function () use ($replace, $db, $is) {
+            $rule = array('old_domain' => 'old.example.com', 'new_domain' => 'new.example.com', 'timeout' => 60);
+            $is(array($replace::run($rule)['code'], $replace::run($rule)['col']), array(0, 'play_url'), 'a replacement without a type');
+            foreach (array('' => 'play_url', ' ' => 'play_url', 'play' => 'play_url', ' Play ' => 'play_url', 'pic' => 'pic', 'img' => 'pic', 'IMG' => 'pic') as $type => $col) {
+                $db->queries = array();
+                $res = $replace::run(array('type' => $type) + $rule);
+                $is(array($res['code'], $res['col'], str_contains($db->queries[0] ?? '', "`{$col}`")), array(0, $col, true), "a replacement of type '{$type}': code, column, the column is in the SQL");
+            }
+            $db->queries = array();
+            foreach (array('picture', 'evil', 'play_url', 'play,pic', '0', 0, 'pic`', array('pic')) as $type) {
+                $is($replace::run(array('type' => $type) + $rule), array('code' => -1, 'msg' => '替换类型无效（仅支持 play、pic、img）', 'updated' => 0, 'col' => '', 'old' => 'old.example.com', 'new' => 'new.example.com', 'timeout' => 60), 'a replacement of type ' . json_encode($type));
+            }
+            $is($db->queries, array(), 'SQL sent for refused types');
+            // 商店推送走批量入口，类型原样传进来：认不出的跳过，其余照常执行
+            $batch = $replace::runBatch(array(array('type' => 'evil') + $rule, array('type' => 'img') + $rule, array('type' => '') + $rule, $rule));
+            $is(array($batch['code'], $batch['applied'], $batch['skipped'], $batch['failed']), array(0, 3, 1, 0), 'a pushed batch with one unknown type: code, applied, skipped, failed');
+        });
+
+        // 5. 列表页没有有效的 cid：页面和 JSON 都是 404。密码提示写清长度，MD5 摘要另给说明
+        function_exists('PropRoute\http_response_code') || eval('namespace PropRoute; function http_response_code($code) { $GLOBALS["prop_status"] = $code; return true; }');
+        foreach (array('missing' => array(), 'empty' => array(1 => ''), 'zero' => array(1 => '0'), 'not a number' => array(1 => 'abc')) as $name => $request) {
+            foreach (array('page' => array(false, array('view', 0, '404.html', 404)), 'JSON' => array(true, array('message', -1, lang('data_malformation'), 404))) as $kind => list($wantsJson, $want)) {
+                $GLOBALS['prop_status'] = 200;
+                $signal = propRoute('route/list.php', array('json' => $wantsJson, 'conf' => App::get('conf')), array(0 => 'lists') + $request);
+                $is(array($signal->kind, $signal->status, $signal->getMessage(), $GLOBALS['prop_status']), $want, "a list {$kind} with a cid that is {$name}: outcome, code, text, HTTP status");
+            }
+        }
+        foreach (array('123' => '6～64', str_repeat('x', 65) => '6～64', md5('secret') => 'MD5', strtoupper(md5('secret')) => 'MD5') as $password => $hint) {
+            $err = '';
+            propAssert(is_password((string)$password, $err) === FALSE && str_contains($err, $hint), "the password {$password} is refused with: {$err}");
+        }
+        propAssert(is_password('123456', $err) === TRUE && is_password(str_repeat('x', 64), $err) === TRUE, 'a password of 6 or 64 characters is refused');
+        foreach (array('password_length_incorrect' => '64', 'password_is_digest' => 'MD5') as $key => $hint) propAssert(str_contains(\App\Service\System\LanguageService::get($key, 'en_us'), $hint), "en_us has no text for {$key}");
+
+        // 6. 发行包。在一个手工写成的 git 仓库上执行真实的打包脚本：该带的一个不少，不该带的一个不多
+        $git = $tmp . '/git';
+        $object = static function (string $type, string $body) use ($git): string {
+            $raw = $type . ' ' . strlen($body) . "\0" . $body;
+            $sha = sha1($raw);
+            is_dir($dir = $git . '/objects/' . substr($sha, 0, 2)) || mkdir($dir, 0755, true);
+            file_put_contents($dir . '/' . substr($sha, 2), gzcompress($raw));
+            return $sha;
+        };
+        $tree = static function (array $files) use (&$tree, $object): string { // 路径 => 内容，或 array(模式, 内容)
+            $names = $dirs = array();
+            foreach ($files as $path => $file) {
+                list($name, $rest) = explode('/', $path, 2) + array(1 => null);
+                if (null !== $rest) $dirs[$name][$rest] = $file;
+                else $names[$name] = is_array($file) ? array($file[0], $object('blob', $file[1])) : array('100644', $object('blob', $file));
+            }
+            foreach ($dirs as $name => $inner) $names[$name] = array('40000', $tree($inner));
+            ksort($names, SORT_STRING);
+            $body = '';
+            foreach ($names as $name => list($mode, $sha)) $body .= "{$mode} {$name}\0" . hex2bin($sha);
+            return $object('tree', $body);
+        };
+        $commit = static fn(array $files): string => $object('commit', "tree {$tree($files)}\nauthor A <a@example.com> 1750000000 +0800\ncommitter A <a@example.com> 1750000001 +0800\n\ncommitter B <b@example.com> 1 +0000\n");
+        $build = static function (string $out, string $ref = '', array $env = array()) use ($root, $git): array { // 返回 array(退出码, 标准输出, 标准错误)
+            $proc = proc_open(array_merge(array(PHP_BINARY, $root . '/tools/build_release_zip.php', $out), '' === $ref ? array() : array($ref)), array(1 => array('pipe', 'w'), 2 => array('pipe', 'w')), $pipes, null, $env + array('GIT_DIR' => $git) + getenv());
+            propAssert(is_resource($proc), 'cannot start the release script');
+            $output = array((string)stream_get_contents($pipes[1]), (string)stream_get_contents($pipes[2]));
+            return array_merge(array(proc_close($proc)), $output);
+        };
+        $kept = array('.htaccess.example' => 'x', 'README.md' => 'x', 'index.php' => 'x', 'plugin.php' => array('100755', 'run'), 'core/admin/tools/config.php' => 'x', 'core/config/upgrade_deleted.php' => 'x', 'data/.htaccess' => 'x', 'plugins/demo/docker/throttle.php' => 'x',
+            'runtime/.gitkeep' => '', 'runtime/log/.gitkeep' => '', 'static/123' => 'x', 'static/中文 名.png' => random_bytes(70000), 'template/default/html/.htaccess' => 'x', 'template/default/conf/domain.php' => 'x');
+        foreach (array('core/config/config.default.php', 'core/config/throttle.default.php', 'tools/.htaccess', 'tools/collect.php', 'tools/queue_worker.php') as $path) $kept[$path] = (string)file_get_contents("{$root}/{$path}");
+        $dropped = array_fill_keys(array('.dockerignore', '.env', '.env.example', '.gitattributes', '.github/workflows/ci.yml', '.gitignore', '.skills/.htaccess', '.skills/更新记录.md', 'CLAUDE.md', 'Dockerfile', 'docker-compose.yml', 'docker/nginx.conf', 'install.lock',
+            'core/config/config.php', 'core/config/database.php', 'core/config/domain.php', 'core/config/install.lock', 'core/config/site.php', 'core/config/throttle.php', 'core/install.lock', 'data/config.php', 'data/domain.php', 'data/install.lock', 'data/other.php',
+            'data/throttle.php', 'template/default/.gitattributes', 'tools/av_precheck.sh', 'tools/build_release_zip.php', 'tools/cache_selftest.php', 'tools/code_guard.php', 'tools/property_selftest.php', 'tools/tmpl_compat_scan.php', 'tools/tmpl_selftest.php'), 'must not ship');
+        $main = $commit($kept + $dropped);
+        $tag = $object('tag', "object {$main}\ntype commit\ntag v1\ntagger A <a@example.com> 1750000000 +0800\n\nv1\n");
+        mkdir($git . '/refs/heads/dev', 0755, true);
+        file_put_contents($git . '/HEAD', "ref: refs/heads/main\n");
+        file_put_contents($git . '/refs/heads/main', $main . "\n");
+        file_put_contents($git . '/packed-refs', "# pack-refs with: peeled fully-peeled sorted \n{$main} refs/remotes/origin/main\n{$tag} refs/tags/v1\n^{$main}\n");
+        $version = (include "{$root}/core/config/config.default.php")['version'];
+        $entries = static function (string $file): array { // 条目名 => 内容；顺便用升级时的校验再查一遍
+            $zip = new \ZipArchive();
+            propAssert($zip->open($file) === true && \App\Service\System\CloudOpsService::validateUpgradeZip($zip), basename($file) . ' cannot be used for an upgrade');
+            $files = array();
+            for ($i = 0; $i < $zip->numFiles; $i++) $files[$zip->getNameIndex($i)] = $zip->getFromIndex($i);
+            $zip->getExternalAttributesName('plugin.php', $system, $attributes);
+            $zip->close();
+            return array($files, $attributes >> 16);
+        };
+        $out = $tmp . '/release.zip';
+        list($exit, $stdout, $stderr) = $build($out);
+        propAssert($exit === 0 && $stderr === '' && str_contains($stdout, $main) && str_contains($stdout, $version) && str_contains($stdout, count($kept) . ' 个') && str_contains($stdout, (string)hash_file('sha256', $out)), "packing HEAD ended with {$exit}: {$stdout}{$stderr}");
+        list($files, $mode) = $entries($out);
+        ksort($kept, SORT_STRING);
+        $is(array_keys($files), array_keys($kept), 'files in the release package');
+        foreach ($kept as $path => $body) propAssert($files[$path] === (is_array($body) ? $body[1] : $body), "{$path} was changed on its way into the package");
+        $is(decoct($mode), '100755', 'the mode of an executable file');
+        $hash = hash_file('sha256', $out);
+        foreach (array('main', 'refs/heads/main', 'v1', 'origin/main', $main, substr($main, 0, 12)) as $ref) {
+            list($exit, $stdout, $stderr) = $build($again = $tmp . '/again.zip', $ref, array('TZ' => 'XYZ-9'));
+            propAssert($exit === 0 && str_contains($stdout, $main) && hash_file('sha256', $again) === $hash, "packing {$ref} in another time zone ended with {$exit} and a different package: {$stdout}{$stderr}");
+        }
+        // 失败时说明原因、退出码非零、不留下产物；还没开始写就失败的，原来的同名包不动
+        foreach (array('no-such-branch' => '找不到', 'main~1' => '不支持', str_repeat('0', 40) => '没有', $tree(array('a' => 'x')) => '不是一个提交') as $ref => $reason) {
+            list($exit, , $stderr) = $build($out, (string)$ref);
+            propAssert($exit === 1 && str_contains($stderr, $reason) && hash_file('sha256', $out) === $hash, "packing {$ref} ended with {$exit}: {$stderr}");
+        }
+        foreach (array(
+            'a symbolic link' => array(array('static/link' => array('120000', '/etc/passwd')) + $kept, 'symlink'),
+            'two names that differ in case only' => array(array('INDEX.php' => 'x') + $kept, 'duplicate'),
+            'no version' => array(array('core/config/config.default.php' => '<?php return array();') + $kept, '版本号'),
+        ) as $name => list($files, $reason)) {
+            copy($again, $out);
+            list($exit, , $stderr) = $build($out, $commit($files));
+            clearstatcache();
+            propAssert($exit === 1 && str_contains($stderr, $reason) && glob($out . '*') === array(), "a commit with {$name} ended with {$exit}, left " . $json(array_map('basename', glob($out . '*'))) . " and said: {$stderr}");
+        }
+        $broken = $kept;
+        unset($broken['core/config/throttle.default.php']);
+        list($exit, , $stderr) = $build($out, $commit($broken));
+        propAssert($exit === 0 && str_contains($stderr, 'throttle.default.php'), "nobody is told that the package has no throttle.default.php: {$exit} {$stderr}");
+        $blob = sha1('blob ' . strlen($kept['tools/collect.php']) . "\0" . $kept['tools/collect.php']);
+        file_put_contents($git . '/objects/' . substr($blob, 0, 2) . '/' . substr($blob, 2), gzcompress("blob 1\0x"));
+        list($exit, , $stderr) = $build($again);
+        propAssert($exit === 1 && str_contains($stderr, '损坏') && hash_file('sha256', $again) === $hash, "a damaged git object ended with {$exit}: {$stderr}");
+        foreach (array($tmp . '/release.tar', $tmp . '/.zip') as $bad) $is(array($build($bad)[0], is_file($bad)), array(2, false), 'exit code and file for the output name ' . basename($bad));
+
+        // 有真实仓库时再打一次 HEAD：大部分对象在 pack 里，要还原 delta
+        if (is_dir($root . '/.git/objects')) {
+            list($exit, $stdout, $stderr) = $build($out, 'HEAD', array('GIT_DIR' => $root . '/.git'));
+            propAssert($exit === 0, "packing HEAD of this repository ended with {$exit}: {$stdout}{$stderr}");
+            $names = array_keys($entries($out)[0]);
+            $is(array_values(array_diff(array('index.php', 'core/config/config.default.php', 'tools/.htaccess', 'tools/collect.php', 'tools/queue_worker.php'), $names)), array(), 'files missing from the package of HEAD');
+            $is(array_values(array_intersect($names, array_keys($dropped))), array(), 'files that must not be in the package of HEAD');
+            $is(array_values(preg_grep('#selftest|^(?:docker|\.skills|\.git)|^tools/(?!\.htaccess$|collect\.php$|queue_worker\.php$)#', $names)), array(), 'development files in the package of HEAD');
+            propAssert(in_array('core/config/throttle.default.php', $names, true) !== str_contains($stderr, 'throttle.default.php'), 'the package of HEAD has no throttle.default.php and nobody is told');
+        }
+    } finally {
+        rmdir_recusive($tmp);
+    }
 });
 
 echo "\n";

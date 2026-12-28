@@ -43,10 +43,12 @@ NiuNiuCMS 是一个基于 PHP + MySQL 的视频内容管理系统，包含前台
 3. 访问 `install.php`，按向导完成安装（向导会自动生成 `data/config.php`，无需手动准备）。从公网访问向导时要填一次性安装令牌，在 `runtime/install_token.php` 的第 2 行；也可以事先用环境变量 `NNCMS_INSTALL_TOKEN` 指定。站点前面有同机反向代理（或 Docker 端口转发）且代理没有传 `X-Forwarded-For` 时，向导会把公网访客当成本机、不要求令牌，这种环境请务必设置 `NNCMS_INSTALL_TOKEN`。
 4. 如主机装有安全/杀毒软件（Imunify360、ClamAV 等），请确认 `core/` 下的文件未被隔离；缺失核心文件时程序会提示具体文件名。
 5. Apache：目录级防护随包附带在 `core/`、`runtime/`、`tools/`、`.skills/`、`plugins/`、`upload/` 下的 `.htaccess` 中，需要站点开启 `AllowOverride All`（至少 AuthConfig、Limit），安装向导会探测并提示是否生效；根目录 `.htaccess`（伪静态）仍由站点自行维护。Nginx 请参照部署示例配置禁止访问规则（须拒绝 `data/`、`tools/`；`install.php` 的锁文件检测须包含 `data/install.lock`）。
+6. 用 IP 或 `localhost` 完成安装时，向导不会登记域名。正式绑定域名上线前，请在 `data/config.php` 里填写 `site_host`（主站域名）和 `allowed_hosts`（其余域名，用逗号分隔），并让反向代理只接受这些域名。不填时域名白名单不生效；服务器用默认虚拟主机（`server_name _`）的，整页缓存也不会启用。
+7. 访问限流默认开启，单个 IP 每分钟最多 300 次。站点前面还有反向代理，或用了 Cloudflare 以外的 CDN 时，请在后台「设置」里打开「开启CDN」，并填写受信回源 IP；否则所有访客会被当成同一个 IP，一起被限流。
 
 ## 升级说明（安全审查第 1 轮，2026-10-24）
 
-- **建议升级后更换 `auth_key`**：旧版本中模板表达式可读取全局配置，`auth_key` 存在被泄露的可能。`auth_key` 用于 Cookie/会话签名、加密链接与 api.php 机器通道令牌，更换后所有用户需要重新登录，已在云端登记的 api 令牌也会失效（需要的话重新上报登记、更新计划任务里的 cron URL）。超级管理员可在后台「设置 → 更换密钥」一键更换（需要 `core/config/config.php` 可写；成功后只显示一次新的 api 令牌）；也可以手动在 `core/config/config.php` 中把 `auth_key` 换成新的 64 位随机串（例如 `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'`）。
+- **建议升级后更换 `auth_key`**：旧版本中模板表达式可读取全局配置，`auth_key` 存在被泄露的可能。`auth_key` 用于 Cookie/会话签名、加密链接与 api.php 机器通道令牌，更换后所有用户需要重新登录，已在云端登记的 api 令牌也会失效（需要的话重新上报登记、更新计划任务里的 cron URL）。超级管理员可在后台「设置 → 更换密钥」一键更换（新密钥写入 `data/config.php`，`core/` 只读的站点也能用；成功后只显示一次新的 api 令牌）；也可以手动在 `data/config.php` 中把 `auth_key` 换成新的 64 位随机串（例如 `php -r 'echo bin2hex(random_bytes(32)), PHP_EOL;'`）。旧站点如果还没有 `data/config.php`，手动修改时改 `core/config/config.php`。
 - 出站内网拦截 `outbound_block_private` 出厂默认改为 `1`（拦截回环/内网/云元数据地址，商店 `cloud_api` 主机仍豁免）。新安装自动生效；存量站点 `config.php` 里显式写了 `0` 的保持不变，建议确认无内网采集源后改为 `1`。使用本机或内网 Elasticsearch 时，在站点配置文件中写 `'es_private_origin' => 'http://127.0.0.1:9200'`（换成实际地址），只对这一个地址放行，不需要关闭整个拦截。
 - 安装向导「上报安装信息」默认不勾选，并写明上报内容与授权范围；管理员密码最少 12 位。
 - 模板表达式只能读取经过脱敏的 `$conf` 公开配置，禁止访问 `$GLOBALS`/超全局变量、赋值与 print/echo/exit 等语句，`user_read`、`setting_get` 不再允许在模板中调用。
@@ -77,6 +79,7 @@ NiuNiuCMS 是一个基于 PHP + MySQL 的视频内容管理系统，包含前台
 
 为便于升级与权限隔离，运行时可写配置集中存放于项目根目录下的 `data/`：
 `config.php`、`domain.php`、`throttle.php`、`install.lock`(以及可选的 `database.php`)。
+发行包和升级包都不带 `domain.php`、`throttle.php`，没有它们也能正常运行：前者按没有站群处理；后者用出厂默认值 `core/config/throttle.default.php`，默认开启限流，在后台「设置 → 限速设置」保存后写入 `data/throttle.php`。
 
 **解析规则(`core/paths.php`)：**
 - 读取 `nncms_runtime_path($name)`：优先 `data/$name`；不存在时回退 `core/config/$name`(`install.lock` 再回退 `core/install.lock`)。读取无副作用。

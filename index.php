@@ -141,8 +141,8 @@ $conf = include $configFile;
 !defined('APP_VERSION') AND define('APP_VERSION', isset($conf['version']) ? (string)$conf['version'] : '1.0.0');
 !defined('ADMIN_PATH') AND define('ADMIN_PATH', APP_PATH . 'core/admin/'); // 后台代码已迁移 core/admin/
 
-// 站群域名处理
-$domain = (@include nncms_runtime_path('domain.php'));
+// 站群域名处理（新装站没有 domain.php，按没有站群处理）
+$domain = is_file(nncms_runtime_path('domain.php')) ? (@include nncms_runtime_path('domain.php')) : null;
 is_array($domain) or $domain = array('site' => array());
 // 站群匹配：完整主机名（如 m.a.com）精确命中优先，其次 www/裸域配对，再回退主域名（a.com，覆盖其全部子域名）。
 // 旧 domain.php 的键均为主域名，行为不变（安全审查第 2 轮 U-8）。

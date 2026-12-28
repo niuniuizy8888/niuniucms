@@ -83,23 +83,19 @@ function login_uid_key(string $scope, int $uid): string
 }
 
 /**
- * 同 IP 登录限流参数：读 throttle.php 的 login_max/login_window（后台「限速设置」保存）。
- * 未保存过时返回调用方给的默认值（前台 5/300、后台 10/300 历史口径不变）。
- * @param int $def_max 未配置时的次数
- * @param int $def_window 未配置时的窗口（秒）
+ * 同 IP 登录限流参数，前后台共用：读 throttle.php 的 login_max/login_window（后台「限速设置」保存），
+ * 没有保存过时用出厂默认值。
  * @return array{0:int,1:int} [max, window]
  */
-function login_rate_limits(int $def_max, int $def_window): array
+function login_rate_limits(): array
 {
     static $t = NULL;
     if (NULL === $t) {
         $f = function_exists('nncms_runtime_path') ? nncms_runtime_path('throttle.php') : '';
         $t = ($f && is_file($f)) ? include $f : array();
-        is_array($t) or $t = array();
+        $t = array_merge(\App\Middleware\ThrottleMiddleware::defaults(), is_array($t) ? $t : array());
     }
-    $max = isset($t['login_max']) ? max(1, intval($t['login_max'])) : $def_max;
-    $window = isset($t['login_window']) ? max(10, intval($t['login_window'])) : $def_window;
-    return array($max, $window);
+    return array(max(1, intval($t['login_max'])), max(10, intval($t['login_window'])));
 }
 
 /**

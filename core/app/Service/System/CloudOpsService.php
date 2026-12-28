@@ -1835,8 +1835,10 @@ class CloudOpsService
         // 兼容壳：解析/校验/转义统一在 ConfigBootstrapService::batchAddDomainSites（此前本处 site_name 未转义、
         // 域名不校验、填 0 的伪静态被随机化）。后台入口已直接调用新实现，本方法仅为旧插件保留。
         // 旧插件 API 语义是「留空即随机」，此处显式传 random 以保持兼容（后台默认已改为跟随主站）。
-        $domain = include \nncms_runtime_path('domain.php');
-        $res = \App\Service\Admin\ConfigBootstrapService::batchAddDomainSites(is_array($domain) ? $domain : array(), (string)$input_text, array('random_path' => TRUE, 'random_rewrite' => TRUE));
+        // 新装站没有 domain.php，按还没有站群处理
+        $domainFile = \nncms_runtime_path('domain.php');
+        $domain = is_file($domainFile) ? include $domainFile : null;
+        $res = \App\Service\Admin\ConfigBootstrapService::batchAddDomainSites(is_array($domain) ? $domain : array('site' => array()), (string)$input_text, array('random_path' => TRUE, 'random_rewrite' => TRUE));
         return $res['msg'];
     }
 }
