@@ -36,8 +36,8 @@ $BUDGETS = array(
     'discarded-bull-token-set'         => 0,   // 禁止丢弃 bull_token_set() 返回值（防隐式写入/24 槽 LRU 挤出/前后端 scene 漂移）
     'double-urlencode-pagination'      => 0,   // 禁止给 url($route, $extra) 再手动 urlencode（http_build_query 会双重编码 %25）
     'admin-get-form-missing-route'     => 0,   // 后台 <form method="get"> 必须提交到 admin_entry 且带 hidden name="0"（防 action 查询串丢失跳回首页）
-    'service-missing-return-type'      => 295, // 棘轮上限（479 -> 411 -> 295，只减不增）
-    'service-message-exit'             => 180, // 棘轮上限（230 -> 193 -> 180，只减不增）
+    'service-missing-return-type'      => 289, // 棘轮上限（479 -> 411 -> 295 -> 289，只减不增）
+    'service-message-exit'             => 174, // 棘轮上限（230 -> 193 -> 180 -> 174，只减不增）
 );
 
 $findings = array();
