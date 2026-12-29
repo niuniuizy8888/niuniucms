@@ -149,7 +149,7 @@ return array(
   'category_sub_num' => 6,
   'url_rewrite_on' => 0,
   // （历史死键 disabled_plugin 已移除，真实开关为上方 disabled_addons）
-  'version' => '1.0.5',
+  'version' => '1.0.6',
   'installed' => 0,
   'compress' => 1, // 代码压缩 0关闭 1仅压缩php、html代码(不压缩js代码) 2压缩全部代码 如果启用压缩出现错误，请关闭，删除html中的所有注释，并且js代码按照英文分号结束的地方加上分号; 
   'down_pic' => 0,
