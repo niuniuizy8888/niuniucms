@@ -40,21 +40,24 @@ trait SetManagePlayerTrait
     }
 
     /**
-     * 播放器配置页数据装配：直接取 conf['vodplayer'] 映射列表，签发 add/save 两个场景的
+     * 播放器配置页数据装配：按 sort 升序整理 conf['vodplayer'] 映射列表，签发 add/save 两个场景的
      * safe_token（admin_set_player_add / admin_set_player，供页内两类写操作分别校验）。
      * @param array $conf 站点配置（含 vodplayer 表）
      * @param int $uid 管理员 ID
-     * @return array header/arrlist/safe_token/safe_token_save
+     * @return array header/arrlist/next_rank/safe_token/safe_token_save
      */
     public static function playerPage(array $conf, int $uid): array
     {
         $add_token = bull_token_set($uid, 'admin_set_player_add');
         $save_token = bull_token_set($uid, 'admin_set_player');
+        $raw = isset($conf['vodplayer']) && is_array($conf['vodplayer']) ? $conf['vodplayer'] : array();
+        $arrlist = PlayerConfigService::sortMap($raw);
         return array(
             'header' => array(
                 'title' => lang('player_set'),
             ),
-            'arrlist' => $conf['vodplayer'],
+            'arrlist' => $arrlist,
+            'next_rank' => PlayerConfigService::nextRank($arrlist),
             'safe_token' => $add_token,
             'safe_token_save' => $save_token,
         );
@@ -63,9 +66,8 @@ trait SetManagePlayerTrait
     /**
      * 播放器批量保存（排序/删除二合一）：verifyToken（场景 admin_set_player）后按 type 分流——
      * type==2 走 PlayerConfigService::sort(_POST('data')) 重排，否则按 from 键删除该播放器。
-     * 两分支均先记 player_modify 审计再执行；Service 内部失败以 message 终止，故返回恒 code=0。
      * @param int $uid 管理员 ID
-     * @return array code/message
+     * @return array code/message/extra
      */
     public static function savePlayer(int $uid): array
     {
@@ -78,7 +80,11 @@ trait SetManagePlayerTrait
                 return array('code' => -1, 'message' => lang('data_malformation'));
             }
             $result = PlayerConfigService::sort($data);
-            return array('code' => empty($result['success']) ? -1 : 0, 'message' => $result['msg']);
+            return array(
+                'code' => empty($result['success']) ? -1 : 0,
+                'message' => $result['msg'],
+                'extra' => isset($result['order']) && is_array($result['order']) ? array('order' => $result['order']) : array(),
+            );
         }
         $result = PlayerConfigService::delete(admin_param_text('from', '', 50));
         return array('code' => empty($result['success']) ? -1 : 0, 'message' => $result['msg']);

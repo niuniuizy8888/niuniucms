@@ -1,11 +1,12 @@
 <?php include _include(ADMIN_PATH.'html/head.html');?>
+<?php $totalPlayers = is_array($arrlist) ? count($arrlist) : 0; $defaultNextRank = intval($next_rank ?? 100); ?>
 <div class="main-content app-content">
     <div class="side-app">
                 <?php include _include(ADMIN_PATH.'html/partials/set_tabs.html');?>
 <div class="card">
             <div class="card-header">
                 <div class="card-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>
-                <h2 class="card-title">播放器设置</h2>
+                <h2 class="card-title">播放器设置 <span class="badge bg-secondary ms-1" id="playerCountBadge">共 <?php echo $totalPlayers; ?> 个</span></h2>
                 <div class="card-actions">
                     <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#cate-post">添加播放器</button>
                 </div>
@@ -31,7 +32,8 @@
                                         </div>
                                         <div class="col-md-6">
                                             <label class="form-label">排序 <span class="text-danger">*</span></label>
-                                            <input type="text" name="player_rank" class="form-control" placeholder="排序">
+                                            <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $defaultNextRank; ?>" placeholder="越小越靠前">
+                                            <div class="form-text">数字越小越靠前（0～999999）。</div>
                                         </div>
                                         <div class="col-md-6">
                                             <label class="form-label">URL</label>
@@ -50,26 +52,61 @@
                 </div>
             </div>
             <div class="card-body">
+                <div class="nn-player-sort-bar">
+                    <div class="nn-player-sort-hint">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                        <span><strong>数字越小越靠前</strong>，决定前台详情页与播放页线路顺序（排在最前的有效线路为默认首选）。可拖拽手柄、点击置顶/上下移，或改数字后保存。</span>
+                    </div>
+                    <?php if ($totalPlayers > 0) { ?>
+                    <div class="nn-player-sort-actions">
+                        <span class="nn-player-dirty-badge" id="playerDirtyBadge" hidden>有未保存的排序更改</span>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnPreviewOrder" title="按当前数字从小到大排列行">按序号预览</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnNormalizeRank" title="按当前顺序整理为 10、20、30…">整理序号</button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btnResetOrder" hidden>还原</button>
+                        <button type="button" class="btn btn-primary btn-sm rank" id="btnSaveRankTop">保存排序</button>
+                    </div>
+                    <?php } ?>
+                </div>
                 <div class="table-responsive">
-                    <table class="table">
+                    <table class="table nn-player-table">
                         <thead>
                             <tr>
-                                <th class="text-center" style="width:80px;">排序</th>
-                                <th class="text-center">名称</th>
-                                <th class="text-center">代码</th>
+                                <th style="width:236px;">排序 <span class="nn-th-hint">小→前</span></th>
+                                <th style="min-width:160px;">名称</th>
+                                <th style="width:150px;">代码</th>
                                 <th>URL</th>
-                                <th class="text-center" style="width:120px;">管理</th>
+                                <th class="text-center" style="width:100px;">管理</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            <?php $page_modals = ''; $playerModalIdx = 0; // 弹窗 id 用序号：代码可以带点（cdn.m3u8），拼进 #选择器会被当成类名，弹窗打不开 ?>
-                            <?php if ($arrlist) { foreach($arrlist as $key => &$val) { $playerModalIdx++; ?>
-                            <tr align="center" rowid="<?php echo xn_h($val['from']);; ?>">
-                                <td class="text-center">
-                                    <input type="text" class="form-control form-control-sm" name="rank" value="<?php echo xn_h($val['sort']);; ?>" rank="<?php echo xn_h($val['sort']);;?>" id="<?php echo xn_h($val['from']);;?>" placeholder="排序" style="width:70px;">
+                        <tbody id="playerSortBody" class="nn-player-tbody">
+                            <?php $page_modals = ''; $playerModalIdx = 0; $totalPlayers = is_array($arrlist ?? null) ? count($arrlist) : 0; // 弹窗 id 用序号：代码可以带点（cdn.m3u8），拼进 #选择器会被当成类名，弹窗打不开 ?>
+                            <?php if ($totalPlayers > 0) { foreach($arrlist as $key => &$val) { $playerModalIdx++; $sortInt = isset($val['sort']) && is_numeric($val['sort']) ? intval($val['sort']) : 1000; ?>
+                            <tr class="nn-player-row" rowid="<?php echo xn_h($val['from']); ?>" data-from="<?php echo xn_h($val['from']); ?>" data-name="<?php echo xn_h($val['show']); ?>">
+                                <td class="nn-player-sort-cell">
+                                    <div class="nn-sort-control">
+                                        <button type="button" class="nn-drag-handle" aria-label="拖拽调整「<?php echo xn_h($val['show']); ?>」排序" title="按住拖拽排序">
+                                            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                                <circle cx="5" cy="3.5" r="1.25"/><circle cx="11" cy="3.5" r="1.25"/>
+                                                <circle cx="5" cy="8" r="1.25"/><circle cx="11" cy="8" r="1.25"/>
+                                                <circle cx="5" cy="12.5" r="1.25"/><circle cx="11" cy="12.5" r="1.25"/>
+                                            </svg>
+                                        </button>
+                                        <span class="nn-player-pos<?php echo $playerModalIdx === 1 ? ' is-first' : ''; ?>" title="当前排位"><?php echo $playerModalIdx; ?></span>
+                                        <input type="number" inputmode="numeric" min="0" max="999999" step="1" class="form-control form-control-sm nn-player-rank-input" name="rank" value="<?php echo $sortInt; ?>" data-from="<?php echo xn_h($val['from']); ?>" data-old-rank="<?php echo $sortInt; ?>" aria-label="<?php echo xn_h($val['show']); ?> 排序值" placeholder="排序">
+                                        <div class="nn-move-group" role="group" aria-label="调整「<?php echo xn_h($val['show']); ?>」位置">
+                                            <button type="button" class="icon-btn nn-move-btn" data-move="top" title="置顶" aria-label="将「<?php echo xn_h($val['show']); ?>」置顶"<?php echo $playerModalIdx === 1 ? ' disabled' : ''; ?>><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="5" x2="19" y2="5"/><polyline points="7 14 12 9 17 14"/><line x1="12" y1="9" x2="12" y2="20"/></svg></button>
+                                            <button type="button" class="icon-btn nn-move-btn" data-move="up" title="上移" aria-label="将「<?php echo xn_h($val['show']); ?>」上移"<?php echo $playerModalIdx === 1 ? ' disabled' : ''; ?>><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg></button>
+                                            <button type="button" class="icon-btn nn-move-btn" data-move="down" title="下移" aria-label="将「<?php echo xn_h($val['show']); ?>」下移"<?php echo $playerModalIdx === $totalPlayers ? ' disabled' : ''; ?>><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+                                        </div>
+                                    </div>
                                 </td>
-                                <td><?php echo xn_h($val['show']);;?></td>
-                                <td><?php echo xn_h($val['from']);;?></td>
+                                <td>
+                                    <div class="nn-player-name-cell">
+                                        <span class="nn-player-name-text"><?php echo xn_h($val['show']); ?></span>
+                                        <span class="nn-player-first-tag"<?php echo $playerModalIdx === 1 ? '' : ' hidden'; ?>>首选</span>
+                                    </div>
+                                </td>
+                                <td><code class="nn-player-code"><?php echo xn_h($val['from']); ?></code></td>
                                 <td class="text-start" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;"><?php echo $val['parse'] !== '' ? xn_h($val['parse']) : '<span class="badge bg-success">站内本地播放器</span>'; ?></td>
                                 <td class="text-center">
                                     <button type="button" class="icon-btn" data-bs-toggle="modal" data-bs-target="#player-modal-<?php echo $playerModalIdx; ?>" title="编辑"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>
@@ -93,20 +130,20 @@
                                                 <div class="row g-3">
                                                     <div class="col-md-4">
                                                         <label class="form-label">名称 <span class="text-danger">*</span></label>
-                                                        <input type="text" name="player_name" class="form-control" value="<?php echo xn_h($val['show']);;?>">
+                                                        <input type="text" name="player_name" class="form-control" value="<?php echo xn_h($val['show']); ?>">
                                                     </div>
                                                     <div class="col-md-4">
                                                         <label class="form-label">代码 <span class="text-danger">*</span></label>
-                                                        <input type="text" name="player_code" class="form-control" value="<?php echo xn_h($val['from']);;?>" readonly title="影片按代码匹配播放器，不能修改">
-                                                        <input type="hidden" name="player_edit" value="<?php echo xn_h($val['from']);;?>">
+                                                        <input type="text" name="player_code" class="form-control" value="<?php echo xn_h($val['from']); ?>" readonly title="影片按代码匹配播放器，不能修改">
+                                                        <input type="hidden" name="player_edit" value="<?php echo xn_h($val['from']); ?>">
                                                     </div>
                                                     <div class="col-md-4">
                                                         <label class="form-label">排序 <span class="text-danger">*</span></label>
-                                                        <input type="text" name="player_rank" class="form-control" value="<?php echo xn_h($val['sort']);;?>">
+                                                        <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $sortInt; ?>">
                                                     </div>
                                                     <div class="col-12">
                                                         <label class="form-label">URL</label>
-                                                        <input type="text" name="player_url" class="form-control" value="<?php echo xn_h($val['parse']);;?>" placeholder="留空 = 站内本地播放器">
+                                                        <input type="text" name="player_url" class="form-control" value="<?php echo xn_h($val['parse']); ?>" placeholder="留空 = 站内本地播放器">
                                                         <div class="form-text">留空即用站内本地播放器（artplayer + 弹幕，不外链）；采集接口「导入分类」不会覆写站内播放器地址。</div>
                                                     </div>
                                                 </div>
@@ -126,9 +163,11 @@
                         </tbody>
                     </table>
                 </div>
-                <div class="text-center mt-3">
-                    <button class="btn btn-primary rank">保存排序</button>
+                <?php if ($totalPlayers > 0) { ?>
+                <div class="nn-player-sort-footer">
+                    <button type="button" class="btn btn-primary rank" id="btnSaveRankBottom">保存排序</button>
                 </div>
+                <?php } ?>
             </div>
         </div>
     </div>

@@ -35,7 +35,7 @@ switch ($action) {
             include _include(ADMIN_PATH . 'html/set_player.html');
         } elseif ('POST' == $method) {
             $result = \App\Service\Admin\SetManageService::savePlayer($uid);
-            message($result['code'], $result['message']);
+            message($result['code'], $result['message'], $result['extra'] ?? array());
         }
         break;
     case 'danmu':

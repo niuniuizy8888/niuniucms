@@ -118,6 +118,8 @@ class ApiSourceService
             if ($resolvedModel !== null) $entry['model'] = $resolvedModel;
             $apiMap[$code] = $entry;
             if ($keepPlayer) return ['api' => $apiMap];
+            $existingSort = \App\Service\Admin\PlayerConfigService::sortValue($playerMap[$code] ?? null, 1000);
+            $preferExternal = !empty($playerMap[$code]['prefer_external']) && '' !== $play;
             unset($playerMap[$code]);
             $playerMap[$code] = [
                 'status' => '1',
@@ -127,9 +129,12 @@ class ApiSourceService
                 'target' => '_self',
                 'ps' => '1',
                 'parse' => $play,
-                'sort' => '1000',
-                'tip' => '无需安装任何插件',
+                'sort' => $existingSort,
+                'tip' => '' === $play ? '站内本地播放器，无需安装任何插件' : '无需安装任何插件',
             ];
+            if ($preferExternal) {
+                $playerMap[$code]['prefer_external'] = 1;
+            }
             return ['api' => $apiMap, 'vodplayer' => $playerMap];
         });
         if ($denied) {
@@ -141,8 +146,8 @@ class ApiSourceService
         if (!$ok) {
             return ['success' => false, 'msg' => '保存采集源失败，请稍后重试'];
         }
-        // 播放器地址直接写在播放页里，改动后整页缓存须立即失效
-        function_exists('page_cache_bump') and page_cache_bump(true);
+        // 播放器地址与名称直接写在视频与播放页缓存里，改动后同步刷新 vod_read_ver 与整页缓存
+        \App\Service\Admin\PlayerConfigService::invalidatePlayerCaches();
 
         admin_audit_log('api_source_set', ['code' => $code]);
 

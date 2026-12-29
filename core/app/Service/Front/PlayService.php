@@ -50,18 +50,26 @@ class PlayService
             );
         }
 
-        $from_index = $play_from - 1;
         $ep_index = $ep - 1;
-        if (!isset($video['play_data'][$from_index])) {
+        // play_data 已按后台播放器 sort 升序重排，线路号 $play_from 始终锚定每条线路的原始槽位 n，
+        // 避免调整播放器排序后既有播放页 URL 错位或失效（兼容未写 n 字段的自定义数组回退下标+1）。
+        $active_source = null;
+        foreach ((array)($video['play_data'] ?? array()) as $_idx => $_src) {
+            if (is_array($_src) && intval($_src['n'] ?? ($_idx + 1)) === intval($play_from)) {
+                $active_source = $_src;
+                break;
+            }
+        }
+        if (null === $active_source) {
             return array('found' => false, 'reason' => 'redirect', 'url' => $video['url'] ?? url('index'), 'cause' => 'play_from_not_found');
         }
 
-        $play_list = $video['play_data'][$from_index]['info'] ?? array();
+        $play_list = $active_source['info'] ?? array();
         if (!isset($play_list[$ep_index])) {
             return array('found' => false, 'reason' => 'redirect', 'url' => $video['url'] ?? url('index'), 'cause' => 'episode_not_found');
         }
 
-        $froms = $video['play_data'][$from_index]['from'];
+        $froms = $active_source['from'];
         $player_url = self::resolvePlayerUrl($conf, $froms);
         // 播放器解析地址的三种形态（站内内置 / 站内播放页 / 第三方解析）统一由 player_parse_kind() 判定；
         // 旧实现只放行 http/https，导致「默认播放器改成本站播放器」根本无法配置（留空即整页 404）。
@@ -94,7 +102,13 @@ class PlayService
         // 内置播放器不出 iframe，$player 留空；其余形态按占位符展开（无占位符=「前缀+直链」老契约）
         $player = $player_local ? '' : player_parse_build($player_url, $vid, $play_from, $ep, $play_url);
         $likelist = \App\Service\Content\RelationService::ensureVideoTagsAndRelated($video, $vid, $cid);
-        $play_urls = $video['play_data'][0]['url'] ?? '';
+        $play_urls = '';
+        foreach ((array)($video['play_data'] ?? array()) as $_src) {
+            if (is_array($_src) && !empty($_src['url'])) {
+                $play_urls = (string)$_src['url'];
+                break;
+            }
+        }
 
         return array(
             'found' => true,

@@ -256,11 +256,38 @@ class VideoService
             ];
         }
         // 所有线路都没有可播的集（播放地址为空或全是坏数据）时返回空数组，模板据此显示「暂无播放地址」，
-        // 不再输出一个链接为空的线路按钮。只有部分线路为空时保留原下标，播放页按「第几条线路」取值不能错位
+        // 不再输出一个链接为空的线路按钮。只有部分线路为空时保留原下标与线路号 n，播放页按 n 匹配不会错位
+        $hasPlayable = false;
         foreach ($result as $g) {
-            if (!empty($g['info'])) return $result;
+            if (!empty($g['info'])) {
+                $hasPlayable = true;
+                break;
+            }
         }
-        return [];
+        if (!$hasPlayable) {
+            return [];
+        }
+        // 按后台播放器配置的 sort 升序排列线路（数字越小越靠前；同值保留原始顺序，未登记的孤立线路沉底）；
+        // 每条线路仍保留原始 1 基槽位号 n 与对应播放链接，避免调序导致既有播放页 URL 错位或失效。
+        if (count($result) > 1 && !empty($vp_cfg) && is_array($vp_cfg)) {
+            $sortKeys = [];
+            foreach ($result as $item) {
+                $rawFrom = $from_list[$item['n'] - 1] ?? '';
+                if (isset($vp_cfg[$rawFrom]) && is_array($vp_cfg[$rawFrom])) {
+                    $sortKeys[$item['n']] = (isset($vp_cfg[$rawFrom]['sort']) && is_numeric($vp_cfg[$rawFrom]['sort']))
+                        ? intval($vp_cfg[$rawFrom]['sort'])
+                        : 1000;
+                } else {
+                    $sortKeys[$item['n']] = PHP_INT_MAX;
+                }
+            }
+            usort($result, static function (array $a, array $b) use ($sortKeys): int {
+                $sa = $sortKeys[$a['n']] ?? PHP_INT_MAX;
+                $sb = $sortKeys[$b['n']] ?? PHP_INT_MAX;
+                return $sa !== $sb ? ($sa <=> $sb) : ($a['n'] <=> $b['n']);
+            });
+        }
+        return $result;
     }
 
     /**

@@ -170,7 +170,8 @@ class CollectionSetupService
             if ($exists) return $players;
         }
         if ($player === 'official' || !$exists) {
-            $players[$key]=['status'=>'1','from'=>$key,'show'=>$displayName,'des'=>$displayName,'target'=>'_self','ps'=>'1','parse'=>$player === 'official' ? $source['player'] : '', 'prefer_external'=>$player === 'official' ? 1 : 0, 'sort'=>'1000','tip'=>'无需安装任何插件'];
+            $existingSort = $exists ? \App\Service\Admin\PlayerConfigService::sortValue($players[$key], 1000) : 1000;
+            $players[$key]=['status'=>'1','from'=>$key,'show'=>$displayName,'des'=>$displayName,'target'=>'_self','ps'=>'1','parse'=>$player === 'official' ? $source['player'] : '', 'prefer_external'=>$player === 'official' ? 1 : 0, 'sort'=>$existingSort,'tip'=>$player === 'official' ? '无需安装任何插件' : '站内本地播放器，无需安装任何插件'];
         } elseif ($playerName !== null) {
             // 仅改显示名称时保留解析地址、标识、排序及其他自定义属性。
             $players[$key]['show'] = $displayName;
@@ -325,6 +326,9 @@ class CollectionSetupService
         if ($kind === 'source') {
             $memo =& kv_request_cache();
             foreach ($plan['model'] === 1 ? ['api','bind'] : ['api','bind','vodplayer'] as $k) { unset($memo[$k]); cache_delete($k); }
+            if ($plan['model'] === 0 && function_exists('cache_shared_set')) {
+                try { cache_shared_set('vod_read_ver', bin2hex(random_bytes(8)), 0); } catch (\Throwable $e) {}
+            }
         }
         unset($_SESSION['collection_plans'][$id]);
         admin_audit_log('collection_setup', ['kind'=>$kind,'key'=>$key,'created'=>$created,'bound'=>$bound,'player'=>$player,'run'=>$run]);

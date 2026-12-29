@@ -2469,8 +2469,13 @@ runProperty('P65', 'Links typed by editors cannot carry a script scheme', 1, sta
 runProperty('P66', 'Player codes leave the service without HTML characters', 1, static function (PropRng $r, int $t) {
     $rows = \App\Service\Content\VideoService::playData('m3u8"><svg onload=x()>$$$mockm3u8', '1$https://a.example/1.m3u8$$$1$https://a.example/2.m3u8', '', 7);
     propAssert(count($rows) === 2, 'lines lost');
-    propAssert(!preg_match('/[<>"\'`]/', $rows[0]['from']), 'raw markup in the line code: ' . $rows[0]['from']);
-    propAssert($rows[1]['from'] === 'mockm3u8' && $rows[1]['name'] === '测试源', 'a normal line code changed');
+    $bySlot = array();
+    foreach ($rows as $row) $bySlot[$row['n']] = $row;
+    propAssert(isset($bySlot[1], $bySlot[2]), 'original line slot numbers lost');
+    propAssert(!preg_match('/[<>"\'`]/', $bySlot[1]['from']), 'raw markup in the line code: ' . $bySlot[1]['from']);
+    propAssert($bySlot[2]['from'] === 'mockm3u8' && $bySlot[2]['name'] === '测试源', 'a normal line code changed');
+    // 已配置的播放器（mockm3u8）按 sort 排在未配置孤立线路前面
+    propAssert($rows[0]['from'] === 'mockm3u8', 'configured player did not sort ahead of unconfigured line');
 });
 
 // =========================================================================
@@ -7531,7 +7536,7 @@ PHP, $site);
         // 播放器：弹窗 id 不含代码，代码里的点会被选择器当成类名
         $players = array();
         foreach (array('cdn.m3u8', 'mp4', 'a:b') as $k => $code) $players[] = array('from' => $code, 'show' => 's', 'sort' => $k, 'parse' => '', 'status' => 1, 'des' => '', 'tip' => '', 'target' => '', 'ps' => 0);
-        $html = $part('set_player', '<tbody>', '</tbody>', '<?php echo $page_modals; ?>', array('conf' => $conf, 'arrlist' => $players, 'safe_token' => 't'));
+        $html = $part('set_player', '<tbody id="playerSortBody" class="nn-player-tbody">', '</tbody>', '<?php echo $page_modals; ?>', array('conf' => $conf, 'arrlist' => $players, 'safe_token' => 't'));
         preg_match_all('/data-bs-target="#([^"]*)"/', $html, $target);
         preg_match_all('/<div class="modal fade" id="([^"]*)"/', $html, $modal);
         propAssert(count($players) === count(array_unique($target[1])) && $target[1] === $modal[1] && $target[1] === preg_grep('/^[a-z][\w-]*$/i', $target[1]), 'player edit buttons and dialogs: ' . $json(array($target[1], $modal[1])));
@@ -10932,6 +10937,173 @@ PHP, $tmp, array('-d', 'default_socket_timeout=5'));
         }
     } finally {
         rmdir_recusive($tmp);
+    }
+});
+
+// =========================================================================
+// P106: 播放器排序优化——后台按 sort 升序展示与持久化、拒绝非法/NaN 排序值、刷新 vod_read_ver 与整页缓存、
+//       采集源更新保留已有 sort、前台 playData 按 sort 升序且保留原线路槽位 n（老播放 URL 不错位）
+// =========================================================================
+runProperty('P106', 'Player sort order end-to-end: admin sorting, invalid rank rejection, cache bump, import sort preservation and stable front-end slot mapping', 1, static function (PropRng $r, int $t) use ($runChildPhp): void {
+    $is = static function ($got, $want, string $msg): void {
+        propAssert($got === $want, "{$msg}\n  got:  " . json_encode($got, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n  want: " . json_encode($want, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    };
+
+    // 1. sortMap / nextRank / playerPage：即使底层 KV 仍是乱序，页面渲染与工具函数均按 sort 升序稳定排列
+    $messy = array(
+        'default' => array('from' => 'default', 'show' => '默认播放器', 'parse' => '', 'sort' => 50),
+        'wujin_nw' => array('from' => 'wujin_nw', 'show' => '无尽无水印', 'parse' => '', 'sort' => 111),
+        'nowm' => array('from' => 'nowm', 'show' => '无水印资源', 'parse' => '', 'sort' => 222),
+        'niuniu' => array('from' => 'niuniu', 'show' => '牛牛资源', 'parse' => 'https://p.example/jx?u=', 'sort' => 66, 'prefer_external' => 1),
+        'yaya' => array('from' => 'yaya', 'show' => '鸭鸭资源', 'parse' => '', 'sort' => 888),
+        'kuaiche' => array('from' => 'kuaiche', 'show' => '快车资源', 'parse' => '', 'sort' => 333),
+        'nosort' => array('from' => 'nosort', 'show' => '缺省排序', 'parse' => ''),
+    );
+    $sorted = \App\Service\Admin\PlayerConfigService::sortMap($messy);
+    $is(array_keys($sorted), array('default', 'niuniu', 'wujin_nw', 'nowm', 'kuaiche', 'yaya', 'nosort'), 'sortMap did not order players ascending by sort');
+    $is($sorted['niuniu']['prefer_external'] ?? 0, 1, 'sortMap dropped prefer_external');
+    $is(\App\Service\Admin\PlayerConfigService::nextRank($sorted), 1010, 'nextRank should round above current max valid sort');
+    $is(\App\Service\Admin\PlayerConfigService::nextRank(array()), 100, 'nextRank on empty player map');
+
+    $page = \App\Service\Admin\SetManageService::playerPage(array('vodplayer' => $messy), 1);
+    $is(array_keys($page['arrlist']), array('default', 'niuniu', 'wujin_nw', 'nowm', 'kuaiche', 'yaya', 'nosort'), 'playerPage did not sort arrlist ascending');
+    $is($page['next_rank'], 1010, 'playerPage next_rank');
+
+    // 2. PlayerConfigService::sort / add：持久化重排、拒绝 NaN/空串/负数/超界、同步刷新 vod_read_ver 与整页缓存
+    $db = propSqliteDriver('CREATE TABLE nn_kv (k TEXT PRIMARY KEY, v TEXT, expiry INTEGER NOT NULL DEFAULT 0)');
+    if ($db) {
+        propSandbox($db, array('vodplayer' => $messy, 'api' => array(), 'bind' => array()), array(1 => array('gid' => 1, 'name' => 'admin', 'manageset' => 1, 'manageapi' => 1)), static function () use ($db, $messy, $is): void {
+            $memo =& kv_request_cache();
+            $memo = array();
+            $db->connect()->prepare('REPLACE INTO nn_kv (k,v) VALUES (?,?)')->execute(array('vodplayer', json_encode($messy, JSON_UNESCAPED_UNICODE)));
+            $stored = static fn(): array => json_decode((string)$db->connect()->query("SELECT v FROM nn_kv WHERE k='vodplayer'")->fetchColumn(), true);
+
+            // 非法排序值全部拒绝，防止前端 NaN/空串被 intval 归零冲到首位
+            foreach (array('', 'NaN', '-1', 'abc', '12.5', '1000000', null) as $badRank) {
+                $res = \App\Service\Admin\PlayerConfigService::sort(array(array('id' => 'kuaiche', 'rank' => $badRank)));
+                propAssert($res['success'] === false, 'invalid rank was accepted: ' . json_encode($badRank));
+            }
+            $is($stored()['kuaiche']['sort'], 333, 'failed sort mutated stored vodplayer');
+
+            // 正常批量保存：同值按提交顺序稳定落库，且刷新 vod_read_ver 与 page_content_ver
+            $rvBefore = cache_shared_get('vod_read_ver');
+            $pvBefore = cache_get('page_content_ver');
+            $res = \App\Service\Admin\PlayerConfigService::sort(array(
+                array('id' => 'kuaiche', 'rank' => '10'),
+                array('id' => 'yaya', 'rank' => 20),
+                array('id' => 'niuniu', 'rank' => 20),
+                array('id' => 'default', 'rank' => 30),
+                array('id' => 'wujin_nw', 'rank' => 40),
+                array('id' => 'nowm', 'rank' => 50),
+                array('id' => 'nosort', 'rank' => 60),
+            ));
+            propAssert($res['success'] === true, 'valid sort failed: ' . json_encode($res));
+            $wantOrder = array('kuaiche', 'yaya', 'niuniu', 'default', 'wujin_nw', 'nowm', 'nosort');
+            $is($res['order'] ?? null, $wantOrder, 'sort() returned unexpected order');
+            $is(array_keys($stored()), $wantOrder, 'stored vodplayer keys not sorted');
+            propAssert(cache_shared_get('vod_read_ver') !== $rvBefore, 'sort() did not bump vod_read_ver');
+            propAssert(cache_get('page_content_ver') !== $pvBefore, 'sort() did not bump page_content_ver');
+
+            // add() 编辑已有外链播放器保留 prefer_external 并按新 sort 重排；改为空串（站内）时清除 prefer_external
+            $resEdit = \App\Service\Admin\PlayerConfigService::add('niuniu', '牛牛直连', 'https://8.8.8.8/jx?u=', 5);
+            propAssert($resEdit['success'] === true, 'add() edit failed: ' . json_encode($resEdit));
+            $afterEdit = $stored();
+            $is(array_key_first($afterEdit), 'niuniu', 'add() did not re-sort vodplayer after rank change');
+            $is($afterEdit['niuniu']['prefer_external'] ?? 0, 1, 'add() dropped prefer_external on remote url edit');
+
+            $resInline = \App\Service\Admin\PlayerConfigService::add('niuniu', '牛牛站内', '', 5);
+            propAssert($resInline['success'] === true, 'add() inline switch failed');
+            propAssert(empty($stored()['niuniu']['prefer_external']), 'add() kept prefer_external after switching to inline');
+
+            // ApiSourceService::set() 更新既有采集源时保留已调好的 sort，不再重置为 1000
+            $resSrc = \App\Service\Collection\ApiSourceService::set('niuniu', 'https://8.8.8.8/api.php', '牛牛新名', 'https://8.8.8.8/p2?u=', 0, true);
+            propAssert($resSrc['success'] === true, 'ApiSourceService::set failed: ' . json_encode($resSrc));
+            $is($stored()['niuniu']['sort'], 5, 'ApiSourceService::set reset custom player sort to 1000');
+
+            // CollectionSetupService::mergePlayer() 切换官方播放器时保留已有 sort
+            $refMerge = new \ReflectionMethod(\App\Service\Collection\CollectionSetupService::class, 'mergePlayer');
+            if (PHP_VERSION_ID < 80100) $refMerge->setAccessible(true);
+            $merged = $refMerge->invoke(null, $stored(), 'niuniu', array('player' => 'https://8.8.8.8/off?u='), 'official', '牛牛官方', true);
+            $is($merged['niuniu']['sort'], 5, 'CollectionSetupService::mergePlayer reset custom player sort to 1000');
+            $is($merged['niuniu']['prefer_external'], 1, 'CollectionSetupService::mergePlayer did not set prefer_external');
+        });
+    }
+
+    // 3. 前台 playData() / VodService::build() / PlayService::build()：按播放器 sort 升序展示线路，保留原始 1 基槽位 n 不破坏老播放 URL
+    $frontPlayers = array(
+        'kuaiche' => array('from' => 'kuaiche', 'show' => '快车资源', 'parse' => '', 'sort' => 333),
+        'niuniu' => array('from' => 'niuniu', 'show' => '牛牛资源', 'parse' => '', 'sort' => 66),
+        'empty_top' => array('from' => 'empty_top', 'show' => '空集置顶', 'parse' => '', 'sort' => 10),
+        'tie_a' => array('from' => 'tie_a', 'show' => '同分甲', 'parse' => '', 'sort' => 200),
+        'tie_b' => array('from' => 'tie_b', 'show' => '同分乙', 'parse' => '', 'sort' => 200),
+    );
+    $confFront = array('url_rewrite_on' => 1, 'path' => './', 'route' => array('play' => 'plays', 'vod' => 'vods'), 'vodplayer' => $frontPlayers, 'danmu' => array('on' => 0));
+    $pd = array();
+    propSandbox(null, $confFront, array(), static function () use (&$pd, $is): void {
+        // DB 原始顺序：1=kuaiche(333), 2=tie_a(200), 3=orphan(无配置), 4=niuniu(66), 5=empty_top(10,无有效集), 6=tie_b(200)
+        $from = 'kuaiche$$$tie_a$$$orphan$$$niuniu$$$empty_top$$$tie_b';
+        $url = implode('$$$', array(
+            '第1集$https://v.example/kc1.m3u8#第2集$https://v.example/kc2.m3u8',
+            '第1集$https://v.example/ta1.m3u8',
+            '第1集$https://v.example/or1.m3u8',
+            '第1集$https://v.example/nn1.m3u8',
+            '坏地址$javascript:alert(1)',
+            '第1集$https://v.example/tb1.m3u8',
+        ));
+        $pd = \App\Service\Content\VideoService::playData($from, $url, '', 77);
+        $is(array_column($pd, 'from'), array('empty_top', 'niuniu', 'tie_a', 'tie_b', 'kuaiche', 'orphan'), 'playData did not sort lines by player sort ASC (with ties stable and orphan last)');
+        $is(array_column($pd, 'n'), array(5, 4, 2, 6, 1, 3), 'playData did not preserve original 1-based slot numbers n');
+        $is($pd[1]['url'], 'plays-77-4-1.html', 'top playable line URL did not preserve original slot n=4');
+        $is($pd[4]['url'], 'plays-77-1-1.html', 'lower-priority line URL did not preserve original slot n=1');
+    });
+
+    // 在独立子进程里真调 VodService::build() 与 PlayService::build()，验证老播放页 URL (n=1) 与新首选线路 (n=4) 均精准命中
+    $site = sys_get_temp_dir() . '/p106_' . getmypid() . '_' . bin2hex(random_bytes(4));
+    mkdir($site, 0755, true);
+    try {
+        file_put_contents($site . '/fixture.json', json_encode(array('conf' => $confFront, 'pd' => $pd), JSON_UNESCAPED_UNICODE));
+        $childOut = $runChildPhp(<<<'PHP'
+$fx = json_decode((string)file_get_contents($site . '/fixture.json'), true);
+$GLOBALS['video'] = array('vid' => 77, 'cid' => 1, 'name' => '测试片', 'url' => 'vods-77.html', 'pic' => '/p.jpg', 'content' => '', 'play_data' => $fx['pd']);
+class P106Stub {
+    public static function __callStatic($name, $args) {
+        return array(
+            'read' => $GLOBALS['video'],
+            'accessUser' => true,
+            'videoVisible' => true,
+            'forArea' => array(),
+            'ensureVideoTagsAndRelated' => array(),
+            'check' => false,
+            'incViews' => true,
+            'recordTopView' => true,
+        )[$name] ?? false;
+    }
+}
+foreach (array('Content\VideoService', 'Content\ContentVisibilityService', 'Content\CateService', 'Content\LikeService', 'Content\FavoriteService', 'Content\RelationService', 'Front\AdService') as $cls) {
+    class_alias('P106Stub', 'App\Service\\' . $cls);
+}
+App::set('conf', $fx['conf']);
+$cates = array(1 => array('cid' => 1, 'cup' => 0, 'name' => '电影'));
+$vod = \App\Service\Front\VodService::build(77, 0, 0, $fx['conf'], $cates, array());
+$p1 = \App\Service\Front\PlayService::build(77, 1, 2, 0, 0, $fx['conf'], $cates, array());
+$p4 = \App\Service\Front\PlayService::build(77, 4, 1, 0, 0, $fx['conf'], $cates, array());
+$p5 = \App\Service\Front\PlayService::build(77, 5, 1, 0, 0, $fx['conf'], $cates, array());
+$p99 = \App\Service\Front\PlayService::build(77, 99, 1, 0, 0, $fx['conf'], $cates, array());
+echo json_encode(array(
+    'vod' => array($vod['play_urls'], $vod['first_play_key'], $vod['first_play_n']),
+    'p1' => array($p1['found'] ?? false, $p1['froms'] ?? '', $p1['play_url'] ?? '', $p1['play_urls'] ?? ''),
+    'p4' => array($p4['found'] ?? false, $p4['froms'] ?? '', $p4['play_url'] ?? '', $p4['play_urls'] ?? ''),
+    'p5' => array($p5['found'] ?? false, $p5['reason'] ?? '', $p5['cause'] ?? ''),
+    'p99' => array($p99['found'] ?? false, $p99['reason'] ?? '', $p99['cause'] ?? ''),
+), JSON_UNESCAPED_UNICODE);
+PHP, $site);
+        $is($childOut['vod'] ?? null, array('plays-77-4-1.html', 1, 4), 'VodService::build() did not pick top sorted playable line niuniu');
+        $is($childOut['p1'] ?? null, array(true, 'kuaiche', 'https://v.example/kc2.m3u8', 'plays-77-4-1.html'), 'PlayService::build() broke existing slot n=1 after player reorder');
+        $is($childOut['p4'] ?? null, array(true, 'niuniu', 'https://v.example/nn1.m3u8', 'plays-77-4-1.html'), 'PlayService::build() did not resolve top sorted slot n=4');
+        $is($childOut['p5'] ?? null, array(false, 'redirect', 'episode_not_found'), 'PlayService::build() on empty slot n=5 should redirect with episode_not_found');
+        $is($childOut['p99'] ?? null, array(false, 'redirect', 'play_from_not_found'), 'PlayService::build() on unknown slot n=99 should redirect with play_from_not_found');
+    } finally {
+        rmdir_recusive($site);
     }
 });
 

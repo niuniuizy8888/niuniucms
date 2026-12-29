@@ -236,6 +236,8 @@ class ApiImportService
                     $tip = '站内本地播放器，无需安装任何插件';
                 }
             }
+            $existingSort = \App\Service\Admin\PlayerConfigService::sortValue($vodplayer[$code] ?? null, 1000);
+            $preferExternal = !empty($vodplayer[$code]['prefer_external']) && '' !== $parse;
             unset($vodplayer[$code]);
             $vodplayer[$code] = array(
                 'status' => '1',
@@ -245,17 +247,20 @@ class ApiImportService
                 'target' => '_self',
                 'ps' => '1',
                 'parse' => $parse,
-                'sort' => '1000',
+                'sort' => $existingSort,
                 'tip' => $tip,
             );
+            if ($preferExternal) {
+                $vodplayer[$code]['prefer_external'] = 1;
+            }
             $playerChanged = true;
             return array('api' => $arr, 'vodplayer' => $vodplayer);
         });
         if (!$updatedKv) {
             throw new \RuntimeException('保存资源站配置失败，请稍后重试');
         }
-        if ($playerChanged && function_exists('page_cache_bump')) {
-            page_cache_bump(true);
+        if ($playerChanged) {
+            \App\Service\Admin\PlayerConfigService::invalidatePlayerCaches();
         }
         $latestConf = _SERVER('conf');
         if (is_array($latestConf)) {
