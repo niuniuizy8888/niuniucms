@@ -32,7 +32,7 @@
                                         </div>
                                         <div class="col-md-6">
                                             <label class="form-label">排序 <span class="text-danger">*</span></label>
-                                            <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $defaultNextRank; ?>" placeholder="越小越靠前">
+                                            <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $defaultNextRank; ?>" placeholder="越小越靠前" required>
                                             <div class="form-text">数字越小越靠前（0～999999）。</div>
                                         </div>
                                         <div class="col-md-6">
@@ -139,7 +139,7 @@
                                                     </div>
                                                     <div class="col-md-4">
                                                         <label class="form-label">排序 <span class="text-danger">*</span></label>
-                                                        <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $sortInt; ?>">
+                                                        <input type="number" inputmode="numeric" min="0" max="999999" step="1" name="player_rank" class="form-control" value="<?php echo $sortInt; ?>" required>
                                                     </div>
                                                     <div class="col-12">
                                                         <label class="form-label">URL</label>

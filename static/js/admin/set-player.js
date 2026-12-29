@@ -6,11 +6,13 @@
     var boot = bootEl ? JSON.parse(bootEl.textContent) : {};
     var saveToken = boot.safe_token_save || '';
     var tbody = document.getElementById('playerSortBody');
+    var tableEl = tbody ? tbody.closest('table') : null;
     var dirtyBadge = document.getElementById('playerDirtyBadge');
     var btnPreview = document.getElementById('btnPreviewOrder');
     var btnNormalize = document.getElementById('btnNormalizeRank');
     var btnReset = document.getElementById('btnResetOrder');
     var countBadge = document.getElementById('playerCountBadge');
+    var addRankInput = document.querySelector('#formp input[name="player_rank"]');
     var liveRegion = document.getElementById('nnLivePolite');
     var supportsMoveBefore = typeof Element !== 'undefined' && 'moveBefore' in Element.prototype;
     var reduceMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
@@ -46,6 +48,27 @@
         return n;
     }
 
+    function computeNextRank() {
+        var rows = getRows();
+        if (!rows.length) return 100;
+        var max = 0;
+        for (var i = 0; i < rows.length; i++) {
+            var inp = getRankInput(rows[i]);
+            var n = parseValidRank(inp ? inp.value : '');
+            var sv = n === null ? 1000 : n;
+            if (sv <= 999900 && sv > max) max = sv;
+        }
+        return Math.min(999999, (Math.floor(max / 10) + 1) * 10);
+    }
+
+    function syncAddModalNextRank(serverNextRank) {
+        if (!addRankInput) return;
+        var next = (typeof serverNextRank === 'number' && isFinite(serverNextRank) && serverNextRank >= 0 && serverNextRank <= 999999)
+            ? serverNextRank
+            : computeNextRank();
+        addRankInput.value = String(next);
+    }
+
     function announce(text) {
         if (!liveRegion || !text) return;
         clearTimeout(announceTimer);
@@ -72,12 +95,16 @@
         }
     }
 
-    function reorderRows(orderedRows, useTransition) {
-        if (!tbody || !orderedRows || !orderedRows.length) return;
+    function reorderRows(orderedRows, useTransition, onAfterMove) {
+        if (!tbody || !orderedRows || !orderedRows.length) {
+            if (typeof onAfterMove === 'function') onAfterMove();
+            return;
+        }
         var apply = function () {
             for (var i = 0; i < orderedRows.length; i++) {
                 moveNode(tbody, orderedRows[i], null);
             }
+            if (typeof onAfterMove === 'function') onAfterMove();
         };
         if (useTransition && !prefersReducedMotion() && orderedRows.length <= 150) {
             var vt = null;
@@ -91,14 +118,17 @@
             } catch (err) {
                 vt = null;
             }
-            if (vt && vt.finished && typeof vt.finished.finally === 'function') {
-                vt.finished.finally(function () {
+            if (vt) {
+                if (vt.finished && typeof vt.finished.finally === 'function') {
+                    vt.finished.finally(function () {
+                        tbody.classList.remove('is-vt-sorting');
+                    });
+                } else {
                     tbody.classList.remove('is-vt-sorting');
-                });
+                }
                 return;
             }
             tbody.classList.remove('is-vt-sorting');
-            if (vt) return;
         }
         apply();
     }
@@ -190,13 +220,30 @@
             var btnTop = row.querySelector('[data-move="top"]');
             var btnUp = row.querySelector('[data-move="up"]');
             var btnDown = row.querySelector('[data-move="down"]');
-            if (btnTop) btnTop.disabled = (i === 0);
-            if (btnUp) btnUp.disabled = (i === 0);
-            if (btnDown) btnDown.disabled = (i === total - 1);
+            if (btnTop) btnTop.disabled = saving || (i === 0);
+            if (btnUp) btnUp.disabled = saving || (i === 0);
+            if (btnDown) btnDown.disabled = saving || (i === total - 1);
         }
         var dirty = isDirty();
         if (dirtyBadge) dirtyBadge.hidden = !dirty;
         if (btnReset) btnReset.hidden = !dirty;
+    }
+
+    function setSavingState(isSaving) {
+        saving = isSaving;
+        $('button.rank').prop('disabled', isSaving);
+        if (btnPreview) btnPreview.disabled = isSaving;
+        if (btnNormalize) btnNormalize.disabled = isSaving;
+        if (btnReset) btnReset.disabled = isSaving;
+        if (tableEl) tableEl.classList.toggle('is-saving', isSaving);
+        var rows = getRows();
+        for (var i = 0; i < rows.length; i++) {
+            var inp = getRankInput(rows[i]);
+            if (inp) inp.disabled = isSaving;
+            var handle = rows[i].querySelector('.nn-drag-handle');
+            if (handle) handle.disabled = isSaving;
+        }
+        syncRowUI();
     }
 
     function assignSequentialRanks() {
@@ -233,11 +280,11 @@
         return !firstBad;
     }
 
-    function computeSortedRowsByInput() {
+    function computeSortedRowsByMap(rankByCode) {
         var rows = getRows();
         var indexed = rows.map(function (row, idx) {
-            var input = getRankInput(row);
-            var n = parseValidRank(input ? input.value : '');
+            var raw = rankByCode ? rankByCode[getRowCode(row)] : (getRankInput(row) ? getRankInput(row).value : '');
+            var n = parseValidRank(raw);
             return { row: row, rank: n === null ? 1000 : n, idx: idx };
         });
         indexed.sort(function (a, b) {
@@ -249,6 +296,7 @@
     /* ---------- 按钮移动（置顶 / 上移 / 下移） ---------- */
     if (tbody) {
         tbody.addEventListener('click', function (e) {
+            if (saving) return;
             var btn = e.target.closest('.nn-move-btn');
             if (!btn || btn.disabled) return;
             var row = btn.closest('tr.nn-player-row');
@@ -302,6 +350,7 @@
 
         /* ---------- 手动数字输入监听 ---------- */
         tbody.addEventListener('input', function (e) {
+            if (saving) return;
             var input = e.target.closest('input[name="rank"]');
             if (!input) return;
             var ok = parseValidRank(input.value) !== null;
@@ -315,6 +364,7 @@
         });
 
         tbody.addEventListener('keydown', function (e) {
+            if (saving) return;
             if (e.key === 'Enter' && e.target.matches('input[name="rank"]')) {
                 e.preventDefault();
                 if (btnPreview) btnPreview.click();
@@ -414,13 +464,15 @@
         }
 
         if (speed !== 0) {
-            var prevScroll = window.scrollY;
-            window.scrollBy(0, speed);
-            if (window.scrollY !== prevScroll) {
-                var dy = (dragState.lastClientY - dragState.startClientY) + (window.scrollY - dragState.startScrollY);
-                dragState.row.style.translate = '0px ' + dy + 'px';
-                updateDropSpot(dragState.lastClientY);
+            // 显式走 instant 滚动（配合 html.nn-player-dragging 关闭全局 smooth），确保每帧立即同步落点线
+            try {
+                window.scrollBy({ top: speed, left: 0, behavior: 'instant' });
+            } catch (err) {
+                window.scrollBy(0, speed);
             }
+            var dy = (dragState.lastClientY - dragState.startClientY) + (window.scrollY - dragState.startScrollY);
+            dragState.row.style.translate = '0px ' + dy + 'px';
+            updateDropSpot(dragState.lastClientY);
         }
         dragState.rafId = requestAnimationFrame(autoScrollLoop);
     }
@@ -478,8 +530,9 @@
 
     if (tbody) {
         tbody.addEventListener('pointerdown', function (e) {
+            if (saving) return;
             var handle = e.target.closest('.nn-drag-handle');
-            if (!handle || e.button !== 0 || dragState) return;
+            if (!handle || handle.disabled || e.button !== 0 || dragState) return;
             var row = handle.closest('tr.nn-player-row');
             if (!row || getRows().length < 2) return;
 
@@ -543,53 +596,65 @@
     /* ---------- 顶部快捷工具：按序号预览 / 整理序号 / 还原 ---------- */
     if (btnPreview) {
         btnPreview.addEventListener('click', function () {
+            if (saving) return;
             if (!validateAllInputs(true)) {
                 if (window.showToast) window.showToast('请先修正标红的排序值（0～999999 的整数）', 'warning');
                 return;
             }
-            var ordered = computeSortedRowsByInput();
-            reorderRows(ordered, true);
-            syncRowUI();
-            announce('已按排序值从小到大预览排列，共 ' + ordered.length + ' 项');
+            var ordered = computeSortedRowsByMap(null);
+            reorderRows(ordered, true, function () {
+                syncRowUI();
+                announce('已按排序值从小到大预览排列，共 ' + ordered.length + ' 项');
+            });
             if (window.showToast) window.showToast('已按排序值从小到大预览排列', 'info', 1600);
         });
     }
 
     if (btnNormalize) {
         btnNormalize.addEventListener('click', function () {
+            if (saving) return;
             if (!validateAllInputs(true)) {
                 if (window.showToast) window.showToast('请先修正标红的排序值（0～999999 的整数）', 'warning');
                 return;
             }
-            var ordered = computeSortedRowsByInput();
-            reorderRows(ordered, true);
-            assignSequentialRanks();
-            syncRowUI();
-            announce('已整理为 10 递增序号，共 ' + ordered.length + ' 项，请点击保存排序');
+            var ordered = computeSortedRowsByMap(null);
+            reorderRows(ordered, true, function () {
+                assignSequentialRanks();
+                syncRowUI();
+                announce('已整理为 10 递增序号，共 ' + ordered.length + ' 项，请点击保存排序');
+            });
             if (window.showToast) window.showToast('已整理为 10、20、30…，请点击「保存排序」生效', 'info', 2200);
         });
     }
 
     if (btnReset) {
         btnReset.addEventListener('click', function () {
+            if (saving) return;
             var rowsByCode = {};
             getRows().forEach(function (row) { rowsByCode[getRowCode(row)] = row; });
+            var snapByCode = {};
             var restored = [];
             for (var i = 0; i < savedSnapshot.length; i++) {
                 var snap = savedSnapshot[i];
                 var r = rowsByCode[snap.from];
                 if (!r) continue;
-                var input = getRankInput(r);
-                if (input) {
-                    input.value = snap.rank;
-                    input.classList.remove('is-invalid');
-                    input.removeAttribute('aria-invalid');
-                }
+                snapByCode[snap.from] = snap;
                 restored.push(r);
             }
-            reorderRows(restored, true);
-            syncRowUI();
-            announce('已还原为上次保存的播放器排序');
+            reorderRows(restored, true, function () {
+                for (var j = 0; j < restored.length; j++) {
+                    var row = restored[j];
+                    var s = snapByCode[getRowCode(row)];
+                    var input = getRankInput(row);
+                    if (input && s) {
+                        input.value = s.rank;
+                        input.classList.remove('is-invalid');
+                        input.removeAttribute('aria-invalid');
+                    }
+                }
+                syncRowUI();
+                announce('已还原为上次保存的播放器排序');
+            });
             if (window.showToast) window.showToast('已还原上次保存的排序', 'info', 1600);
         });
     }
@@ -598,6 +663,7 @@
     var body = $('body');
     body.on('click', 'a.delete', function (e) {
         e.preventDefault();
+        if (saving) return false;
         var $el = $(this), href = $el.data('href'), $tr = $el.closest('tr');
         var name = $tr.attr('data-name') || '该播放器';
         window.nnConfirm({
@@ -606,7 +672,10 @@
             tone: 'danger',
             confirmText: '确认删除'
         }, function () {
-            $.xpost(href, { type: 0, safe_token: saveToken }, function (code, message) {
+            $.xpost(href, { type: 0, safe_token: saveToken }, function (code, message, res) {
+                if (res && res.safe_token_save) {
+                    saveToken = String(res.safe_token_save);
+                }
                 if (code == 0) {
                     var delCode = $tr.attr('data-from') || '';
                     if (window.showToast) window.showToast('播放器已删除', 'success');
@@ -616,6 +685,7 @@
                         if (getRows().length === 0) {
                             window.location.reload();
                         } else {
+                            syncAddModalNextRank(res && typeof res.next_rank === 'number' ? res.next_rank : null);
                             syncRowUI();
                         }
                     });
@@ -641,69 +711,77 @@
         if (!rows.length) return;
 
         var rankarr = [];
+        var submittedByCode = {};
         for (var i = 0; i < rows.length; i++) {
             var input = getRankInput(rows[i]);
             var id = getRowCode(rows[i]);
             var oldrank = parseInt(input.getAttribute('data-old-rank'), 10);
             var rank = parseValidRank(input.value);
             rankarr.push({ id: id, oldrank: isNaN(oldrank) ? 0 : oldrank, rank: rank });
+            submittedByCode[id] = String(rank);
         }
 
-        saving = true;
-        var $saveBtns = $('button.rank');
-        $saveBtns.prop('disabled', true);
+        setSavingState(true);
 
         $.xpost(xn.url('set-player', '', true), { type: 2, data: rankarr, safe_token: saveToken }, function (code, message, res) {
-            saving = false;
-            $saveBtns.prop('disabled', false);
+            if (res && res.safe_token_save) {
+                saveToken = String(res.safe_token_save);
+            }
             if (code == 0) {
-                // 按服务端权威顺序（或本地按 sort 升序兜底）原地重排 DOM，无需整页闪烁刷新
+                // 按服务端权威顺序（或本次提交值升序兜底）原地重排 DOM，所有状态更新放进 View Transition 回调内原子落位
                 var orderedRows;
                 if (res && Array.isArray(res.order) && res.order.length) {
                     var rowMap = {};
                     getRows().forEach(function (r) { rowMap[getRowCode(r)] = r; });
                     orderedRows = [];
                     res.order.forEach(function (k) {
-                        if (rowMap[k]) {
-                            orderedRows.push(rowMap[k]);
-                            delete rowMap[k];
+                        var sk = String(k);
+                        if (rowMap[sk]) {
+                            orderedRows.push(rowMap[sk]);
+                            delete rowMap[sk];
                         }
                     });
                     Object.keys(rowMap).forEach(function (k) { orderedRows.push(rowMap[k]); });
                 } else {
-                    orderedRows = computeSortedRowsByInput();
+                    orderedRows = computeSortedRowsByMap(submittedByCode);
                 }
 
-                reorderRows(orderedRows, true);
-                orderedRows.forEach(function (r) {
-                    var inp = getRankInput(r);
-                    var code = getRowCode(r);
-                    if (inp) {
-                        var v = String(parseValidRank(inp.value));
-                        inp.value = v;
-                        inp.setAttribute('data-old-rank', v);
-                        inp.classList.remove('is-invalid');
-                        inp.removeAttribute('aria-invalid');
+                var editHiddens = document.querySelectorAll('input[name="player_edit"]');
+                reorderRows(orderedRows, true, function () {
+                    for (var i = 0; i < orderedRows.length; i++) {
+                        var r = orderedRows[i];
+                        var rCode = getRowCode(r);
+                        var inp = getRankInput(r);
+                        var committed = Object.prototype.hasOwnProperty.call(submittedByCode, rCode)
+                            ? submittedByCode[rCode]
+                            : (inp ? String(parseValidRank(inp.value)) : '1000');
+                        if (inp) {
+                            inp.value = committed;
+                            inp.setAttribute('data-old-rank', committed);
+                            inp.classList.remove('is-invalid');
+                            inp.removeAttribute('aria-invalid');
+                        }
                         // 同步更新对应编辑弹窗里的排序值，避免不刷新点「编辑」看到旧数字
-                        var editHidden = document.querySelectorAll('input[name="player_edit"]');
-                        for (var j = 0; j < editHidden.length; j++) {
-                            if (editHidden[j].value === code && editHidden[j].form) {
-                                var modalRank = editHidden[j].form.querySelector('input[name="player_rank"]');
-                                if (modalRank) modalRank.value = v;
+                        for (var j = 0; j < editHiddens.length; j++) {
+                            if (editHiddens[j].value === rCode && editHiddens[j].form) {
+                                var modalRank = editHiddens[j].form.querySelector('input[name="player_rank"]');
+                                if (modalRank) modalRank.value = committed;
                             }
                         }
                     }
+                    syncAddModalNextRank(res && typeof res.next_rank === 'number' ? res.next_rank : null);
+                    savedSnapshot = snapshotSavedState();
+                    setSavingState(false);
+                    announce('播放器排序已保存，前台线路已同步按新顺序展示');
                 });
-                savedSnapshot = snapshotSavedState();
-                syncRowUI();
 
-                announce('播放器排序已保存，前台线路已同步按新顺序展示');
                 if (window.showToast) {
                     window.showToast('排序已保存，前台播放线路已同步生效', 'success', 2600);
                 } else {
                     $.alert(message);
                 }
             } else {
+                setSavingState(false);
                 $.alert(message);
             }
         });

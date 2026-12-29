@@ -241,7 +241,7 @@ class PlayerConfigService
         }
         self::invalidatePlayerCaches();
         admin_audit_log('player_sort', array('count' => $updated, 'order' => array_keys($arr)));
-        return array('success' => true, 'msg' => lang('update_successfully'), 'order' => array_keys($arr));
+        return array('success' => true, 'msg' => lang('update_successfully'), 'order' => array_keys($arr), 'next_rank' => self::nextRank($arr));
     }
 
     /** 删除播放器条目：从 conf['vodplayer'] 里 unset 该 code 后整体 kv_set 回写并刷新缓存与审计。@param string $from 播放器标识（vodplayer 的数组键） @return array {success:bool, msg:string} */
@@ -262,7 +262,7 @@ class PlayerConfigService
         }
         self::invalidatePlayerCaches();
         admin_audit_log('player_delete', array('from' => $from));
-        return array('success' => true, 'msg' => lang('delete_successfully'));
+        return array('success' => true, 'msg' => lang('delete_successfully'), 'next_rank' => self::nextRank($arr));
     }
 }
 

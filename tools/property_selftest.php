@@ -11000,9 +11000,42 @@ runProperty('P106', 'Player sort order end-to-end: admin sorting, invalid rank r
             propAssert($res['success'] === true, 'valid sort failed: ' . json_encode($res));
             $wantOrder = array('kuaiche', 'yaya', 'niuniu', 'default', 'wujin_nw', 'nowm', 'nosort');
             $is($res['order'] ?? null, $wantOrder, 'sort() returned unexpected order');
+            $is($res['next_rank'] ?? null, 70, 'sort() returned unexpected next_rank');
             $is(array_keys($stored()), $wantOrder, 'stored vodplayer keys not sorted');
             propAssert(cache_shared_get('vod_read_ver') !== $rvBefore, 'sort() did not bump vod_read_ver');
             propAssert(cache_get('page_content_ver') !== $pvBefore, 'sort() did not bump page_content_ver');
+
+            // SetManagePlayerTrait::playerAdd 拒绝空串/负数/非整数 player_rank（防清空排序静默归零冲到首位）
+            $bakPost = $_POST;
+            $bakReq = $_REQUEST;
+            $addTok = bull_token_set(1, 'admin_set_player_add');
+            try {
+                foreach (array('', '-5', 'abc', '1000000') as $badModalRank) {
+                    $_POST = $_REQUEST = array(
+                        'safe_token' => $addTok,
+                        'player_code' => 'niuniu',
+                        'player_edit' => 'niuniu',
+                        'player_name' => '牛牛测试',
+                        'player_url' => '',
+                        'player_rank' => $badModalRank,
+                    );
+                    $modalRes = \App\Service\Admin\SetManageService::playerAdd(1);
+                    propAssert(($modalRes['code'] ?? 0) === 1, 'playerAdd accepted invalid player_rank: ' . json_encode($badModalRank));
+                    $addTok = bull_token_set(1, 'admin_set_player_add');
+                }
+                // savePlayer 返回续期 safe_token_save 与最新 next_rank
+                $saveTok = bull_token_set(1, 'admin_set_player');
+                $_POST = $_REQUEST = array(
+                    'safe_token' => $saveTok,
+                    'type' => 2,
+                    'data' => array(array('id' => 'kuaiche', 'rank' => '15')),
+                );
+                $saveRes = \App\Service\Admin\SetManageService::savePlayer(1);
+                propAssert(($saveRes['code'] ?? -1) === 0 && !empty($saveRes['extra']['safe_token_save']) && ($saveRes['extra']['next_rank'] ?? 0) === 70, 'savePlayer did not return refreshed token and next_rank: ' . json_encode($saveRes));
+            } finally {
+                $_POST = $bakPost;
+                $_REQUEST = $bakReq;
+            }
 
             // add() 编辑已有外链播放器保留 prefer_external 并按新 sort 重排；改为空串（站内）时清除 prefer_external
             $resEdit = \App\Service\Admin\PlayerConfigService::add('niuniu', '牛牛直连', 'https://8.8.8.8/jx?u=', 5);

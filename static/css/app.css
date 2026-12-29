@@ -1524,9 +1524,16 @@ html[data-theme="dark"] .alert-light { background: #1a2231 !important; color: va
 .nn-drag-handle:active {
   cursor: grabbing;
 }
+html.nn-player-dragging {
+  scroll-behavior: auto !important;
+}
 html.nn-player-dragging,
 html.nn-player-dragging * {
   cursor: grabbing !important;
+}
+.nn-player-table.is-saving {
+  opacity: 0.72;
+  pointer-events: none;
 }
 .nn-player-pos {
   display: inline-flex;

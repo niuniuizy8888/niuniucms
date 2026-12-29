@@ -26,11 +26,22 @@ trait SetManagePlayerTrait
         if ('' === $editing && isset(_SERVER('conf')['vodplayer'][$player_code])) {
             return array('code' => 1, 'message' => '播放器代码「' . $player_code . '」已存在，请换一个代码，或在列表中编辑原播放器');
         }
+        $rawRank = _POST('player_rank');
+        if (is_int($rawRank)) {
+            $rank = $rawRank;
+        } elseif (is_string($rawRank) && preg_match('/^\s*\d+\s*$/', $rawRank)) {
+            $rank = intval(trim($rawRank));
+        } else {
+            return array('code' => 1, 'message' => '排序值必须为 0～999999 的整数');
+        }
+        if ($rank < 0 || $rank > 999999) {
+            return array('code' => 1, 'message' => '排序值必须为 0～999999 的整数');
+        }
         $result = PlayerConfigService::add(
             $player_code,
             admin_param_text('player_name', '', 100),
             admin_param_text('player_url', '', 1024),
-            admin_param_int('player_rank', 0)
+            $rank
         );
         $result['success'] and admin_audit_log('player_add', array('from' => $player_code));
         return array(
@@ -71,22 +82,34 @@ trait SetManagePlayerTrait
      */
     public static function savePlayer(int $uid): array
     {
-        self::verifyToken($uid, 'admin_set_player');
+        $nextToken = self::verifyToken($uid, 'admin_set_player');
         $type = admin_param_int('type');
         admin_audit_log('player_modify', array('type' => $type));
+        $baseExtra = '' !== $nextToken ? array('safe_token_save' => $nextToken) : array();
         if (2 == $type) {
             $data = _POST('data');
             if (!is_array($data)) {
-                return array('code' => -1, 'message' => lang('data_malformation'));
+                return array('code' => -1, 'message' => lang('data_malformation'), 'extra' => $baseExtra);
             }
             $result = PlayerConfigService::sort($data);
+            $extra = $baseExtra;
+            if (isset($result['order']) && is_array($result['order'])) {
+                $extra['order'] = $result['order'];
+            }
+            if (isset($result['next_rank'])) {
+                $extra['next_rank'] = intval($result['next_rank']);
+            }
             return array(
                 'code' => empty($result['success']) ? -1 : 0,
                 'message' => $result['msg'],
-                'extra' => isset($result['order']) && is_array($result['order']) ? array('order' => $result['order']) : array(),
+                'extra' => $extra,
             );
         }
         $result = PlayerConfigService::delete(admin_param_text('from', '', 50));
-        return array('code' => empty($result['success']) ? -1 : 0, 'message' => $result['msg']);
+        $extra = $baseExtra;
+        if (isset($result['next_rank'])) {
+            $extra['next_rank'] = intval($result['next_rank']);
+        }
+        return array('code' => empty($result['success']) ? -1 : 0, 'message' => $result['msg'], 'extra' => $extra);
     }
 }
